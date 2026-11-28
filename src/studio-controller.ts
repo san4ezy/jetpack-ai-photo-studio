@@ -423,6 +423,142 @@ export function resolveViewfinderImageState(
   };
 }
 
+export interface DualLoupeVersionSize {
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
+export interface DualLoupePaneLayout {
+  imageWidth: number;
+  imageHeight: number;
+  translateX: number;
+  translateY: number;
+}
+
+export interface DualLoupeLayout {
+  normX: number;
+  normY: number;
+  overlayLeft: number;
+  overlayTop: number;
+  overlayWidth: number;
+  overlayHeight: number;
+  prev: DualLoupePaneLayout;
+  next: DualLoupePaneLayout;
+}
+
+export const LOUPE_MAGNIFICATION = 2;
+
+export function resolveDefaultLoupeVersions(
+  file:
+    | Pick<StudioFileEntry, 'active_version_id' | 'is_processed'>
+    | null
+    | undefined,
+  versions: ReadonlyArray<Pick<StudioFileVersion, 'id' | 'isActiveWork'>>
+): { prevVersionId: string | null; nextVersionId: string | null } {
+  if (!file || versions.length < 2) {
+    return { prevVersionId: null, nextVersionId: null };
+  }
+
+  let activeIdx = -1;
+  if (file.active_version_id) {
+    activeIdx = versions.findIndex((v) => v.id === file.active_version_id);
+  }
+  if (activeIdx < 0) {
+    activeIdx = versions.findIndex((v) => v.isActiveWork);
+  }
+  if (activeIdx < 0) {
+    activeIdx = file.is_processed ? versions.length - 1 : 0;
+  }
+
+  if (activeIdx > 0) {
+    return {
+      prevVersionId: versions[activeIdx - 1].id,
+      nextVersionId: versions[activeIdx].id,
+    };
+  }
+
+  return {
+    prevVersionId: versions[0].id,
+    nextVersionId: versions[versions.length - 1].id,
+  };
+}
+
+export function computeDualLoupeLayout(params: {
+  pointerClientX: number;
+  pointerClientY: number;
+  frameRect: RectBox;
+  stageRect: RectBox;
+  prevSize: DualLoupeVersionSize;
+  nextSize: DualLoupeVersionSize;
+  lensSize?: number;
+  overlayWidth?: number;
+  overlayHeight?: number;
+  magnification?: number;
+  cursorOffset?: number;
+  stagePadding?: number;
+}): DualLoupeLayout {
+  const {
+    pointerClientX,
+    pointerClientY,
+    frameRect,
+    stageRect,
+    prevSize,
+    nextSize,
+    lensSize = 160,
+    overlayWidth = 346,
+    overlayHeight = 198,
+    magnification = LOUPE_MAGNIFICATION,
+    cursorOffset = 18,
+    stagePadding = 10,
+  } = params;
+
+  const frameW = Math.max(1, frameRect.width);
+  const frameH = Math.max(1, frameRect.height);
+  const normX = clampUnit((pointerClientX - frameRect.left) / frameW);
+  const normY = clampUnit((pointerClientY - frameRect.top) / frameH);
+
+  const computePane = (size: DualLoupeVersionSize): DualLoupePaneLayout => {
+    const natW = size.naturalWidth > 0 ? size.naturalWidth : frameW;
+    const natH = size.naturalHeight > 0 ? size.naturalHeight : frameH;
+    const contained = computeContainedImageRect(frameW, frameH, natW, natH);
+    const imageWidth = Math.max(1, contained.width * magnification);
+    const imageHeight = Math.max(1, contained.height * magnification);
+    return {
+      imageWidth,
+      imageHeight,
+      translateX: lensSize / 2 - normX * imageWidth,
+      translateY: lensSize / 2 - normY * imageHeight,
+    };
+  };
+
+  const relX = pointerClientX - stageRect.left;
+  const relY = pointerClientY - stageRect.top;
+
+  let rawLeft = relX + cursorOffset;
+  if (rawLeft + overlayWidth > stageRect.width - stagePadding) {
+    rawLeft = relX - cursorOffset - overlayWidth;
+  }
+
+  let rawTop = relY + cursorOffset;
+  if (rawTop + overlayHeight > stageRect.height - stagePadding) {
+    rawTop = relY - cursorOffset - overlayHeight;
+  }
+
+  const maxLeft = Math.max(stagePadding, stageRect.width - overlayWidth - stagePadding);
+  const maxTop = Math.max(stagePadding, stageRect.height - overlayHeight - stagePadding);
+
+  return {
+    normX,
+    normY,
+    overlayLeft: Math.max(stagePadding, Math.min(maxLeft, rawLeft)),
+    overlayTop: Math.max(stagePadding, Math.min(maxTop, rawTop)),
+    overlayWidth,
+    overlayHeight,
+    prev: computePane(prevSize),
+    next: computePane(nextSize),
+  };
+}
+
 export interface StudioFileVersion {
   id: string;
   variant: 'original' | 'output';
@@ -555,15 +691,20 @@ export class StudioController {
   public canUndo: boolean = false;
   public totalOutputVersions: number = 0;
   public progress: StudioProcessProgress | null = null;
-  public sliderPercent: number = 50;
   public canvasZoomMode: CanvasZoomMode = 'auto';
   public canvasZoom: number = 1;
+  public loupeEnabled: boolean = false;
+  public loupePrevVersionId: string | null = null;
+  public loupeNextVersionId: string | null = null;
 
   private activePreview: StudioPreviewUrls | null = null;
   private previewCache = new Map<string, StudioPreviewUrls>();
   private versionThumbCache = new Map<string, Map<string, string>>();
+  private versionImageCache = new Map<string, Map<string, string>>();
+  private versionImageLoading = new Set<string>();
   private previewRequestVersion = 0;
   private lastSyncedSourceKey: string = '';
+  private lastLoupeDefaultKey: string = '';
 
   constructor(hooks: StudioControllerHooks = {}) {
     this.hooks = hooks;
@@ -606,6 +747,7 @@ export class StudioController {
     }
     this.revokeAllThumbUrls();
     this.clearVersionThumbCache();
+    this.clearVersionImageCache();
     this.clearPreviewCache();
   }
 
@@ -644,15 +786,42 @@ export class StudioController {
     }
   }
 
+  private clearVersionImageCache(filename?: string): void {
+    if (!filename) {
+      for (const map of this.versionImageCache.values()) {
+        for (const url of map.values()) {
+          this.revokeObjectUrl(url);
+        }
+      }
+      this.versionImageCache.clear();
+      this.versionImageLoading.clear();
+      return;
+    }
+    const existing = this.versionImageCache.get(filename);
+    if (existing) {
+      for (const url of existing.values()) {
+        this.revokeObjectUrl(url);
+      }
+      this.versionImageCache.delete(filename);
+    }
+    for (const key of Array.from(this.versionImageLoading)) {
+      if (key.startsWith(`${filename}|`)) {
+        this.versionImageLoading.delete(key);
+      }
+    }
+  }
+
   private clearPreviewCache(exceptFilename?: string): void {
     for (const [key, preview] of this.previewCache.entries()) {
       if (exceptFilename && key === exceptFilename) continue;
       if (preview.originalUrl) this.revokeObjectUrl(preview.originalUrl);
       if (preview.outputUrl) this.revokeObjectUrl(preview.outputUrl);
       this.previewCache.delete(key);
+      this.clearVersionImageCache(key);
     }
     if (!exceptFilename) {
       this.activePreview = null;
+      this.clearVersionImageCache();
     }
   }
 
@@ -667,6 +836,7 @@ export class StudioController {
       if (existing.outputUrl) this.revokeObjectUrl(existing.outputUrl);
       this.previewCache.delete(filename);
     }
+    this.clearVersionImageCache(filename);
     if (this.activePreview?.filename === filename) {
       this.activePreview = null;
     }
@@ -732,6 +902,14 @@ export class StudioController {
     return this.isWorkerRunning && !this.isBusy && (this.totalOutputVersions > 0 || this.processedCount > 0);
   }
 
+  public get canUseLoupe(): boolean {
+    if (!this.activeFile) return false;
+    if (this.selectionMode === 'selecting' && this.selectedOrder.length >= 2) {
+      return false;
+    }
+    return this.getFileVersions(this.activeFile).length >= 2;
+  }
+
   public getActivePreview(): StudioPreviewUrls | null {
     if (!this.activeFilename) return null;
     return this.previewCache.get(this.activeFilename) ?? this.activePreview;
@@ -743,6 +921,24 @@ export class StudioController {
 
   public getVersionThumbUrl(filename: string, versionId: string): string | null {
     return this.versionThumbCache.get(filename)?.get(versionId) ?? null;
+  }
+
+  public getVersionImageUrl(filename: string, versionId: string | null): string | null {
+    if (!filename || !versionId) return null;
+    const preview =
+      this.previewCache.get(filename) ??
+      (this.activePreview?.filename === filename ? this.activePreview : null);
+    if (versionId === 'original' && preview?.originalUrl) {
+      return preview.originalUrl;
+    }
+    const file = this.files.find((f) => f.filename === filename);
+    if (file?.is_processed && preview?.outputUrl) {
+      const activeVerId = file.active_version_id ?? 'output';
+      if (versionId === activeVerId) {
+        return preview.outputUrl;
+      }
+    }
+    return this.versionImageCache.get(filename)?.get(versionId) ?? null;
   }
 
   // --- Selection & Tool State ---
@@ -761,6 +957,9 @@ export class StudioController {
       this.selectedOrder = [];
     }
     this.notify();
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
   }
 
   public selectSingleFile(filename: string): void {
@@ -773,9 +972,13 @@ export class StudioController {
     this.activeFilename = filename;
     if (changed) {
       this.syncTransformDefaultsForActiveFile(true);
+      this.syncLoupeVersionsForActiveFile(true);
     }
     this.notify();
     void this.loadPreview(filename);
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
   }
 
   public toggleFileSelection(filename: string): void {
@@ -800,9 +1003,13 @@ export class StudioController {
     }
     if (this.activeFilename !== prevActive) {
       this.syncTransformDefaultsForActiveFile(true);
+      this.syncLoupeVersionsForActiveFile(true);
     }
     this.notify();
     void this.loadPreview(filename);
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
   }
 
   public promoteSelectedToFront(filename: string): void {
@@ -818,9 +1025,13 @@ export class StudioController {
     this.activeFilename = filename;
     if (changed) {
       this.syncTransformDefaultsForActiveFile(true);
+      this.syncLoupeVersionsForActiveFile(true);
     }
     this.notify();
     void this.loadPreview(filename);
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
   }
 
   public setProjectViewMode(mode: ProjectViewMode): void {
@@ -971,9 +1182,126 @@ export class StudioController {
     this.notify();
   }
 
-  public setSliderPercent(percent: number): void {
-    this.sliderPercent = Math.max(0, Math.min(100, percent));
+  public syncLoupeVersionsForActiveFile(forceDefault = false): void {
+    const active = this.activeFile;
+    if (!active) {
+      this.lastLoupeDefaultKey = '';
+      this.loupePrevVersionId = null;
+      this.loupeNextVersionId = null;
+      return;
+    }
+    const versions = this.getFileVersions(active);
+    const defaultPair = resolveDefaultLoupeVersions(active, versions);
+    const key = `${active.filename}|${active.active_version_id ?? ''}|${versions.map((v) => v.id).join(',')}`;
+    if (forceDefault || key !== this.lastLoupeDefaultKey) {
+      this.lastLoupeDefaultKey = key;
+      this.loupePrevVersionId = defaultPair.prevVersionId;
+      this.loupeNextVersionId = defaultPair.nextVersionId;
+      return;
+    }
+
+    const validIds = new Set(versions.map((v) => v.id));
+    if (!this.loupePrevVersionId || !validIds.has(this.loupePrevVersionId)) {
+      this.loupePrevVersionId = defaultPair.prevVersionId;
+    }
+    if (!this.loupeNextVersionId || !validIds.has(this.loupeNextVersionId)) {
+      this.loupeNextVersionId = defaultPair.nextVersionId;
+    }
+  }
+
+  public setLoupeEnabled(enabled: boolean): void {
+    if (this.loupeEnabled === enabled) return;
+    this.loupeEnabled = enabled;
+    if (enabled) {
+      this.syncLoupeVersionsForActiveFile(false);
+    }
     this.notify();
+    if (enabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
+  }
+
+  public toggleLoupe(): void {
+    this.setLoupeEnabled(!this.loupeEnabled);
+  }
+
+  public setLoupePrevVersion(versionId: string): void {
+    const active = this.activeFile;
+    if (!active) return;
+    const versions = this.getFileVersions(active);
+    if (!versions.some((v) => v.id === versionId)) return;
+    if (this.loupePrevVersionId === versionId) return;
+    this.loupePrevVersionId = versionId;
+    this.notify();
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
+  }
+
+  public setLoupeNextVersion(versionId: string): void {
+    const active = this.activeFile;
+    if (!active) return;
+    const versions = this.getFileVersions(active);
+    if (!versions.some((v) => v.id === versionId)) return;
+    if (this.loupeNextVersionId === versionId) return;
+    this.loupeNextVersionId = versionId;
+    this.notify();
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
+  }
+
+  public async ensureLoupeVersionsLoaded(): Promise<void> {
+    if (!this.loupeEnabled || !this.canUseLoupe || !this.activeFile) return;
+    if (!this.client || !this.client.isConnected()) return;
+
+    const filename = this.activeFile.filename;
+    const targets = Array.from(
+      new Set([this.loupePrevVersionId, this.loupeNextVersionId].filter((v): v is string => Boolean(v)))
+    );
+
+    for (const vid of targets) {
+      if (this.getVersionImageUrl(filename, vid)) continue;
+      const loadKey = `${filename}|${vid}`;
+      if (this.versionImageLoading.has(loadKey)) continue;
+      this.versionImageLoading.add(loadKey);
+      try {
+        const isOrig = vid === 'original';
+        const reply = await this.client.request('studio.get_image', {
+          filename,
+          variant: isOrig ? 'original' : 'output',
+          version_id: isOrig ? null : vid,
+        });
+        const { meta, binary } = decodeEnvelope<StudioGetImageResult>(reply.payload);
+        let url: string | null = null;
+        if (isOrig && meta.original_length > 0) {
+          const slice = sliceToUint8Array(binary, meta.original_offset, meta.original_length);
+          url = this.createObjectUrl(slice, meta.original_mime);
+        } else if (!isOrig && meta.is_processed && meta.output_length > 0 && meta.output_mime) {
+          const slice = sliceToUint8Array(binary, meta.output_offset, meta.output_length);
+          url = this.createObjectUrl(slice, meta.output_mime);
+        }
+        if (url) {
+          if (!this.files.some((f) => f.filename === meta.filename)) {
+            this.revokeObjectUrl(url);
+            continue;
+          }
+          let fileMap = this.versionImageCache.get(meta.filename);
+          if (!fileMap) {
+            fileMap = new Map<string, string>();
+            this.versionImageCache.set(meta.filename, fileMap);
+          }
+          const prevUrl = fileMap.get(vid);
+          if (prevUrl) this.revokeObjectUrl(prevUrl);
+          fileMap.set(vid, url);
+          this.notify();
+        }
+      } catch {
+        // Non-fatal; UI stays responsive even if a specific historical version fails to load
+      } finally {
+        this.versionImageLoading.delete(loadKey);
+      }
+    }
   }
 
   public getActiveSourceDimensions(): { width: number; height: number } | null {
@@ -1365,6 +1693,11 @@ export class StudioController {
         this.clearVersionThumbCache(cachedName);
       }
     }
+    for (const cachedName of Array.from(this.versionImageCache.keys())) {
+      if (!validSet.has(cachedName)) {
+        this.clearVersionImageCache(cachedName);
+      }
+    }
 
     if (typeof totalOutputVersions === 'number') {
       this.totalOutputVersions = totalOutputVersions;
@@ -1383,6 +1716,7 @@ export class StudioController {
       this.activeFilename = this.files[0]?.filename ?? null;
     }
     this.syncTransformDefaultsForActiveFile(this.activeFilename !== prevActive);
+    this.syncLoupeVersionsForActiveFile(this.activeFilename !== prevActive);
   }
 
   private replaceFileEntry(entry: StudioFileEntry, binary: Uint8Array): StudioFileView {
@@ -1629,6 +1963,9 @@ export class StudioController {
       await this.refreshFiles(true);
       if (this.activeFilename) {
         await this.loadPreview(this.activeFilename, true);
+        if (this.loupeEnabled && this.canUseLoupe) {
+          await this.ensureLoupeVersionsLoaded();
+        }
       } else {
         this.clearPreviewCache();
       }
@@ -1761,8 +2098,12 @@ export class StudioController {
     this.totalOutputVersions = meta.total_output_versions;
     this.invalidatePreview(filename);
     this.syncTransformDefaultsForActiveFile(true);
+    this.syncLoupeVersionsForActiveFile(true);
     this.notify();
     await this.loadPreview(filename, true);
+    if (this.loupeEnabled && this.canUseLoupe) {
+      await this.ensureLoupeVersionsLoaded();
+    }
   }
 
   public async deleteVersion(filename: string, versionId: string): Promise<void> {
@@ -1783,9 +2124,13 @@ export class StudioController {
     this.canUndo = Boolean(meta.can_undo);
     this.totalOutputVersions = meta.total_output_versions;
     this.syncTransformDefaultsForActiveFile(true);
+    this.syncLoupeVersionsForActiveFile(true);
     this.notify();
     if (this.activeFilename === filename) {
       await this.loadPreview(filename, true);
+      if (this.loupeEnabled && this.canUseLoupe) {
+        await this.ensureLoupeVersionsLoaded();
+      }
     }
     this.toast(`Версію ${meta.deleted_version_id} файлу '${filename}' видалено.`);
   }
@@ -1805,9 +2150,13 @@ export class StudioController {
       }
       this.applyFileListEntries(meta.files, binary, meta.total_output_versions, meta.can_undo);
       this.syncTransformDefaultsForActiveFile(true);
+      this.syncLoupeVersionsForActiveFile(true);
       this.notify();
       if (this.activeFilename) {
         await this.loadPreview(this.activeFilename, true);
+        if (this.loupeEnabled && this.canUseLoupe) {
+          await this.ensureLoupeVersionsLoaded();
+        }
       } else {
         this.clearPreviewCache();
       }

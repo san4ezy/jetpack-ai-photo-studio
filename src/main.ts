@@ -4,6 +4,7 @@ import type { JetPackOpcodeMap, StudioFileEntry } from './jetpack-env';
 import {
   computeAnchoredZoomScroll,
   computeContainedImageRect,
+  computeDualLoupeLayout,
   computeFitCanvasScale,
   computeMinimapPanScroll,
   computeMinimapViewportRect,
@@ -13,6 +14,7 @@ import {
   StudioController,
   type CropAspectPresetId,
   type CropMode,
+  type DualLoupeVersionSize,
   type RectBox,
   type ResizeMode,
   type StudioFileVersion,
@@ -235,6 +237,9 @@ function bootstrapStudioApp(): void {
   const toolButtons = document.getElementById('tool-buttons')!;
   const toolOptionsEl = document.getElementById('tool-options')!;
   const fileTypeGroup = document.getElementById('file-type-group')!;
+  const selectLoupePrev = document.getElementById('select-loupe-prev') as HTMLSelectElement;
+  const selectLoupeNext = document.getElementById('select-loupe-next') as HTMLSelectElement;
+  const btnLoupeToggle = document.getElementById('btn-loupe-toggle') as HTMLButtonElement;
   const btnProcess = document.getElementById('btn-process') as HTMLButtonElement;
   const btnProcessAll = document.getElementById('btn-process-all') as HTMLButtonElement;
   const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
@@ -242,6 +247,12 @@ function bootstrapStudioApp(): void {
   const previewStage = document.getElementById('preview-stage')!;
   const canvasViewport = document.getElementById('canvas-viewport')!;
   const canvasContent = document.getElementById('canvas-content')!;
+  const loupeOverlay = document.getElementById('loupe-overlay')!;
+  const loupeLabelPrev = document.getElementById('loupe-label-prev')!;
+  const loupeLabelNext = document.getElementById('loupe-label-next')!;
+  const loupeViewportPrev = document.getElementById('loupe-viewport-prev')!;
+  const loupeImgPrev = document.getElementById('loupe-img-prev') as HTMLImageElement;
+  const loupeImgNext = document.getElementById('loupe-img-next') as HTMLImageElement;
   const imageOverlayActions = document.getElementById('image-overlay-actions')!;
   const btnImgDownload = document.getElementById('btn-img-download') as HTMLButtonElement;
   const btnImgRestore = document.getElementById('btn-img-restore') as HTMLButtonElement;
@@ -291,6 +302,9 @@ function bootstrapStudioApp(): void {
   let currentMinimapWidth = 0;
   let currentMinimapHeight = 0;
   let pendingZoomAnchor: ZoomFocalAnchor | null = null;
+  let lastLoupePointer: { clientX: number; clientY: number } | null = null;
+  let isDraggingCropOverlay = false;
+  let isPanningViewer = false;
 
   const closeFileInfoPopover = (): void => {
     fileInfoPopover.hidden = true;
@@ -953,6 +967,104 @@ function bootstrapStudioApp(): void {
     }
   };
 
+  const hideLoupeOverlay = (): void => {
+    loupeOverlay.hidden = true;
+    loupeOverlay.setAttribute('aria-hidden', 'true');
+  };
+
+  const resolveLoupeVersionSize = (
+    file: StudioFileEntry | null,
+    versionId: string | null,
+    imgEl: HTMLImageElement
+  ): DualLoupeVersionSize => {
+    if (file && versionId) {
+      const ver = controller.getFileVersions(file).find((v) => v.id === versionId);
+      if (ver && ver.width > 0 && ver.height > 0) {
+        return { naturalWidth: ver.width, naturalHeight: ver.height };
+      }
+    }
+    return {
+      naturalWidth: imgEl.naturalWidth || currentNaturalWidth || 1,
+      naturalHeight: imgEl.naturalHeight || currentNaturalHeight || 1,
+    };
+  };
+
+  const updateLoupePositionAndZoom = (clientX: number, clientY: number): void => {
+    const active = controller.activeFile;
+    if (
+      !active ||
+      !controller.loupeEnabled ||
+      !controller.canUseLoupe ||
+      isDraggingCropOverlay ||
+      isPanningViewer
+    ) {
+      hideLoupeOverlay();
+      return;
+    }
+
+    const frame = canvasContent.querySelector<HTMLElement>('.viewer-frame');
+    if (!frame) {
+      hideLoupeOverlay();
+      return;
+    }
+
+    const prevUrl = controller.getVersionImageUrl(active.filename, controller.loupePrevVersionId);
+    const nextUrl = controller.getVersionImageUrl(active.filename, controller.loupeNextVersionId);
+    if (!prevUrl && !nextUrl) {
+      hideLoupeOverlay();
+      return;
+    }
+
+    const frameRect = frame.getBoundingClientRect();
+    const stageRect = previewStage.getBoundingClientRect();
+    if (frameRect.width <= 0 || frameRect.height <= 0 || stageRect.width <= 0 || stageRect.height <= 0) {
+      hideLoupeOverlay();
+      return;
+    }
+
+    if (loupeOverlay.hidden) {
+      loupeOverlay.hidden = false;
+      loupeOverlay.setAttribute('aria-hidden', 'false');
+    }
+
+    const lensSize = loupeViewportPrev.clientWidth || 160;
+    const overlayWidth = loupeOverlay.offsetWidth || 346;
+    const overlayHeight = loupeOverlay.offsetHeight || 198;
+
+    const layout = computeDualLoupeLayout({
+      pointerClientX: clientX,
+      pointerClientY: clientY,
+      frameRect: {
+        left: frameRect.left,
+        top: frameRect.top,
+        width: frameRect.width,
+        height: frameRect.height,
+      },
+      stageRect: {
+        left: stageRect.left,
+        top: stageRect.top,
+        width: stageRect.width,
+        height: stageRect.height,
+      },
+      prevSize: resolveLoupeVersionSize(active, controller.loupePrevVersionId, loupeImgPrev),
+      nextSize: resolveLoupeVersionSize(active, controller.loupeNextVersionId, loupeImgNext),
+      lensSize,
+      overlayWidth,
+      overlayHeight,
+    });
+
+    loupeOverlay.style.left = `${layout.overlayLeft.toFixed(1)}px`;
+    loupeOverlay.style.top = `${layout.overlayTop.toFixed(1)}px`;
+
+    loupeImgPrev.style.width = `${layout.prev.imageWidth.toFixed(2)}px`;
+    loupeImgPrev.style.height = `${layout.prev.imageHeight.toFixed(2)}px`;
+    loupeImgPrev.style.transform = `translate3d(${layout.prev.translateX.toFixed(2)}px, ${layout.prev.translateY.toFixed(2)}px, 0)`;
+
+    loupeImgNext.style.width = `${layout.next.imageWidth.toFixed(2)}px`;
+    loupeImgNext.style.height = `${layout.next.imageHeight.toFixed(2)}px`;
+    loupeImgNext.style.transform = `translate3d(${layout.next.translateX.toFixed(2)}px, ${layout.next.translateY.toFixed(2)}px, 0)`;
+  };
+
   const bindCropOverlayHandlers = (frame: HTMLElement): void => {
     const cropBox = frame.querySelector<HTMLElement>('#resize-crop-box');
     if (!cropBox) return;
@@ -969,6 +1081,8 @@ function bootstrapStudioApp(): void {
       ev.stopPropagation();
       const startRect = controller.getEffectiveCropRect(currentNaturalWidth, currentNaturalHeight);
       draggingCrop = true;
+      isDraggingCropOverlay = true;
+      hideLoupeOverlay();
       dragStartClientX = ev.clientX;
       dragStartClientY = ev.clientY;
       dragStartCropX = startRect.x;
@@ -997,6 +1111,7 @@ function bootstrapStudioApp(): void {
     const endDrag = () => {
       if (!draggingCrop) return;
       draggingCrop = false;
+      isDraggingCropOverlay = false;
       cropBox.classList.remove('is-dragging');
     };
     cropBox.addEventListener('pointerup', endDrag);
@@ -1070,10 +1185,7 @@ function bootstrapStudioApp(): void {
     const overflows =
       canvasViewport.scrollWidth > canvasViewport.clientWidth + 1 ||
       canvasViewport.scrollHeight > canvasViewport.clientHeight + 1;
-    canvasViewport.classList.toggle(
-      'is-pannable',
-      overflows && !frame.classList.contains('compare-box')
-    );
+    canvasViewport.classList.toggle('is-pannable', overflows);
     const wasMinimapHidden = canvasMinimap.hidden;
     canvasMinimap.hidden = !overflows;
 
@@ -1093,6 +1205,9 @@ function bootstrapStudioApp(): void {
     }
 
     updateResizeCropOverlay();
+    if (lastLoupePointer) {
+      updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
+    }
   };
 
   const renderCanvas = (): void => {
@@ -1116,6 +1231,8 @@ function bootstrapStudioApp(): void {
       pendingZoomAnchor = null;
       canvasHud.hidden = true;
       canvasMinimap.hidden = true;
+      lastLoupePointer = null;
+      hideLoupeOverlay();
 
       if (cascadeKey === lastCanvasRenderKey) return;
       lastCanvasRenderKey = cascadeKey;
@@ -1176,6 +1293,8 @@ function bootstrapStudioApp(): void {
       pendingZoomAnchor = null;
       canvasHud.hidden = true;
       canvasMinimap.hidden = true;
+      lastLoupePointer = null;
+      hideLoupeOverlay();
       if (lastCanvasRenderKey === 'empty') return;
       lastCanvasRenderKey = 'empty';
       canvasContent.innerHTML = `
@@ -1200,6 +1319,8 @@ function bootstrapStudioApp(): void {
       currentNaturalHeight = 0;
       canvasHud.hidden = true;
       canvasMinimap.hidden = true;
+      lastLoupePointer = null;
+      hideLoupeOverlay();
       const loadingKey = `loading|${active.filename}`;
       if (lastCanvasRenderKey === loadingKey) return;
       lastCanvasRenderKey = loadingKey;
@@ -1213,113 +1334,10 @@ function bootstrapStudioApp(): void {
       minimapImg.src = viewfinder.imageUrl;
     }
 
+    imageOverlayActions.hidden = !(viewfinder.variant === 'output' && preview.outputUrl);
+
     const activeVerKey = active.active_version_id ?? (active.is_processed ? 'output' : 'original');
-
-    if (viewfinder.variant === 'output' && preview.outputUrl) {
-      imageOverlayActions.hidden = false;
-
-      const compareKey = `compare|${active.filename}|${activeVerKey}|${preview.originalUrl}|${preview.outputUrl}`;
-      if (lastCanvasRenderKey !== compareKey) {
-        if (lastRenderedFilename === active.filename && controller.canvasZoomMode === 'manual') {
-          if (!pendingZoomAnchor) captureZoomAnchor();
-        } else {
-          pendingZoomAnchor = null;
-        }
-        lastRenderedFilename = active.filename;
-        lastCanvasRenderKey = compareKey;
-        const pct = controller.sliderPercent;
-        canvasContent.innerHTML = `
-          <div class="compare-box viewer-frame" id="compare-box" tabindex="0" aria-label="Слайдер До і Після">
-            <img class="compare-img-base" src="${escapeHtml(preview.originalUrl)}" alt="До обробки" draggable="false" />
-            <div class="compare-after-layer" id="compare-after-layer" style="clip-path: inset(0 0 0 ${pct}%);">
-              <img src="${escapeHtml(preview.outputUrl)}" alt="Після обробки" draggable="false" />
-            </div>
-            ${renderCropOverlayMarkup()}
-            <div class="compare-divider" id="compare-divider" style="left: ${pct}%;">
-              <div class="compare-handle">↔</div>
-            </div>
-            <span class="compare-tag before">До</span>
-            <span class="compare-tag after">Після</span>
-          </div>
-        `;
-
-        const box = document.getElementById('compare-box')!;
-        const afterLayer = document.getElementById('compare-after-layer')!;
-        const divider = document.getElementById('compare-divider')!;
-        bindCropOverlayHandlers(box);
-
-        const applySlider = (clientX: number) => {
-          const rect = box.getBoundingClientRect();
-          if (rect.width <= 0) return;
-          const pctNext = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
-          controller.sliderPercent = pctNext;
-          afterLayer.style.clipPath = `inset(0 0 0 ${pctNext}%)`;
-          divider.style.left = `${pctNext}%`;
-        };
-
-        let draggingSlider = false;
-        let panningCompare = false;
-        let panStartX = 0;
-        let panStartY = 0;
-        let panStartScrollLeft = 0;
-        let panStartScrollTop = 0;
-
-        box.addEventListener('selectstart', (ev) => ev.preventDefault());
-        box.addEventListener('dragstart', (ev) => ev.preventDefault());
-        box.addEventListener('pointerdown', (ev) => {
-          if ((ev.target as HTMLElement).closest('button, .resize-crop-box.is-movable')) return;
-          ev.preventDefault();
-          window.getSelection()?.removeAllRanges();
-          box.focus({ preventScroll: true });
-          if (ev.button === 1 || ev.altKey || ev.shiftKey) {
-            panningCompare = true;
-            panStartX = ev.clientX;
-            panStartY = ev.clientY;
-            panStartScrollLeft = canvasViewport.scrollLeft;
-            panStartScrollTop = canvasViewport.scrollTop;
-            box.setPointerCapture(ev.pointerId);
-            return;
-          }
-          draggingSlider = true;
-          box.setPointerCapture(ev.pointerId);
-          applySlider(ev.clientX);
-        });
-        box.addEventListener('pointermove', (ev) => {
-          if (panningCompare) {
-            canvasViewport.scrollLeft = panStartScrollLeft - (ev.clientX - panStartX);
-            canvasViewport.scrollTop = panStartScrollTop - (ev.clientY - panStartY);
-            updateMinimapViewportRect();
-            return;
-          }
-          if (draggingSlider) applySlider(ev.clientX);
-        });
-        const stopCompareDrag = () => {
-          draggingSlider = false;
-          panningCompare = false;
-        };
-        box.addEventListener('pointerup', stopCompareDrag);
-        box.addEventListener('pointercancel', stopCompareDrag);
-        box.addEventListener('keydown', (ev) => {
-          if (ev.key === 'ArrowLeft') {
-            controller.setSliderPercent(controller.sliderPercent - 5);
-          } else if (ev.key === 'ArrowRight') {
-            controller.setSliderPercent(controller.sliderPercent + 5);
-          }
-        });
-      } else {
-        const afterLayer = document.getElementById('compare-after-layer');
-        const divider = document.getElementById('compare-divider');
-        if (afterLayer) afterLayer.style.clipPath = `inset(0 0 0 ${controller.sliderPercent}%)`;
-        if (divider) divider.style.left = `${controller.sliderPercent}%`;
-      }
-
-      updateCanvasGeometry();
-      return;
-    }
-
-    imageOverlayActions.hidden = true;
-
-    const singleKey = `single|${active.filename}|${activeVerKey}|${preview.originalUrl}`;
+    const singleKey = `single|${active.filename}|${activeVerKey}|${viewfinder.imageUrl}`;
     if (lastCanvasRenderKey !== singleKey) {
       if (lastRenderedFilename === active.filename && controller.canvasZoomMode === 'manual') {
         if (!pendingZoomAnchor) captureZoomAnchor();
@@ -1330,7 +1348,7 @@ function bootstrapStudioApp(): void {
       lastCanvasRenderKey = singleKey;
       canvasContent.innerHTML = `
         <div class="single-viewer viewer-frame" id="single-viewer">
-          <img src="${escapeHtml(preview.originalUrl)}" alt="${escapeHtml(active.filename)}" draggable="false" />
+          <img src="${escapeHtml(viewfinder.imageUrl)}" alt="${escapeHtml(active.filename)}" draggable="false" />
           ${renderCropOverlayMarkup()}
         </div>
       `;
@@ -1351,6 +1369,8 @@ function bootstrapStudioApp(): void {
         window.getSelection()?.removeAllRanges();
         if (!canvasViewport.classList.contains('is-pannable')) return;
         panning = true;
+        isPanningViewer = true;
+        hideLoupeOverlay();
         startX = ev.clientX;
         startY = ev.clientY;
         startLeft = canvasViewport.scrollLeft;
@@ -1359,17 +1379,30 @@ function bootstrapStudioApp(): void {
         viewer.setPointerCapture(ev.pointerId);
       });
       viewer.addEventListener('pointermove', (ev) => {
-        if (!panning) return;
-        canvasViewport.scrollLeft = startLeft - (ev.clientX - startX);
-        canvasViewport.scrollTop = startTop - (ev.clientY - startY);
-        updateMinimapViewportRect();
+        if (panning) {
+          canvasViewport.scrollLeft = startLeft - (ev.clientX - startX);
+          canvasViewport.scrollTop = startTop - (ev.clientY - startY);
+          updateMinimapViewportRect();
+          return;
+        }
+        lastLoupePointer = { clientX: ev.clientX, clientY: ev.clientY };
+        updateLoupePositionAndZoom(ev.clientX, ev.clientY);
       });
-      const stopPanning = () => {
+      viewer.addEventListener('pointerleave', () => {
+        lastLoupePointer = null;
+        hideLoupeOverlay();
+      });
+      const stopPanning = (ev?: PointerEvent) => {
         panning = false;
+        isPanningViewer = false;
         canvasViewport.classList.remove('is-panning');
+        if (ev && controller.loupeEnabled && controller.canUseLoupe) {
+          lastLoupePointer = { clientX: ev.clientX, clientY: ev.clientY };
+          updateLoupePositionAndZoom(ev.clientX, ev.clientY);
+        }
       };
       viewer.addEventListener('pointerup', stopPanning);
-      viewer.addEventListener('pointercancel', stopPanning);
+      viewer.addEventListener('pointercancel', () => stopPanning());
     }
 
     updateCanvasGeometry();
@@ -1563,6 +1596,92 @@ function bootstrapStudioApp(): void {
     renderToolOptions();
     renderVersionPopup();
     renderCanvas();
+    syncLoupeUi();
+  };
+
+  const syncLoupeUi = (): void => {
+    const active = controller.activeFile;
+    const canUse = controller.canUseLoupe;
+    const versions = active ? controller.getFileVersions(active) : [];
+    const controlsDisabled = !canUse || !controller.isWorkerRunning || controller.isBusy;
+
+    const optionsSig = versions.map((v) => `${v.id}:${v.label}`).join('|');
+    if (selectLoupePrev.dataset.optionsSig !== optionsSig) {
+      selectLoupePrev.dataset.optionsSig = optionsSig;
+      selectLoupeNext.dataset.optionsSig = optionsSig;
+      if (versions.length === 0) {
+        selectLoupePrev.innerHTML = '<option value="">—</option>';
+        selectLoupeNext.innerHTML = '<option value="">—</option>';
+      } else {
+        const optsHtml = versions
+          .map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`)
+          .join('');
+        selectLoupePrev.innerHTML = optsHtml;
+        selectLoupeNext.innerHTML = optsHtml;
+      }
+    }
+
+    if (
+      controller.loupePrevVersionId &&
+      versions.some((v) => v.id === controller.loupePrevVersionId)
+    ) {
+      selectLoupePrev.value = controller.loupePrevVersionId;
+    }
+    if (
+      controller.loupeNextVersionId &&
+      versions.some((v) => v.id === controller.loupeNextVersionId)
+    ) {
+      selectLoupeNext.value = controller.loupeNextVersionId;
+    }
+
+    selectLoupePrev.disabled = controlsDisabled;
+    selectLoupeNext.disabled = controlsDisabled;
+    btnLoupeToggle.disabled = controlsDisabled;
+
+    const isLoupeOn = canUse && controller.loupeEnabled;
+    btnLoupeToggle.classList.toggle('active', isLoupeOn);
+    btnLoupeToggle.setAttribute('aria-pressed', isLoupeOn ? 'true' : 'false');
+
+    const frame = canvasContent.querySelector<HTMLElement>('.viewer-frame');
+    frame?.classList.toggle('is-loupe-active', isLoupeOn);
+
+    if (!active || !isLoupeOn) {
+      lastLoupePointer = null;
+      hideLoupeOverlay();
+      return;
+    }
+
+    const prevVer = versions.find((v) => v.id === controller.loupePrevVersionId);
+    const nextVer = versions.find((v) => v.id === controller.loupeNextVersionId);
+    loupeLabelPrev.textContent = prevVer ? prevVer.label : '—';
+    loupeLabelNext.textContent = nextVer ? nextVer.label : '—';
+
+    const prevUrl = controller.getVersionImageUrl(active.filename, controller.loupePrevVersionId);
+    const nextUrl = controller.getVersionImageUrl(active.filename, controller.loupeNextVersionId);
+
+    if (prevUrl) {
+      if (loupeImgPrev.getAttribute('src') !== prevUrl) {
+        loupeImgPrev.src = prevUrl;
+      }
+      loupeImgPrev.hidden = false;
+    } else {
+      loupeImgPrev.removeAttribute('src');
+      loupeImgPrev.hidden = true;
+    }
+
+    if (nextUrl) {
+      if (loupeImgNext.getAttribute('src') !== nextUrl) {
+        loupeImgNext.src = nextUrl;
+      }
+      loupeImgNext.hidden = false;
+    } else {
+      loupeImgNext.removeAttribute('src');
+      loupeImgNext.hidden = true;
+    }
+
+    if (lastLoupePointer) {
+      updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
+    }
   };
 
   const controller = new StudioController({
@@ -1624,7 +1743,7 @@ function bootstrapStudioApp(): void {
   btnViewGrid.addEventListener('click', () => controller.setProjectViewMode('grid'));
   btnSelectCycle.addEventListener('click', () => controller.cycleSelectionMode());
 
-  // Toolbar tool tabs & format
+  // Toolbar tool tabs & format & Dual Loupe controls
   toolButtons.querySelectorAll<HTMLButtonElement>('.tool-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const next = btn.dataset.tool as StudioTool | undefined;
@@ -1638,6 +1757,29 @@ function bootstrapStudioApp(): void {
         controller.setOutputFormat(nextFormat);
       }
     });
+  });
+  btnLoupeToggle.addEventListener('click', () => {
+    controller.toggleLoupe();
+  });
+  selectLoupePrev.addEventListener('change', () => {
+    if (selectLoupePrev.value) {
+      controller.setLoupePrevVersion(selectLoupePrev.value);
+    }
+  });
+  selectLoupeNext.addEventListener('change', () => {
+    if (selectLoupeNext.value) {
+      controller.setLoupeNextVersion(selectLoupeNext.value);
+    }
+  });
+  loupeImgPrev.addEventListener('load', () => {
+    if (lastLoupePointer) {
+      updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
+    }
+  });
+  loupeImgNext.addEventListener('load', () => {
+    if (lastLoupePointer) {
+      updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
+    }
   });
 
   // Process, Undo & Open Folder buttons (Control Strip)
@@ -1777,7 +1919,12 @@ function bootstrapStudioApp(): void {
   canvasMinimap.addEventListener('pointercancel', stopMinimapDrag);
 
   minimapImg.addEventListener('load', updateMinimapViewportRect);
-  canvasViewport.addEventListener('scroll', updateMinimapViewportRect);
+  canvasViewport.addEventListener('scroll', () => {
+    updateMinimapViewportRect();
+    if (lastLoupePointer) {
+      updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
+    }
+  });
 
   if (typeof ResizeObserver !== 'undefined') {
     const stageObserver = new ResizeObserver(() => {
