@@ -5,9 +5,9 @@ import {
 } from '@jetpack-desktop/client';
 import type { JetPackOpcodeMap } from './jetpack-env';
 
-export * from './codec';
+import { resolveStudioAppId, STUDIO_APP_ID } from './codec';
 
-export const STUDIO_APP_ID = 'dev.codingbro.ai-photo-studio';
+export * from './codec';
 
 export interface DaemonEndpointConfig {
   daemonPort: number;
@@ -43,10 +43,11 @@ export async function connectStudioClient(options: {
   onAfterStop?: () => Promise<void> | void;
 }): Promise<JetPackAppClient<JetPackOpcodeMap>> {
   const endpoint = resolveDaemonEndpoint();
+  const appId = resolveStudioAppId(undefined, undefined, STUDIO_APP_ID);
   const client = new JetPackAppClient<JetPackOpcodeMap>();
 
   const controlBar: JetPackControlBarOptions = {
-    appId: STUDIO_APP_ID,
+    appId,
     appName: 'AI Photo Studio',
     controlCenterUrl: endpoint.controlCenterUrl,
     warnOnUnsavedWork: () => options.isProcessing(),
@@ -57,7 +58,7 @@ export async function connectStudioClient(options: {
   };
 
   await client.connectAndEnsureApp({
-    appId: STUDIO_APP_ID,
+    appId,
     daemonPort: endpoint.daemonPort,
     wsUrl: endpoint.wsUrl,
     controlBar,

@@ -43,6 +43,25 @@ from pipeline import (
 # ---------------------------------------------------------------------------
 
 
+class StudioVersionEntry(BaseModel):
+    version_id: str
+    version_num: int
+    label: str
+    filename: str
+    extension: str
+    mime_type: str
+    size_bytes: int
+    width: int
+    height: int
+    modified_ms: int
+    is_original: bool
+    is_active_work: bool
+    can_delete: bool
+    dpi_x: Optional[float] = None
+    dpi_y: Optional[float] = None
+    color_mode: Optional[str] = None
+
+
 class StudioFileEntry(BaseModel):
     filename: str
     stem: str
@@ -68,11 +87,17 @@ class StudioFileEntry(BaseModel):
     output_dpi_x: Optional[float] = None
     output_dpi_y: Optional[float] = None
     output_color_mode: Optional[str] = None
+    active_version_id: str = "original"
+    version_count: int = 1
+    has_outputs: bool = False
+    versions: List[StudioVersionEntry] = []
 
 
 class StudioListFilesResult(BaseModel):
     working_dir: str
     processed_count: int
+    total_output_versions: int
+    can_undo: bool
     accelerator: str
     onnx_providers: List[str]
     files: List[StudioFileEntry]
@@ -91,11 +116,13 @@ class StudioUploadResult(BaseModel):
 class StudioGetImageMeta(BaseModel):
     filename: str
     variant: Literal["original", "output", "both"] = "both"
+    version_id: Optional[str] = None
 
 
 class StudioGetImageResult(BaseModel):
     filename: str
     is_processed: bool
+    output_version_id: Optional[str] = None
     original_mime: str
     original_offset: int
     original_length: int
@@ -103,6 +130,61 @@ class StudioGetImageResult(BaseModel):
     output_mime: Optional[str] = None
     output_offset: int
     output_length: int
+
+
+class StudioVersionThumbEntry(BaseModel):
+    version_id: str
+    thumb_offset: int
+    thumb_length: int
+    thumb_mime: str
+
+
+class StudioGetVersionThumbnailsMeta(BaseModel):
+    filename: str
+
+
+class StudioGetVersionThumbnailsResult(BaseModel):
+    filename: str
+    thumbnails: List[StudioVersionThumbEntry]
+
+
+class StudioSelectVersionMeta(BaseModel):
+    filename: str
+    version_id: str
+
+
+class StudioSelectVersionResult(BaseModel):
+    file: StudioFileEntry
+    processed_count: int
+    total_output_versions: int
+    can_undo: bool
+
+
+class StudioDeleteVersionMeta(BaseModel):
+    filename: str
+    version_id: str
+
+
+class StudioDeleteVersionResult(BaseModel):
+    file: StudioFileEntry
+    deleted_version_id: str
+    processed_count: int
+    total_output_versions: int
+    can_undo: bool
+
+
+class StudioUndoRemovedItem(BaseModel):
+    filename: str
+    version_id: str
+
+
+class StudioUndoResult(BaseModel):
+    undone_tool: str
+    removed: List[StudioUndoRemovedItem]
+    files: List[StudioFileEntry]
+    processed_count: int
+    total_output_versions: int
+    can_undo: bool
 
 
 class StudioProcessParams(BaseModel):
@@ -142,6 +224,8 @@ class StudioProcessResult(BaseModel):
     job_id: str
     processed_files: List[StudioFileEntry]
     processed_count: int
+    total_output_versions: int
+    can_undo: bool
 
 
 class StudioRestoreMeta(BaseModel):
@@ -152,6 +236,8 @@ class StudioRestoreMeta(BaseModel):
 class StudioRestoreResult(BaseModel):
     restored_count: int
     processed_count: int
+    total_output_versions: int
+    can_undo: bool
 
 
 class StudioDownloadZipResult(BaseModel):
@@ -338,10 +424,13 @@ class PhotoStudioWorker:
     def handle_list_files(self, channel_id: int, correlation_id: Optional[int]) -> None:
         records = self.pipeline.list_files()
         entries, thumb_bytes = pack_records_with_thumbnails(records)
-        processed_count = sum(1 for r in records if r.is_processed)
+        processed_count = sum(1 for r in records if r.has_outputs)
+        total_output_versions = sum(max(0, r.version_count - 1) for r in records)
         meta = {
             "working_dir": str(self.pipeline.working_dir),
             "processed_count": processed_count,
+            "total_output_versions": total_output_versions,
+            "can_undo": self.pipeline.can_undo,
             "accelerator": self.accelerator,
             "onnx_providers": self.onnx_providers,
             "files": entries,
@@ -385,16 +474,19 @@ class PhotoStudioWorker:
         meta, _ = decode_request_payload(raw_payload)
         filename = str(meta.get("filename") or "")
         variant = str(meta.get("variant") or "both")
+        raw_version_id = meta.get("version_id")
+        version_id = str(raw_version_id) if raw_version_id is not None else None
         if variant not in ("original", "output", "both"):
             raise PipelineError(f"Invalid image variant '{variant}'.")
 
-        data = self.pipeline.get_image_bytes(filename, variant=variant)
+        data = self.pipeline.get_image_bytes(filename, variant=variant, version_id=version_id)
         orig_bytes: bytes = data["original_bytes"]
         out_bytes: bytes = data["output_bytes"]
         combined = orig_bytes + out_bytes
         resp_meta = {
             "filename": data["filename"],
             "is_processed": data["is_processed"],
+            "output_version_id": data["output_version_id"],
             "original_mime": data["original_mime"],
             "original_offset": 0,
             "original_length": len(orig_bytes),
@@ -406,6 +498,129 @@ class PhotoStudioWorker:
         self._send_frame(
             opcode="studio.get_image.ok",
             payload=encode_envelope(resp_meta, combined),
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
+    @opcode(
+        "studio.get_version_thumbnails",
+        request=StudioGetVersionThumbnailsMeta,
+        response=StudioGetVersionThumbnailsResult,
+        binary=False,
+    )
+    def handle_get_version_thumbnails(
+        self,
+        channel_id: int,
+        correlation_id: Optional[int],
+        raw_payload: bytes,
+    ) -> None:
+        meta, _ = decode_request_payload(raw_payload)
+        filename = str(meta.get("filename") or "")
+        items = self.pipeline.get_version_thumbnails(filename)
+        thumb_entries: List[Dict[str, Any]] = []
+        thumb_buf = bytearray()
+        for vid, tbytes, tmime in items:
+            offset = len(thumb_buf)
+            length = len(tbytes)
+            thumb_buf.extend(tbytes)
+            thumb_entries.append(
+                {
+                    "version_id": vid,
+                    "thumb_offset": offset,
+                    "thumb_length": length,
+                    "thumb_mime": tmime,
+                }
+            )
+        resp_meta = {
+            "filename": filename,
+            "thumbnails": thumb_entries,
+        }
+        self._send_frame(
+            opcode="studio.get_version_thumbnails.ok",
+            payload=encode_envelope(resp_meta, bytes(thumb_buf)),
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
+    @opcode(
+        "studio.select_version",
+        request=StudioSelectVersionMeta,
+        response=StudioSelectVersionResult,
+        binary=False,
+    )
+    def handle_select_version(
+        self,
+        channel_id: int,
+        correlation_id: Optional[int],
+        raw_payload: bytes,
+    ) -> None:
+        meta, _ = decode_request_payload(raw_payload)
+        filename = str(meta.get("filename") or "")
+        version_id = str(meta.get("version_id") or "")
+        record = self.pipeline.select_version(filename, version_id)
+        processed_count, total_output_versions = self.pipeline.get_output_summary()
+        resp_meta = {
+            "file": record.to_metadata_dict(0, len(record.thumbnail_bytes)),
+            "processed_count": processed_count,
+            "total_output_versions": total_output_versions,
+            "can_undo": self.pipeline.can_undo,
+        }
+        self._send_frame(
+            opcode="studio.select_version.ok",
+            payload=encode_envelope(resp_meta, record.thumbnail_bytes),
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
+    @opcode(
+        "studio.delete_version",
+        request=StudioDeleteVersionMeta,
+        response=StudioDeleteVersionResult,
+        binary=False,
+    )
+    def handle_delete_version(
+        self,
+        channel_id: int,
+        correlation_id: Optional[int],
+        raw_payload: bytes,
+    ) -> None:
+        meta, _ = decode_request_payload(raw_payload)
+        filename = str(meta.get("filename") or "")
+        version_id = str(meta.get("version_id") or "")
+        record = self.pipeline.delete_version(filename, version_id)
+        processed_count, total_output_versions = self.pipeline.get_output_summary()
+        resp_meta = {
+            "file": record.to_metadata_dict(0, len(record.thumbnail_bytes)),
+            "deleted_version_id": version_id,
+            "processed_count": processed_count,
+            "total_output_versions": total_output_versions,
+            "can_undo": self.pipeline.can_undo,
+        }
+        self._send_frame(
+            opcode="studio.delete_version.ok",
+            payload=encode_envelope(resp_meta, record.thumbnail_bytes),
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
+    @opcode("studio.undo", request=None, response=StudioUndoResult, binary=False)
+    def handle_undo(self, channel_id: int, correlation_id: Optional[int]) -> None:
+        undo_res = self.pipeline.undo_last_action()
+        records: List[StudioFileRecord] = undo_res["records"]
+        entries, thumb_bytes = pack_records_with_thumbnails(records)
+        processed_count = sum(1 for r in records if r.has_outputs)
+        total_output_versions = sum(max(0, r.version_count - 1) for r in records)
+        resp_meta = {
+            "undone_tool": undo_res["undone_tool"],
+            "removed": undo_res["removed"],
+            "files": entries,
+            "processed_count": processed_count,
+            "total_output_versions": total_output_versions,
+            "can_undo": self.pipeline.can_undo,
+        }
+        self._send_frame(
+            opcode="studio.undo.ok",
+            payload=encode_envelope(resp_meta, thumb_bytes),
             channel_id=channel_id,
             correlation_id=correlation_id,
         )
@@ -466,12 +681,13 @@ class PhotoStudioWorker:
                     ),
                 )
                 entries, thumb_bytes = pack_records_with_thumbnails(records)
-                all_files = self.pipeline.list_files()
-                processed_count = sum(1 for r in all_files if r.is_processed)
+                processed_count, total_output_versions = self.pipeline.get_output_summary()
                 resp_meta = {
                     "job_id": job_id,
                     "processed_files": entries,
                     "processed_count": processed_count,
+                    "total_output_versions": total_output_versions,
+                    "can_undo": self.pipeline.can_undo,
                 }
                 self._send_frame(
                     opcode="studio.process.ok",
@@ -506,14 +722,15 @@ class PhotoStudioWorker:
         else:
             raise PipelineError("Specify 'filename' or set 'restore_all=true'.")
 
-        all_files = self.pipeline.list_files()
-        processed_count = sum(1 for r in all_files if r.is_processed)
+        processed_count, total_output_versions = self.pipeline.get_output_summary()
         self._send_frame(
             opcode="studio.restore.ok",
             payload=encode_envelope(
                 {
                     "restored_count": restored,
                     "processed_count": processed_count,
+                    "total_output_versions": total_output_versions,
+                    "can_undo": self.pipeline.can_undo,
                 }
             ),
             channel_id=channel_id,
@@ -562,6 +779,22 @@ class PhotoStudioWorker:
 
             if opcode_name == "studio.get_image":
                 self.handle_get_image(channel_id, correlation_id, payload)
+                return True
+
+            if opcode_name == "studio.get_version_thumbnails":
+                self.handle_get_version_thumbnails(channel_id, correlation_id, payload)
+                return True
+
+            if opcode_name == "studio.select_version":
+                self.handle_select_version(channel_id, correlation_id, payload)
+                return True
+
+            if opcode_name == "studio.delete_version":
+                self.handle_delete_version(channel_id, correlation_id, payload)
+                return True
+
+            if opcode_name == "studio.undo":
+                self.handle_undo(channel_id, correlation_id)
                 return True
 
             if opcode_name == "studio.process":

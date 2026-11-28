@@ -73,3 +73,46 @@ export function sliceToBlobUrl(
   const slice = sliceToUint8Array(binary, offset, length);
   return URL.createObjectURL(uint8ArrayToBlob(slice, mimeType));
 }
+
+export const STUDIO_APP_ID = 'dev.codingbro.ai-photo-studio';
+
+export function resolveStudioAppId(
+  pathname?: string,
+  search?: string,
+  fallbackAppId: string = STUDIO_APP_ID
+): string {
+  const rawSearch =
+    search !== undefined
+      ? search
+      : typeof window !== 'undefined'
+        ? window.location.search
+        : '';
+  if (rawSearch) {
+    try {
+      const params = new URLSearchParams(rawSearch);
+      const fromQuery = (params.get('app_id') || params.get('appId') || '').trim();
+      if (fromQuery) return fromQuery;
+    } catch {
+      // Ignore malformed query strings
+    }
+  }
+
+  const rawPath =
+    pathname !== undefined
+      ? pathname
+      : typeof window !== 'undefined'
+        ? window.location.pathname
+        : '';
+  const match = rawPath.match(/^\/apps\/([^/]+)/);
+  if (match && match[1]) {
+    try {
+      const decoded = decodeURIComponent(match[1]).trim();
+      if (decoded) return decoded;
+    } catch {
+      if (match[1].trim()) return match[1].trim();
+    }
+  }
+
+  return fallbackAppId;
+}
+

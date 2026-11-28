@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
+import json
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -56,11 +58,67 @@ SPANDREL_MODEL_SPECS: Dict[str, Dict[str, str]] = {
 }
 
 HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
+VERSION_ID_RE = re.compile(r"^v(\d+)$", re.IGNORECASE)
 THUMBNAIL_MAX_SIZE = (240, 240)
+STUDIO_META_FILENAME = ".studio_meta.json"
 
 
 class PipelineError(ValueError):
     """Domain error raised for invalid paths, formats, or processing options."""
+
+
+@dataclass(frozen=True)
+class StudioVersionRecord:
+    version_id: str
+    version_num: int
+    label: str
+    filename: str
+    extension: str
+    mime_type: str
+    size_bytes: int
+    width: int
+    height: int
+    modified_ms: int
+    is_original: bool
+    is_active_work: bool
+    can_delete: bool
+    dpi_x: Optional[float] = None
+    dpi_y: Optional[float] = None
+    color_mode: Optional[str] = None
+
+    def to_metadata_dict(self) -> Dict[str, Any]:
+        return {
+            "version_id": self.version_id,
+            "version_num": self.version_num,
+            "label": self.label,
+            "filename": self.filename,
+            "extension": self.extension,
+            "mime_type": self.mime_type,
+            "size_bytes": self.size_bytes,
+            "width": self.width,
+            "height": self.height,
+            "modified_ms": self.modified_ms,
+            "is_original": self.is_original,
+            "is_active_work": self.is_active_work,
+            "can_delete": self.can_delete,
+            "dpi_x": self.dpi_x,
+            "dpi_y": self.dpi_y,
+            "color_mode": self.color_mode,
+        }
+
+
+@dataclass(frozen=True)
+class UndoItem:
+    filename: str
+    created_version_id: str
+    created_path: Path
+    previous_active_version_id: str
+
+
+@dataclass(frozen=True)
+class UndoAction:
+    tool: str
+    items: Tuple[UndoItem, ...]
 
 
 @dataclass(frozen=True)
@@ -88,6 +146,10 @@ class StudioFileRecord:
     output_dpi_x: Optional[float] = None
     output_dpi_y: Optional[float] = None
     output_color_mode: Optional[str] = None
+    active_version_id: str = "original"
+    version_count: int = 1
+    has_outputs: bool = False
+    versions: Tuple[StudioVersionRecord, ...] = ()
 
     def to_metadata_dict(self, thumb_offset: int, thumb_length: int) -> Dict[str, Any]:
         return {
@@ -115,6 +177,10 @@ class StudioFileRecord:
             "output_dpi_x": self.output_dpi_x,
             "output_dpi_y": self.output_dpi_y,
             "output_color_mode": self.output_color_mode,
+            "active_version_id": self.active_version_id,
+            "version_count": self.version_count,
+            "has_outputs": self.has_outputs,
+            "versions": [v.to_metadata_dict() for v in self.versions],
         }
 
 
@@ -315,6 +381,9 @@ class StudioPipeline:
 
         self._gpu_semaphore = threading.Semaphore(1)
         self._model_lock = threading.Lock()
+        self._version_lock = threading.RLock()
+        self._undo_lock = threading.Lock()
+        self._undo_stack: List[UndoAction] = []
         self._cpu_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_cpu_workers or min(4, os.cpu_count() or 2),
             thread_name_prefix="studio-cpu",
@@ -325,6 +394,11 @@ class StudioPipeline:
         self._spandrel_runner = spandrel_runner
         self._rembg_runner = rembg_runner
         self._folder_opener = folder_opener
+
+    @property
+    def can_undo(self) -> bool:
+        with self._undo_lock:
+            return len(self._undo_stack) > 0
 
     def close(self) -> None:
         self._cpu_pool.shutdown(wait=False, cancel_futures=False)
@@ -368,22 +442,130 @@ class StudioPipeline:
                 raise PipelineError(f"Image '{cleaned}' not found in workspace.")
         return candidate
 
-    def _find_output_files_for_stem(self, stem: str) -> List[Path]:
-        if not self.output_dir.is_dir():
+    @staticmethod
+    def _format_version_id(version_num: int) -> str:
+        return f"v{version_num:03d}"
+
+    @staticmethod
+    def _normalize_version_id(version_id: str) -> str:
+        if not isinstance(version_id, str):
+            raise PipelineError("version_id must be a string.")
+        cleaned = version_id.strip()
+        if cleaned.lower() == "original":
+            return "original"
+        match = VERSION_ID_RE.match(cleaned)
+        if not match:
+            raise PipelineError(f"Invalid version_id '{version_id}'.")
+        num = int(match.group(1))
+        if num <= 0:
+            raise PipelineError(f"Invalid version_id '{version_id}'.")
+        return f"v{num:03d}"
+
+    def _version_dir(self, stem: str) -> Path:
+        if not stem or stem.startswith(".") or "/" in stem or "\\" in stem or ".." in stem:
+            raise PipelineError(f"Invalid file stem '{stem}'.")
+        candidate = self.output_dir / stem
+        if candidate.parent.resolve() != self.output_dir.resolve():
+            raise PipelineError(f"Path traversal rejected for stem '{stem}'.")
+        return candidate
+
+    def _meta_path(self, stem: str) -> Path:
+        return self._version_dir(stem) / STUDIO_META_FILENAME
+
+    def _list_output_versions(self, stem: str) -> List[Tuple[int, str, Path]]:
+        """Returns sorted [(version_num, version_id, path), ...] from output/<stem>/."""
+        vdir = self._version_dir(stem)
+        if not vdir.is_dir() or vdir.is_symlink():
             return []
-        matches: List[Path] = []
-        for entry in sorted(self.output_dir.iterdir(), key=lambda p: p.name.lower()):
+        pattern = re.compile(rf"^{re.escape(stem)}-v(\d+)(\.[^.]+)$")
+        items: List[Tuple[int, str, Path]] = []
+        for entry in vdir.iterdir():
             if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
                 continue
             if entry.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
-            if entry.stem == stem:
-                matches.append(entry)
-        return matches
+            m = pattern.match(entry.name)
+            if not m:
+                continue
+            num = int(m.group(1))
+            if num <= 0:
+                continue
+            items.append((num, self._format_version_id(num), entry))
+        items.sort(key=lambda t: (t[0], t[2].name.lower()))
+        return items
+
+    def _read_active_version_id(
+        self,
+        stem: str,
+        versions: Optional[List[Tuple[int, str, Path]]] = None,
+    ) -> str:
+        items = versions if versions is not None else self._list_output_versions(stem)
+        if not items:
+            return "original"
+
+        valid_ids = {vid for _, vid, _ in items}
+        meta_file = self._meta_path(stem)
+        if meta_file.is_file() and not meta_file.is_symlink():
+            try:
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                raw_active = data.get("active_version_id") if isinstance(data, dict) else None
+                if isinstance(raw_active, str):
+                    norm = self._normalize_version_id(raw_active)
+                    if norm == "original" or norm in valid_ids:
+                        return norm
+            except Exception:
+                pass
+        return items[-1][1]
+
+    def _write_active_version_id(self, stem: str, version_id: str) -> None:
+        vdir = self._version_dir(stem)
+        if not vdir.is_dir():
+            if version_id == "original":
+                return
+            vdir.mkdir(parents=True, exist_ok=True)
+        meta_file = self._meta_path(stem)
+        tmp_meta = vdir / f".tmp_meta_{uuid.uuid4().hex}.json"
+        try:
+            tmp_meta.write_text(
+                json.dumps({"active_version_id": version_id}, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_meta, meta_file)
+        finally:
+            if tmp_meta.exists():
+                tmp_meta.unlink(missing_ok=True)
+
+    def _cleanup_empty_version_dir(self, stem: str) -> None:
+        vdir = self._version_dir(stem)
+        if not vdir.is_dir() or vdir.is_symlink():
+            return
+        if self._list_output_versions(stem):
+            return
+        meta_file = self._meta_path(stem)
+        if meta_file.exists():
+            meta_file.unlink(missing_ok=True)
+        for leftover in list(vdir.iterdir()):
+            if leftover.name.startswith(".tmp_"):
+                leftover.unlink(missing_ok=True)
+        try:
+            vdir.rmdir()
+        except OSError:
+            pass
+
+    def _find_output_files_for_stem(self, stem: str) -> List[Path]:
+        return [path for _, _, path in self._list_output_versions(stem)]
 
     def find_output_file(self, stem: str) -> Optional[Path]:
-        matches = self._find_output_files_for_stem(stem)
-        return matches[0] if matches else None
+        items = self._list_output_versions(stem)
+        if not items:
+            return None
+        active_id = self._read_active_version_id(stem, items)
+        if active_id == "original":
+            return None
+        for _, vid, path in items:
+            if vid == active_id:
+                return path
+        return items[-1][2]
 
     def resolve_active_source(self, filename: str) -> Tuple[Path, Path, bool]:
         """Returns (original_path, active_source_path, is_chained_from_output)."""
@@ -421,29 +603,66 @@ class StudioPipeline:
             orig_w, orig_h = im.size
             orig_dpi_x, orig_dpi_y, orig_color_mode = self._extract_image_meta(im)
 
-        output_path = self.find_output_file(orig_path.stem)
-        is_processed = output_path is not None
-        out_name: Optional[str] = None
-        out_mime: Optional[str] = None
-        out_size: Optional[int] = None
-        out_w: Optional[int] = None
-        out_h: Optional[int] = None
-        out_dpi_x: Optional[float] = None
-        out_dpi_y: Optional[float] = None
-        out_color_mode: Optional[str] = None
+        with self._version_lock:
+            output_items = self._list_output_versions(orig_path.stem)
+            active_id = self._read_active_version_id(orig_path.stem, output_items)
 
-        preview_path = orig_path
-        if output_path is not None:
-            preview_path = output_path
-            out_stat = output_path.stat()
-            out_name = output_path.name
-            out_mime = _mime_for_extension(output_path.suffix)
-            out_size = out_stat.st_size
-            with Image.open(output_path) as out_im:
-                out_w, out_h = out_im.size
-                out_dpi_x, out_dpi_y, out_color_mode = self._extract_image_meta(out_im)
+        versions: List[StudioVersionRecord] = [
+            StudioVersionRecord(
+                version_id="original",
+                version_num=0,
+                label="Оригінал",
+                filename=orig_path.name,
+                extension=orig_path.suffix.lower().lstrip("."),
+                mime_type=_mime_for_extension(orig_path.suffix),
+                size_bytes=stat.st_size,
+                width=orig_w,
+                height=orig_h,
+                modified_ms=int(stat.st_mtime * 1000),
+                is_original=True,
+                is_active_work=(active_id == "original"),
+                can_delete=False,
+                dpi_x=orig_dpi_x,
+                dpi_y=orig_dpi_y,
+                color_mode=orig_color_mode,
+            )
+        ]
 
+        active_output_path: Optional[Path] = None
+        active_output_rec: Optional[StudioVersionRecord] = None
+        for num, vid, vpath in output_items:
+            vstat = vpath.stat()
+            with Image.open(vpath) as vim:
+                vw, vh = vim.size
+                vdpi_x, vdpi_y, vcolor_mode = self._extract_image_meta(vim)
+            is_act = active_id == vid
+            vrec = StudioVersionRecord(
+                version_id=vid,
+                version_num=num,
+                label=vid,
+                filename=vpath.name,
+                extension=vpath.suffix.lower().lstrip("."),
+                mime_type=_mime_for_extension(vpath.suffix),
+                size_bytes=vstat.st_size,
+                width=vw,
+                height=vh,
+                modified_ms=int(vstat.st_mtime * 1000),
+                is_original=False,
+                is_active_work=is_act,
+                can_delete=True,
+                dpi_x=vdpi_x,
+                dpi_y=vdpi_y,
+                color_mode=vcolor_mode,
+            )
+            versions.append(vrec)
+            if is_act:
+                active_output_path = vpath
+                active_output_rec = vrec
+
+        is_processed = active_output_rec is not None
+        preview_path = active_output_path if active_output_path is not None else orig_path
         thumb_bytes, thumb_mime = self._create_thumbnail(preview_path)
+
         return StudioFileRecord(
             filename=orig_path.name,
             stem=orig_path.stem,
@@ -454,20 +673,24 @@ class StudioPipeline:
             height=orig_h,
             modified_ms=int(stat.st_mtime * 1000),
             is_processed=is_processed,
-            output_filename=out_name,
-            output_mime_type=out_mime,
-            output_size_bytes=out_size,
-            output_width=out_w,
-            output_height=out_h,
+            output_filename=active_output_rec.filename if active_output_rec else None,
+            output_mime_type=active_output_rec.mime_type if active_output_rec else None,
+            output_size_bytes=active_output_rec.size_bytes if active_output_rec else None,
+            output_width=active_output_rec.width if active_output_rec else None,
+            output_height=active_output_rec.height if active_output_rec else None,
             thumbnail_bytes=thumb_bytes,
             thumbnail_mime=thumb_mime,
             dpi_x=orig_dpi_x,
             dpi_y=orig_dpi_y,
             color_mode=orig_color_mode,
             source="workspace",
-            output_dpi_x=out_dpi_x,
-            output_dpi_y=out_dpi_y,
-            output_color_mode=out_color_mode,
+            output_dpi_x=active_output_rec.dpi_x if active_output_rec else None,
+            output_dpi_y=active_output_rec.dpi_y if active_output_rec else None,
+            output_color_mode=active_output_rec.color_mode if active_output_rec else None,
+            active_version_id=active_id,
+            version_count=len(versions),
+            has_outputs=len(output_items) > 0,
+            versions=tuple(versions),
         )
 
     def _create_thumbnail(self, image_path: Path) -> Tuple[bytes, str]:
@@ -479,6 +702,19 @@ class StudioPipeline:
             buf = io.BytesIO()
             im.save(buf, format="WEBP", quality=82, method=4)
             return buf.getvalue(), "image/webp"
+
+    def get_version_thumbnails(self, filename: str) -> List[Tuple[str, bytes, str]]:
+        """Generates WebP thumbnails for original and all saved intermediate versions."""
+        orig_path = self.validate_filename(filename, allow_missing=False)
+        with self._version_lock:
+            output_items = self._list_output_versions(orig_path.stem)
+        targets: List[Tuple[str, Path]] = [("original", orig_path)]
+        targets.extend((vid, path) for _, vid, path in output_items)
+        results: List[Tuple[str, bytes, str]] = []
+        for vid, path in targets:
+            thumb_bytes, thumb_mime = self._create_thumbnail(path)
+            results.append((vid, thumb_bytes, thumb_mime))
+        return results
 
     def list_files(self) -> List[StudioFileRecord]:
         """Scans working_dir for supported images only, ignoring output/, hidden, and non-image files."""
@@ -548,14 +784,62 @@ class StudioPipeline:
 
         return self._build_file_record(target)
 
+    def count_total_output_versions(self) -> int:
+        if not self.output_dir.is_dir():
+            return 0
+        total = 0
+        with self._version_lock:
+            for subdir in self.output_dir.iterdir():
+                if subdir.name.startswith(".") or subdir.is_symlink() or not subdir.is_dir():
+                    continue
+                total += len(self._list_output_versions(subdir.name))
+        return total
+
+    def get_output_summary(self) -> Tuple[int, int]:
+        """Returns (files_with_outputs_count, total_output_versions) without decoding images."""
+        processed_files = 0
+        total_versions = 0
+        with self._version_lock:
+            for entry in self.working_dir.iterdir():
+                if entry.name == "output" or entry.name.startswith("."):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                    continue
+                cnt = len(self._list_output_versions(entry.stem))
+                if cnt > 0:
+                    processed_files += 1
+                    total_versions += cnt
+        return processed_files, total_versions
+
     def get_image_bytes(
         self,
         filename: str,
         variant: str = "both",
+        version_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Reads raw original and/or processed image bytes without modifying files."""
+        """Reads raw original and/or specific processed version bytes without modifying files."""
         orig_path = self.validate_filename(filename, allow_missing=False)
-        output_path = self.find_output_file(orig_path.stem)
+        with self._version_lock:
+            output_items = self._list_output_versions(orig_path.stem)
+            output_path: Optional[Path] = None
+            output_vid: Optional[str] = None
+            if version_id is not None and version_id.strip() != "":
+                norm_vid = self._normalize_version_id(version_id)
+                if norm_vid != "original":
+                    match = next(((vid, p) for _, vid, p in output_items if vid == norm_vid), None)
+                    if match is None:
+                        raise PipelineError(f"Version '{norm_vid}' not found for '{orig_path.name}'.")
+                    output_vid, output_path = match
+            else:
+                active_id = self._read_active_version_id(orig_path.stem, output_items)
+                if active_id != "original" and output_items:
+                    match = next(((vid, p) for _, vid, p in output_items if vid == active_id), None)
+                    if match is None:
+                        output_vid, output_path = output_items[-1][1], output_items[-1][2]
+                    else:
+                        output_vid, output_path = match
 
         orig_bytes = b""
         orig_mime = _mime_for_extension(orig_path.suffix)
@@ -565,7 +849,7 @@ class StudioPipeline:
 
         if variant in ("original", "both"):
             orig_bytes = orig_path.read_bytes()
-        if variant in ("output", "both") and output_path is not None:
+        if variant in ("output", "both") and output_path is not None and output_path.is_file():
             out_bytes = output_path.read_bytes()
             out_mime = _mime_for_extension(output_path.suffix)
             out_name = output_path.name
@@ -573,6 +857,7 @@ class StudioPipeline:
         return {
             "filename": orig_path.name,
             "is_processed": output_path is not None,
+            "output_version_id": output_vid,
             "original_mime": orig_mime,
             "original_bytes": orig_bytes,
             "output_filename": out_name,
@@ -580,51 +865,169 @@ class StudioPipeline:
             "output_bytes": out_bytes,
         }
 
+    def select_version(self, filename: str, version_id: str) -> StudioFileRecord:
+        """Persists the active working version ('original' or 'vNNN') without deleting history."""
+        orig_path = self.validate_filename(filename, allow_missing=False)
+        norm_vid = self._normalize_version_id(version_id)
+        with self._version_lock:
+            output_items = self._list_output_versions(orig_path.stem)
+            if norm_vid != "original":
+                valid_ids = {vid for _, vid, _ in output_items}
+                if norm_vid not in valid_ids:
+                    raise PipelineError(f"Version '{norm_vid}' not found for '{orig_path.name}'.")
+            self._write_active_version_id(orig_path.stem, norm_vid)
+        return self._build_file_record(orig_path)
+
+    def _prune_undo_stack(
+        self,
+        *,
+        filename: Optional[str] = None,
+        version_id: Optional[str] = None,
+    ) -> None:
+        with self._undo_lock:
+            if filename is None:
+                self._undo_stack.clear()
+                return
+            next_stack: List[UndoAction] = []
+            for action in self._undo_stack:
+                kept_items = tuple(
+                    item
+                    for item in action.items
+                    if not (
+                        item.filename == filename
+                        and (version_id is None or item.created_version_id == version_id)
+                    )
+                )
+                if kept_items:
+                    next_stack.append(UndoAction(tool=action.tool, items=kept_items))
+            self._undo_stack = next_stack
+
+    def delete_version(self, filename: str, version_id: str) -> StudioFileRecord:
+        """Deletes a specific intermediate version file and safely updates active fallback."""
+        orig_path = self.validate_filename(filename, allow_missing=False)
+        norm_vid = self._normalize_version_id(version_id)
+        if norm_vid == "original":
+            raise PipelineError("Original version cannot be deleted.")
+
+        with self._version_lock:
+            output_items = self._list_output_versions(orig_path.stem)
+            prev_active_id = self._read_active_version_id(orig_path.stem, output_items)
+            target_entry = next(
+                ((num, vid, path) for num, vid, path in output_items if vid == norm_vid),
+                None,
+            )
+            if target_entry is None:
+                raise PipelineError(f"Version '{norm_vid}' not found for '{orig_path.name}'.")
+
+            deleted_num, _vid, target_path = target_entry
+            target_path.unlink(missing_ok=True)
+            self._prune_undo_stack(filename=orig_path.name, version_id=norm_vid)
+
+            remaining = self._list_output_versions(orig_path.stem)
+            if not remaining:
+                self._cleanup_empty_version_dir(orig_path.stem)
+            elif prev_active_id == norm_vid:
+                smaller = [(num, vid) for num, vid, _ in remaining if num < deleted_num]
+                new_active = smaller[-1][1] if smaller else remaining[-1][1]
+                self._write_active_version_id(orig_path.stem, new_active)
+
+        return self._build_file_record(orig_path)
+
+    def undo_last_action(self) -> Dict[str, Any]:
+        """Reverts the latest processing action, deleting created file(s) from disk."""
+        with self._undo_lock:
+            if not self._undo_stack:
+                raise PipelineError("Nothing to undo.")
+            action = self._undo_stack.pop()
+
+        removed: List[Dict[str, str]] = []
+        with self._version_lock:
+            for item in action.items:
+                if item.created_path.exists():
+                    item.created_path.unlink(missing_ok=True)
+                removed.append(
+                    {
+                        "filename": item.filename,
+                        "version_id": item.created_version_id,
+                    }
+                )
+                try:
+                    orig_path = self.validate_filename(item.filename, allow_missing=False)
+                except PipelineError:
+                    continue
+                remaining = self._list_output_versions(orig_path.stem)
+                if not remaining:
+                    self._cleanup_empty_version_dir(orig_path.stem)
+                else:
+                    valid_ids = {vid for _, vid, _ in remaining}
+                    if item.previous_active_version_id == "original" or item.previous_active_version_id in valid_ids:
+                        restored_active = item.previous_active_version_id
+                    else:
+                        restored_active = remaining[-1][1]
+                    self._write_active_version_id(orig_path.stem, restored_active)
+
+        records = self.list_files()
+        return {
+            "undone_tool": action.tool,
+            "removed": removed,
+            "records": records,
+        }
+
     def restore_file(self, filename: str) -> bool:
-        """Removes processed output file(s) for filename while preserving the original."""
+        """Removes all processed versions and output/<stem>/ for filename while preserving the original."""
         orig_path = self.validate_filename(filename, allow_missing=False)
         removed = False
-        for out_file in self._find_output_files_for_stem(orig_path.stem):
-            out_file.unlink(missing_ok=True)
-            removed = True
+        with self._version_lock:
+            vdir = self._version_dir(orig_path.stem)
+            if vdir.is_dir() and not vdir.is_symlink():
+                removed = len(self._list_output_versions(orig_path.stem)) > 0
+                shutil.rmtree(vdir, ignore_errors=False)
+            self._prune_undo_stack(filename=orig_path.name)
         return removed
 
     def restore_all(self) -> int:
-        """Removes all processed files inside output/ without touching originals."""
-        if not self.output_dir.is_dir():
-            return 0
-        count = 0
-        for entry in list(self.output_dir.iterdir()):
-            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
-                continue
-            entry.unlink(missing_ok=True)
-            count += 1
-        return count
+        """Removes all processed version folders inside output/ without touching originals."""
+        with self._version_lock:
+            if not self.output_dir.is_dir():
+                self._prune_undo_stack()
+                return 0
+            count = 0
+            for entry in list(self.output_dir.iterdir()):
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    count += len(self._list_output_versions(entry.name))
+                    shutil.rmtree(entry, ignore_errors=False)
+                elif entry.is_file():
+                    entry.unlink(missing_ok=True)
+                    count += 1
+            self._prune_undo_stack()
+            return count
 
     def create_output_zip(self) -> Tuple[bytes, int]:
-        """Packages all processed files in output/ into a single in-memory ZIP archive."""
-        if not self.output_dir.is_dir():
-            raise PipelineError("No processed files available in output/.")
-        files = [
-            entry
-            for entry in sorted(self.output_dir.iterdir(), key=lambda p: p.name.lower())
-            if not entry.name.startswith(".")
-            and not entry.is_symlink()
-            and entry.is_file()
-            and entry.suffix.lower() in SUPPORTED_EXTENSIONS
-        ]
-        if not files:
+        """Packages all processed version files in output/<stem>/ into an in-memory ZIP archive."""
+        with self._version_lock:
+            if not self.output_dir.is_dir():
+                raise PipelineError("No processed files available in output/.")
+            entries: List[Tuple[str, Path]] = []
+            for subdir in sorted(self.output_dir.iterdir(), key=lambda p: p.name.lower()):
+                if subdir.name.startswith(".") or subdir.is_symlink() or not subdir.is_dir():
+                    continue
+                for _, _, item in self._list_output_versions(subdir.name):
+                    entries.append((f"{subdir.name}/{item.name}", item))
+
+        if not entries:
             raise PipelineError("No processed files available in output/.")
 
         def _build_zip() -> bytes:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for item in files:
-                    zf.write(item, arcname=item.name)
+                for arcname, item in entries:
+                    zf.write(item, arcname=arcname)
             return buf.getvalue()
 
         zip_bytes = self._cpu_pool.submit(_build_zip).result()
-        return zip_bytes, len(files)
+        return zip_bytes, len(entries)
 
     def open_working_dir(self) -> Dict[str, Any]:
         """Opens working_dir in the host operating system file manager."""
@@ -706,7 +1109,7 @@ class StudioPipeline:
         output_format: str,
         *,
         force_alpha_if_auto: bool = False,
-    ) -> Path:
+    ) -> Tuple[Path, str]:
         ext = self._resolve_output_extension(
             orig_path,
             source_path,
@@ -714,7 +1117,6 @@ class StudioPipeline:
             image,
             force_alpha_if_auto=force_alpha_if_auto,
         )
-        target = self.output_dir / f"{orig_path.stem}.{ext}"
         pil_format = _pil_save_format(ext)
 
         img_to_save = image
@@ -737,20 +1139,25 @@ class StudioPipeline:
                 img_to_save = img_to_save.convert("RGBA")
             save_kwargs = {"optimize": True}
 
-        tmp_path = self.output_dir / f".tmp_{uuid.uuid4().hex}.{ext}"
-        try:
-            img_to_save.save(tmp_path, format=pil_format, **save_kwargs)
-            os.replace(tmp_path, target)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
+        with self._version_lock:
+            vdir = self._version_dir(orig_path.stem)
+            vdir.mkdir(parents=True, exist_ok=True)
+            existing = self._list_output_versions(orig_path.stem)
+            next_num = max((num for num, _, _ in existing), default=0) + 1
+            version_id = self._format_version_id(next_num)
+            target = vdir / f"{orig_path.stem}-{version_id}.{ext}"
 
-        # Remove stale output files with the same stem but different extension
-        for stale in self._find_output_files_for_stem(orig_path.stem):
-            if stale != target:
-                stale.unlink(missing_ok=True)
+            tmp_path = vdir / f".tmp_{uuid.uuid4().hex}.{ext}"
+            try:
+                img_to_save.save(tmp_path, format=pil_format, **save_kwargs)
+                os.replace(tmp_path, target)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
 
-        return target
+            self._write_active_version_id(orig_path.stem, version_id)
+
+        return target, version_id
 
     # --- Model Loading & AI Runners ---
 
@@ -1272,20 +1679,31 @@ class StudioPipeline:
 
     # --- Public Processing Entrypoint ---
 
-    def process_file(
+    def _process_file_internal(
         self,
         filename: str,
         tool: str,
         params: Optional[Dict[str, Any]] = None,
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, float], None]] = None,
-    ) -> StudioFileRecord:
-        """Processes a single image non-destructively, chaining from output/ if present."""
+    ) -> Tuple[StudioFileRecord, UndoItem]:
+        """Processes a single image non-destructively from its active working version."""
         opts = dict(params or {})
         tool_name = (tool or "").strip().lower()
         emit = on_progress or (lambda _stage, _pct: None)
 
-        orig_path, source_path, _is_chained = self.resolve_active_source(filename)
+        with self._version_lock:
+            orig_path = self.validate_filename(filename, allow_missing=False)
+            output_items = self._list_output_versions(orig_path.stem)
+            prev_active_id = self._read_active_version_id(orig_path.stem, output_items)
+            if prev_active_id == "original" or not output_items:
+                source_path = orig_path
+            else:
+                source_path = next(
+                    (p for _, vid, p in output_items if vid == prev_active_id),
+                    orig_path,
+                )
+
         emit("loading_image", 5.0)
 
         with Image.open(source_path) as raw_im:
@@ -1309,15 +1727,43 @@ class StudioPipeline:
             raise PipelineError(f"Unsupported tool '{tool}'.")
 
         emit("saving", 95.0)
-        self._save_output_image(
+        target, new_version_id = self._save_output_image(
             orig_path,
             source_path,
             result_img,
             output_format,
             force_alpha_if_auto=force_alpha_if_auto,
         )
+        undo_item = UndoItem(
+            filename=orig_path.name,
+            created_version_id=new_version_id,
+            created_path=target,
+            previous_active_version_id=prev_active_id,
+        )
+        record = self._build_file_record(orig_path)
         emit("complete", 100.0)
-        return self._build_file_record(orig_path)
+        return record, undo_item
+
+    def process_file(
+        self,
+        filename: str,
+        tool: str,
+        params: Optional[Dict[str, Any]] = None,
+        output_format: str = "auto",
+        on_progress: Optional[Callable[[str, float], None]] = None,
+    ) -> StudioFileRecord:
+        """Processes a single image non-destructively and records a single Undo action."""
+        tool_name = (tool or "").strip().lower()
+        record, undo_item = self._process_file_internal(
+            filename,
+            tool_name,
+            params=params,
+            output_format=output_format,
+            on_progress=on_progress,
+        )
+        with self._undo_lock:
+            self._undo_stack.append(UndoAction(tool=tool_name, items=(undo_item,)))
+        return record
 
     def process_batch(
         self,
@@ -1327,7 +1773,7 @@ class StudioPipeline:
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, int, int, float, str], None]] = None,
     ) -> List[StudioFileRecord]:
-        """Processes one or more files sequentially or concurrently (CPU) with progress."""
+        """Processes one or more files sequentially or concurrently (CPU) as one Undo batch."""
         file_list = list(filenames)
         if not file_list:
             raise PipelineError("No files specified for processing.")
@@ -1339,6 +1785,7 @@ class StudioPipeline:
             lock = threading.Lock()
             completed = 0
             max_overall = 0.0
+            undo_entries: List[Tuple[int, UndoItem]] = []
 
             def _worker(idx: int, fname: str) -> StudioFileRecord:
                 nonlocal completed, max_overall
@@ -1353,7 +1800,7 @@ class StudioPipeline:
                         display_idx = min(completed, total - 1)
                         on_progress(fname, display_idx, total, max_overall, stage)
 
-                rec = self.process_file(
+                rec, undo_item = self._process_file_internal(
                     fname,
                     tool_name,
                     params=params,
@@ -1361,6 +1808,7 @@ class StudioPipeline:
                     on_progress=_item_prog,
                 )
                 with lock:
+                    undo_entries.append((idx, undo_item))
                     completed += 1
                     raw_overall = (completed / total) * 100.0
                     max_overall = max(max_overall, min(100.0, raw_overall))
@@ -1370,22 +1818,38 @@ class StudioPipeline:
                 return rec
 
             futures = [self._cpu_pool.submit(_worker, i, f) for i, f in enumerate(file_list)]
-            for fut in futures:
-                results.append(fut.result())
+            try:
+                for fut in futures:
+                    results.append(fut.result())
+            finally:
+                with lock:
+                    ordered_items = tuple(
+                        item for _, item in sorted(undo_entries, key=lambda pair: pair[0])
+                    )
+                if ordered_items:
+                    with self._undo_lock:
+                        self._undo_stack.append(UndoAction(tool=tool_name, items=ordered_items))
             return results
 
-        for idx, fname in enumerate(file_list):
-            def _item_prog(stage: str, pct: float, _idx: int = idx, _fname: str = fname) -> None:
-                if on_progress is not None:
-                    overall = ((_idx + pct / 100.0) / total) * 100.0
-                    on_progress(_fname, _idx, total, min(100.0, overall), stage)
+        undo_items: List[UndoItem] = []
+        try:
+            for idx, fname in enumerate(file_list):
+                def _item_prog(stage: str, pct: float, _idx: int = idx, _fname: str = fname) -> None:
+                    if on_progress is not None:
+                        overall = ((_idx + pct / 100.0) / total) * 100.0
+                        on_progress(_fname, _idx, total, min(100.0, overall), stage)
 
-            rec = self.process_file(
-                fname,
-                tool_name,
-                params=params,
-                output_format=output_format,
-                on_progress=_item_prog,
-            )
-            results.append(rec)
+                rec, undo_item = self._process_file_internal(
+                    fname,
+                    tool_name,
+                    params=params,
+                    output_format=output_format,
+                    on_progress=_item_prog,
+                )
+                undo_items.append(undo_item)
+                results.append(rec)
+        finally:
+            if undo_items:
+                with self._undo_lock:
+                    self._undo_stack.append(UndoAction(tool=tool_name, items=tuple(undo_items)))
         return results

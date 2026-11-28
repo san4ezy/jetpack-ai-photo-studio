@@ -127,7 +127,9 @@ class TestStudioPipeline(unittest.TestCase):
         (self.work_dir / ".secret.png").write_bytes(_make_png_bytes())
         (self.work_dir / "notes.txt").write_text("hello", encoding="utf-8")
         (self.work_dir / "subdir").mkdir()
-        (self.work_dir / "output" / "photo.png").write_bytes(_make_png_bytes())
+        photo_vdir = self.work_dir / "output" / "photo"
+        photo_vdir.mkdir(parents=True, exist_ok=True)
+        (photo_vdir / "photo-v001.png").write_bytes(_make_png_bytes())
 
         records = self.pipeline.list_files()
         names = [r.filename for r in records]
@@ -135,8 +137,13 @@ class TestStudioPipeline(unittest.TestCase):
 
         by_name = {r.filename: r for r in records}
         self.assertFalse(by_name["icon.PNG"].is_processed)
+        self.assertEqual(by_name["icon.PNG"].version_count, 1)
+        self.assertFalse(by_name["icon.PNG"].has_outputs)
         self.assertTrue(by_name["photo.jpg"].is_processed)
-        self.assertEqual(by_name["photo.jpg"].output_filename, "photo.png")
+        self.assertTrue(by_name["photo.jpg"].has_outputs)
+        self.assertEqual(by_name["photo.jpg"].active_version_id, "v001")
+        self.assertEqual(by_name["photo.jpg"].version_count, 2)
+        self.assertEqual(by_name["photo.jpg"].output_filename, "photo-v001.png")
 
     def test_rich_metadata_dpi_and_color_mode_extracted(self) -> None:
         im = Image.new("RGB", (64, 48), (10, 20, 30))
@@ -150,44 +157,112 @@ class TestStudioPipeline(unittest.TestCase):
         self.assertAlmostEqual(rec.dpi_x or 0, 300.0, places=0)
         self.assertAlmostEqual(rec.dpi_y or 0, 300.0, places=0)
         self.assertEqual(rec.output_color_mode, "RGB")
+        self.assertEqual(len(rec.versions), 2)
+        self.assertAlmostEqual(rec.versions[0].dpi_x or 0, 300.0, places=0)
 
-    def test_non_destructive_chaining_and_format_replacement(self) -> None:
+    def test_non_destructive_chaining_preserves_intermediate_versions_across_formats(self) -> None:
         orig_bytes = _make_jpg_bytes(40, 30)
         orig_path = self.work_dir / "portrait.jpg"
         orig_path.write_bytes(orig_bytes)
         orig_sha = hashlib.sha256(orig_bytes).hexdigest()
 
-        # Step 1: resize to 80x60 -> writes output/portrait.jpg
+        # Step 1: resize to 80x60 -> writes output/portrait/portrait-v001.jpg
         rec1 = self.pipeline.process_file("portrait.jpg", "resize", {"width": 80, "height": 60, "keep_aspect": False})
         self.assertTrue(rec1.is_processed)
-        self.assertEqual(rec1.output_filename, "portrait.jpg")
+        self.assertEqual(rec1.active_version_id, "v001")
+        self.assertEqual(rec1.version_count, 2)
+        self.assertEqual(rec1.output_filename, "portrait-v001.jpg")
         self.assertEqual((rec1.output_width, rec1.output_height), (80, 60))
 
-        # Step 2: upscale 2x chains on output/portrait.jpg (80x60 -> 160x120) and converts to webp
+        # Step 2: upscale 2x chains on v001 (80x60 -> 160x120) and converts to webp -> portrait-v002.webp
         rec2 = self.pipeline.process_file("portrait.jpg", "upscale", {"scale": 2}, output_format="webp")
-        self.assertEqual(rec2.output_filename, "portrait.webp")
+        self.assertEqual(rec2.active_version_id, "v002")
+        self.assertEqual(rec2.version_count, 3)
+        self.assertEqual(rec2.output_filename, "portrait-v002.webp")
         self.assertEqual((rec2.output_width, rec2.output_height), (160, 120))
 
-        # Stale output/portrait.jpg must be replaced by output/portrait.webp
-        self.assertFalse((self.work_dir / "output" / "portrait.jpg").exists())
-        self.assertTrue((self.work_dir / "output" / "portrait.webp").exists())
+        # Both intermediate versions must coexist on disk
+        self.assertTrue((self.work_dir / "output" / "portrait" / "portrait-v001.jpg").is_file())
+        self.assertTrue((self.work_dir / "output" / "portrait" / "portrait-v002.webp").is_file())
 
         # Original portrait.jpg must remain byte-for-byte unchanged
         self.assertEqual(hashlib.sha256(orig_path.read_bytes()).hexdigest(), orig_sha)
+
+    def test_branching_from_v001_and_original_creates_monotonic_versions(self) -> None:
+        (self.work_dir / "branch.png").write_bytes(_make_png_bytes(40, 20))
+        r1 = self.pipeline.process_file("branch.png", "resize", {"width": 80, "height": 40, "keep_aspect": False})
+        self.assertEqual(r1.active_version_id, "v001")
+        r2 = self.pipeline.process_file("branch.png", "resize", {"width": 120, "height": 60, "keep_aspect": False})
+        self.assertEqual(r2.active_version_id, "v002")
+
+        # Select v001 as active base and branch -> should produce v003 from 80x40 (upscale 2x -> 160x80)
+        selected_v1 = self.pipeline.select_version("branch.png", "v001")
+        self.assertEqual(selected_v1.active_version_id, "v001")
+        self.assertTrue(selected_v1.is_processed)
+        self.assertEqual((selected_v1.output_width, selected_v1.output_height), (80, 40))
+
+        r3 = self.pipeline.process_file("branch.png", "upscale", {"scale": 2})
+        self.assertEqual(r3.active_version_id, "v003")
+        self.assertEqual((r3.output_width, r3.output_height), (160, 80))
+
+        # Select original as active base without deleting v001..v003, then process -> produces v004 from 40x20
+        selected_orig = self.pipeline.select_version("branch.png", "original")
+        self.assertEqual(selected_orig.active_version_id, "original")
+        self.assertFalse(selected_orig.is_processed)
+        self.assertTrue(selected_orig.has_outputs)
+        self.assertEqual(selected_orig.version_count, 4)
+
+        r4 = self.pipeline.process_file("branch.png", "upscale", {"scale": 2})
+        self.assertEqual(r4.active_version_id, "v004")
+        self.assertEqual((r4.output_width, r4.output_height), (80, 40))
+        self.assertEqual([v.version_id for v in r4.versions], ["original", "v001", "v002", "v003", "v004"])
+
+    def test_intermediate_deletion_monotonic_counter_and_active_fallback(self) -> None:
+        (self.work_dir / "del.png").write_bytes(_make_png_bytes(40, 20))
+        self.pipeline.process_file("del.png", "resize", {"width": 20, "height": 10, "keep_aspect": False})
+        self.pipeline.process_file("del.png", "resize", {"width": 30, "height": 15, "keep_aspect": False})
+        self.pipeline.process_file("del.png", "resize", {"width": 40, "height": 20, "keep_aspect": False})
+
+        # Delete middle non-active version v002 -> next save still creates v004
+        rec_after_mid = self.pipeline.delete_version("del.png", "v002")
+        self.assertEqual([v.version_id for v in rec_after_mid.versions], ["original", "v001", "v003"])
+        self.assertEqual(rec_after_mid.active_version_id, "v003")
+        self.assertFalse((self.work_dir / "output" / "del" / "del-v002.png").exists())
+
+        rec_v4 = self.pipeline.process_file("del.png", "resize", {"width": 50, "height": 25, "keep_aspect": False})
+        self.assertEqual(rec_v4.active_version_id, "v004")
+
+        # Deleting currently active v004 falls back safely to v003
+        rec_fallback = self.pipeline.delete_version("del.png", "v004")
+        self.assertEqual(rec_fallback.active_version_id, "v003")
+        self.assertTrue(rec_fallback.is_processed)
+
+        # Deleting all remaining versions falls back to original and removes output/del/
+        self.pipeline.delete_version("del.png", "v003")
+        rec_empty = self.pipeline.delete_version("del.png", "v001")
+        self.assertEqual(rec_empty.active_version_id, "original")
+        self.assertFalse(rec_empty.is_processed)
+        self.assertFalse(rec_empty.has_outputs)
+        self.assertEqual(rec_empty.version_count, 1)
+        self.assertFalse((self.work_dir / "output" / "del").exists())
+
+        # Deleting original must be rejected
+        with self.assertRaises(PipelineError):
+            self.pipeline.delete_version("del.png", "original")
 
     def test_remove_bg_transparent_forces_png_and_color_fills(self) -> None:
         (self.work_dir / "hero.jpg").write_bytes(_make_jpg_bytes(32, 32))
 
         rec_t = self.pipeline.process_file("hero.jpg", "remove_bg", {"bg_mode": "transparent"}, output_format="auto")
-        self.assertEqual(rec_t.output_filename, "hero.png")
-        with Image.open(self.work_dir / "output" / "hero.png") as im:
+        self.assertEqual(rec_t.output_filename, "hero-v001.png")
+        with Image.open(self.work_dir / "output" / "hero" / "hero-v001.png") as im:
             self.assertEqual(im.mode, "RGBA")
             self.assertEqual(im.getpixel((0, 0))[3], 0)
             self.assertEqual(im.getpixel((16, 16))[3], 255)
 
         rec_c = self.pipeline.process_file("hero.jpg", "remove_bg", {"bg_mode": "color", "bg_color": "#ff0000"}, output_format="jpg")
-        self.assertEqual(rec_c.output_filename, "hero.jpg")
-        with Image.open(self.work_dir / "output" / "hero.jpg") as im:
+        self.assertEqual(rec_c.output_filename, "hero-v002.jpg")
+        with Image.open(self.work_dir / "output" / "hero" / "hero-v002.jpg") as im:
             self.assertEqual(im.mode, "RGB")
             r, g, b = im.getpixel((1, 1))
             self.assertGreater(r, 240)
@@ -200,6 +275,7 @@ class TestStudioPipeline(unittest.TestCase):
         self.assertTrue(rec_blur.is_processed)
         rec_enh = self.pipeline.process_file("scene.png", "enhance", {})
         self.assertEqual((rec_enh.output_width, rec_enh.output_height), (48, 48))
+        self.assertEqual(rec_enh.version_count, 3)
 
     def test_resize_cover_fit_mode_center_crops_proportionally(self) -> None:
         # Image with green center stripe and red side bands: center-crop 40x20 -> 20x40 keeps center green
@@ -217,7 +293,7 @@ class TestStudioPipeline(unittest.TestCase):
             {"width": 20, "height": 40, "keep_aspect": False, "fit_mode": "cover"},
         )
         self.assertEqual((rec.output_width, rec.output_height), (20, 40))
-        with Image.open(self.work_dir / "output" / "wide.png") as out_im:
+        with Image.open(self.work_dir / "output" / "wide" / "wide-v001.png") as out_im:
             r, g, b = out_im.getpixel((10, 20))
             self.assertGreater(g, 180)
             self.assertLess(r, 60)
@@ -255,7 +331,7 @@ class TestStudioPipeline(unittest.TestCase):
             },
         )
         self.assertEqual((rec.output_width, rec.output_height), (40, 40))
-        with Image.open(self.work_dir / "output" / "split.png") as out_im:
+        with Image.open(self.work_dir / "output" / "split" / "split-v001.png") as out_im:
             r, g, b = out_im.getpixel((20, 20))
             self.assertGreater(b, 180)
             self.assertLess(r, 60)
@@ -310,7 +386,7 @@ class TestStudioPipeline(unittest.TestCase):
             },
         )
         self.assertEqual((rec_exact.output_width, rec_exact.output_height), (20, 20))
-        with Image.open(self.work_dir / "output" / "tri.png") as out_im:
+        with Image.open(self.work_dir / "output" / "tri" / "tri-v001.png") as out_im:
             r, g, b = out_im.getpixel((10, 10))
             self.assertGreater(b, 180)
             self.assertLess(g, 60)
@@ -323,7 +399,7 @@ class TestStudioPipeline(unittest.TestCase):
             {"width": 1080, "height": 1080, "crop_mode": "ratio"},
         )
         self.assertEqual((rec_ratio.output_width, rec_ratio.output_height), (20, 20))
-        with Image.open(self.work_dir / "output" / "tri.png") as out_im:
+        with Image.open(self.work_dir / "output" / "tri" / "tri-v001.png") as out_im:
             r, g, b = out_im.getpixel((10, 10))
             self.assertGreater(g, 180)
             self.assertLess(r, 60)
@@ -361,17 +437,56 @@ class TestStudioPipeline(unittest.TestCase):
         (self.work_dir / "a.png").write_bytes(_make_png_bytes())
         (self.work_dir / "b.jpg").write_bytes(_make_jpg_bytes())
         self.pipeline.process_file("a.png", "resize", {"width": 16})
+        self.pipeline.process_file("a.png", "resize", {"width": 12})
         self.pipeline.process_file("b.jpg", "resize", {"width": 16})
 
         self.assertTrue(self.pipeline.restore_file("a.png"))
-        self.assertFalse((self.work_dir / "output" / "a.png").exists())
+        self.assertFalse((self.work_dir / "output" / "a").exists())
         self.assertTrue((self.work_dir / "a.png").is_file())
-        self.assertTrue((self.work_dir / "output" / "b.jpg").exists())
+        self.assertTrue((self.work_dir / "output" / "b" / "b-v001.jpg").is_file())
 
         removed = self.pipeline.restore_all()
         self.assertEqual(removed, 1)
-        self.assertFalse((self.work_dir / "output" / "b.jpg").exists())
+        self.assertFalse((self.work_dir / "output" / "b").exists())
         self.assertTrue((self.work_dir / "b.jpg").is_file())
+        self.assertFalse(self.pipeline.can_undo)
+
+    def test_single_and_batch_multi_step_undo_cleans_files_from_disk(self) -> None:
+        (self.work_dir / "alpha.png").write_bytes(_make_png_bytes(40, 40))
+        (self.work_dir / "beta.jpg").write_bytes(_make_jpg_bytes(40, 40))
+
+        self.assertFalse(self.pipeline.can_undo)
+
+        # Action 1: single file -> alpha-v001.png
+        self.pipeline.process_file("alpha.png", "resize", {"width": 20, "height": 20})
+        self.assertTrue(self.pipeline.can_undo)
+        self.assertTrue((self.work_dir / "output" / "alpha" / "alpha-v001.png").is_file())
+
+        # Action 2: batch Process All -> creates alpha-v002.png & beta-v001.jpg
+        self.pipeline.process_batch(["alpha.png", "beta.jpg"], "resize", {"width": 10, "height": 10})
+        self.assertTrue((self.work_dir / "output" / "alpha" / "alpha-v002.png").is_file())
+        self.assertTrue((self.work_dir / "output" / "beta" / "beta-v001.jpg").is_file())
+
+        # Undo batch action -> deletes alpha-v002 and beta-v001 + empty output/beta/
+        u1 = self.pipeline.undo_last_action()
+        self.assertEqual(u1["undone_tool"], "resize")
+        self.assertEqual(len(u1["removed"]), 2)
+        self.assertFalse((self.work_dir / "output" / "alpha" / "alpha-v002.png").exists())
+        self.assertFalse((self.work_dir / "output" / "beta").exists())
+        self.assertTrue(self.pipeline.can_undo)
+
+        by_name_1 = {r.filename: r for r in u1["records"]}
+        self.assertEqual(by_name_1["alpha.png"].active_version_id, "v001")
+        self.assertEqual(by_name_1["beta.jpg"].active_version_id, "original")
+
+        # Undo first single-file action -> deletes alpha-v001 + empty output/alpha/
+        u2 = self.pipeline.undo_last_action()
+        self.assertEqual(len(u2["removed"]), 1)
+        self.assertFalse((self.work_dir / "output" / "alpha").exists())
+        self.assertFalse(self.pipeline.can_undo)
+
+        with self.assertRaises(PipelineError):
+            self.pipeline.undo_last_action()
 
     def test_path_traversal_rejected(self) -> None:
         for bad in ("../escape.png", "/etc/passwd", "sub/img.png", ".hidden.png", "output", "bad.txt"):
@@ -384,12 +499,17 @@ class TestStudioPipeline(unittest.TestCase):
 
         (self.work_dir / "one.png").write_bytes(_make_png_bytes())
         (self.work_dir / "two.jpg").write_bytes(_make_jpg_bytes())
-        self.pipeline.process_batch(["one.png", "two.jpg"], "resize", {"width": 20})
+        self.pipeline.process_file("one.png", "resize", {"width": 20})
+        self.pipeline.process_file("one.png", "resize", {"width": 14}, output_format="webp")
+        self.pipeline.process_file("two.jpg", "resize", {"width": 20})
 
         zip_bytes, count = self.pipeline.create_output_zip()
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 3)
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-            self.assertEqual(sorted(zf.namelist()), ["one.png", "two.jpg"])
+            self.assertEqual(
+                sorted(zf.namelist()),
+                ["one/one-v001.png", "one/one-v002.webp", "two/two-v001.jpg"],
+            )
 
     def test_batch_resize_does_not_deadlock_when_exceeding_pool_workers(self) -> None:
         small_pool_work = Path(self.tmp_dir.name) / "small_pool_ws"
@@ -461,7 +581,7 @@ class TestPhotoStudioWorker(unittest.TestCase):
         self.assertEqual(meta["filename"], "drag.png")
         self.assertEqual(bytes(binary_mv), raw_img)
 
-    def test_worker_upload_process_get_zip_restore_lifecycle(self) -> None:
+    def test_worker_upload_process_versions_undo_zip_restore_lifecycle(self) -> None:
         # 1. Upload via zero-copy MsgPack + binary frame
         png_bytes = _make_png_bytes(32, 32)
         upload_payload = pack_msgpack({"filename": "sample.png", "overwrite": True}) + png_bytes
@@ -473,9 +593,11 @@ class TestPhotoStudioWorker(unittest.TestCase):
         self.worker.dispatch(_FakeFrame("studio.list_files", b"", correlation_id=11))
         list_meta, list_bin = _decode_envelope(self.client.sent[-1].payload)
         self.assertEqual(len(list_meta["files"]), 1)
+        self.assertFalse(list_meta["can_undo"])
+        self.assertEqual(list_meta["total_output_versions"], 0)
         self.assertGreater(len(list_bin), 0)
 
-        # 3. Process synchronously with progress frames having correlation_id=None
+        # 3. Process twice (v001 webp, then v002 png)
         proc_payload = pack_msgpack(
             {
                 "filenames": ["sample.png"],
@@ -494,32 +616,107 @@ class TestPhotoStudioWorker(unittest.TestCase):
         done_frame = self.client.sent[-1]
         self.assertEqual(done_frame.opcode, "studio.process.ok")
         self.assertEqual(done_frame.correlation_id, 12)
+        done_meta, _ = _decode_envelope(done_frame.payload)
+        self.assertTrue(done_meta["can_undo"])
+        self.assertEqual(done_meta["total_output_versions"], 1)
 
-        # 4. Get image (both original and output)
+        proc_payload_2 = pack_msgpack(
+            {
+                "filenames": ["sample.png"],
+                "tool": "resize",
+                "params": {"width": 12, "height": 12, "keep_aspect": False},
+                "output_format": "png",
+                "job_id": "j2",
+            }
+        )
+        self.worker.handle_process(1, 13, proc_payload_2, async_exec=False)
+
+        # 4. Lazy version thumbnails returns 3 thumbnails (original, v001, v002)
         self.worker.dispatch(
-            _FakeFrame("studio.get_image", pack_msgpack({"filename": "sample.png", "variant": "both"}), correlation_id=13)
+            _FakeFrame("studio.get_version_thumbnails", pack_msgpack({"filename": "sample.png"}), correlation_id=14)
+        )
+        self.assertEqual(self.client.sent[-1].opcode, "studio.get_version_thumbnails.ok")
+        thumbs_meta, thumbs_bin = _decode_envelope(self.client.sent[-1].payload)
+        self.assertEqual([t["version_id"] for t in thumbs_meta["thumbnails"]], ["original", "v001", "v002"])
+        self.assertEqual(sum(t["thumb_length"] for t in thumbs_meta["thumbnails"]), len(thumbs_bin))
+
+        # 5. Get image for explicit version_id="v001"
+        self.worker.dispatch(
+            _FakeFrame(
+                "studio.get_image",
+                pack_msgpack({"filename": "sample.png", "variant": "both", "version_id": "v001"}),
+                correlation_id=15,
+            )
         )
         img_meta, img_bin = _decode_envelope(self.client.sent[-1].payload)
         self.assertTrue(img_meta["is_processed"])
-        self.assertEqual(img_meta["output_filename"], "sample.webp")
+        self.assertEqual(img_meta["output_version_id"], "v001")
+        self.assertEqual(img_meta["output_filename"], "sample-v001.webp")
         self.assertEqual(img_meta["original_length"] + img_meta["output_length"], len(img_bin))
 
-        # 5. Download ZIP
-        self.worker.dispatch(_FakeFrame("studio.download_zip", b"", correlation_id=14))
-        zip_meta, zip_bin = _decode_envelope(self.client.sent[-1].payload)
-        self.assertEqual(zip_meta["file_count"], 1)
-        with zipfile.ZipFile(io.BytesIO(zip_bin), "r") as zf:
-            self.assertEqual(zf.namelist(), ["sample.webp"])
-
-        # 6. Restore & Terminate
+        # 6. Select version v001 cleanly without deleting v002
         self.worker.dispatch(
-            _FakeFrame("studio.restore", pack_msgpack({"filename": "sample.png", "restore_all": False}), correlation_id=15)
+            _FakeFrame(
+                "studio.select_version",
+                pack_msgpack({"filename": "sample.png", "version_id": "v001"}),
+                correlation_id=16,
+            )
+        )
+        self.assertEqual(self.client.sent[-1].opcode, "studio.select_version.ok")
+        sel_meta, _ = _decode_envelope(self.client.sent[-1].payload)
+        self.assertEqual(sel_meta["file"]["active_version_id"], "v001")
+        self.assertEqual(sel_meta["total_output_versions"], 2)
+
+        # 7. Download ZIP includes both versions in sample/ subfolder
+        self.worker.dispatch(_FakeFrame("studio.download_zip", b"", correlation_id=17))
+        zip_meta, zip_bin = _decode_envelope(self.client.sent[-1].payload)
+        self.assertEqual(zip_meta["file_count"], 2)
+        with zipfile.ZipFile(io.BytesIO(zip_bin), "r") as zf:
+            self.assertEqual(sorted(zf.namelist()), ["sample/sample-v001.webp", "sample/sample-v002.png"])
+
+        # 8. Delete v001 -> removes sample-v001.webp and shifts active to v002
+        self.worker.dispatch(
+            _FakeFrame(
+                "studio.delete_version",
+                pack_msgpack({"filename": "sample.png", "version_id": "v001"}),
+                correlation_id=18,
+            )
+        )
+        self.assertEqual(self.client.sent[-1].opcode, "studio.delete_version.ok")
+        del_meta, _ = _decode_envelope(self.client.sent[-1].payload)
+        self.assertEqual(del_meta["file"]["active_version_id"], "v002")
+        self.assertEqual(del_meta["total_output_versions"], 1)
+
+        # 9. Deleting original fails cleanly with system.error
+        self.worker.dispatch(
+            _FakeFrame(
+                "studio.delete_version",
+                pack_msgpack({"filename": "sample.png", "version_id": "original"}),
+                correlation_id=19,
+            )
+        )
+        self.assertEqual(self.client.sent[-1].opcode, "system.error")
+
+        # 10. Undo removes v002 from disk and empties undo stack (since v001 was already deleted)
+        self.worker.dispatch(_FakeFrame("studio.undo", b"", correlation_id=20))
+        self.assertEqual(self.client.sent[-1].opcode, "studio.undo.ok")
+        undo_meta, _ = _decode_envelope(self.client.sent[-1].payload)
+        self.assertEqual(undo_meta["total_output_versions"], 0)
+        self.assertFalse(undo_meta["can_undo"])
+        self.assertFalse((Path(self.tmp_dir.name) / "ws" / "output" / "sample").exists())
+
+        # 11. Restore (after another process) & Terminate
+        self.worker.handle_process(1, 21, proc_payload, async_exec=False)
+        self.worker.dispatch(
+            _FakeFrame("studio.restore", pack_msgpack({"filename": "sample.png", "restore_all": False}), correlation_id=22)
         )
         restore_meta, _ = _decode_envelope(self.client.sent[-1].payload)
         self.assertEqual(restore_meta["restored_count"], 1)
         self.assertEqual(restore_meta["processed_count"], 0)
+        self.assertEqual(restore_meta["total_output_versions"], 0)
+        self.assertFalse(restore_meta["can_undo"])
 
-        keep_running = self.worker.dispatch(_FakeFrame("app.terminate", b"", correlation_id=16))
+        keep_running = self.worker.dispatch(_FakeFrame("app.terminate", b"", correlation_id=23))
         self.assertFalse(keep_running)
         self.assertEqual(self.client.sent[-1].opcode, "app.terminate.ok")
 

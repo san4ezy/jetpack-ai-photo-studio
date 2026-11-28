@@ -237,6 +237,7 @@ function bootstrapStudioApp(): void {
   const fileTypeGroup = document.getElementById('file-type-group')!;
   const btnProcess = document.getElementById('btn-process') as HTMLButtonElement;
   const btnProcessAll = document.getElementById('btn-process-all') as HTMLButtonElement;
+  const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
 
   const previewStage = document.getElementById('preview-stage')!;
   const canvasViewport = document.getElementById('canvas-viewport')!;
@@ -348,8 +349,10 @@ function bootstrapStudioApp(): void {
         <span class="file-info-key">Статус</span>
         <span class="file-info-val">${
           file.is_processed && file.output_filename
-            ? `Оброблено (${escapeHtml(file.output_filename)})`
-            : 'Оригінал'
+            ? `Оброблено (${escapeHtml(file.output_filename)}${file.active_version_id ? ` · ${escapeHtml(file.active_version_id)}` : ''})`
+            : file.has_outputs
+              ? `Оригінал (у роботі · версій: ${controller.getVersionCount(file)})`
+              : 'Оригінал'
         }</span>
       </div>
     `;
@@ -395,10 +398,13 @@ function bootstrapStudioApp(): void {
       <div class="version-popup-list">
         ${versions
           .map((v) => {
-            const imgUrl =
-              v.variant === 'output'
+            const cachedThumb = controller.getVersionThumbUrl(file.filename, v.id);
+            const fallbackUrl = v.isOriginal
+              ? preview?.originalUrl || file.thumbUrl || ''
+              : v.isActiveWork
                 ? preview?.outputUrl || file.thumbUrl || ''
-                : preview?.originalUrl || file.thumbUrl || '';
+                : file.thumbUrl || '';
+            const imgUrl = cachedThumb || fallbackUrl;
             const ext = v.filename.split('.').pop() || file.extension;
             return `
               <div class="version-card ${v.isActiveWork ? 'is-working' : ''}">
@@ -406,7 +412,7 @@ function bootstrapStudioApp(): void {
                   ${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(v.label)}" />` : ''}
                 </div>
                 <div class="version-card-footer">
-                  <div class="version-card-meta">
+                  <div class="version-card-meta" title="${escapeHtml(v.filename)}">
                     <div class="version-card-label">
                       <span>${escapeHtml(v.label)}</span>
                       ${renderExtensionBadge(ext)}
@@ -457,9 +463,14 @@ function bootstrapStudioApp(): void {
         ev.stopPropagation();
         const verId = btn.dataset.verDownload;
         if (!verId) return;
-        const variant = verId === 'output' ? 'output' : 'original';
+        const isOrig = verId === 'original';
+        const variant = isOrig ? 'original' : 'output';
         try {
-          const { filename, blob } = await controller.fetchVersionBlob(file.filename, variant);
+          const { filename, blob } = await controller.fetchVersionBlob(
+            file.filename,
+            variant,
+            isOrig ? undefined : verId
+          );
           triggerBlobDownload(filename, blob);
         } catch (err: any) {
           showToast(err?.message || String(err), true);
@@ -474,6 +485,7 @@ function bootstrapStudioApp(): void {
         if (!verId) return;
         try {
           await controller.deleteVersion(file.filename, verId);
+          void controller.loadVersionThumbnails(file.filename, true);
         } catch (err: any) {
           showToast(err?.message || String(err), true);
         }
@@ -484,15 +496,15 @@ function bootstrapStudioApp(): void {
   const renderToolOptions = (): void => {
     const active = controller.activeFile;
     const srcDims = controller.getActiveSourceDimensions();
-    const srcHint = active
-      ? `${active.output_width ?? active.width}×${active.output_height ?? active.height}`
-      : 'px';
+    const srcHint = srcDims ? `${srcDims.width}×${srcDims.height}` : 'px';
     const nextKey = [
       controller.tool,
       controller.upscaleScale,
       controller.accelerator,
       controller.removeBgMode,
-      controller.tool === 'crop' || controller.tool === 'resize' ? srcHint : '',
+      controller.tool === 'crop' || controller.tool === 'resize'
+        ? `${srcHint}:${active?.active_version_id ?? ''}`
+        : '',
     ].join('|');
 
     const syncCropControls = (): void => {
@@ -1096,7 +1108,7 @@ function bootstrapStudioApp(): void {
         frontPreview?.originalUrl ||
         frontFile.thumbUrl ||
         '';
-      const cascadeKey = `cascade|${maxVisible.map((f) => `${f.filename}:${f.is_processed}`).join(',')}|${frontImgKey}`;
+      const cascadeKey = `cascade|${maxVisible.map((f) => `${f.filename}:${f.is_processed}:${f.active_version_id ?? ''}`).join(',')}|${frontImgKey}`;
       imageOverlayActions.hidden = true;
       currentNaturalWidth = 0;
       currentNaturalHeight = 0;
@@ -1127,6 +1139,7 @@ function bootstrapStudioApp(): void {
               const scale = Math.max(0.52, 1 - idx * 0.075);
               const opacity = Math.max(0.18, 1 - idx * 0.135);
               const brightness = Math.max(0.24, 1 - idx * 0.13);
+              const hasOutputs = Boolean(file.has_outputs ?? file.is_processed);
               return `
                 <div class="cascade-card" data-cascade-file="${escapeHtml(file.filename)}"
                   style="z-index:${z};opacity:${opacity.toFixed(2)};filter:brightness(${brightness.toFixed(2)});transform:translate3d(0px, ${translateY}px, ${translateZ}px) scale(${scale.toFixed(3)});">
@@ -1134,7 +1147,7 @@ function bootstrapStudioApp(): void {
                   <div class="cascade-caption">
                     <span>#${idx + 1} · ${escapeHtml(file.filename)}</span>
                     ${
-                      file.is_processed
+                      hasOutputs
                         ? `<span class="status-check" title="Оброблено" aria-label="Оброблено">${SVG_CHECKMARK}</span>`
                         : '<span class="muted-meta">Оригінал</span>'
                     }
@@ -1200,10 +1213,12 @@ function bootstrapStudioApp(): void {
       minimapImg.src = viewfinder.imageUrl;
     }
 
+    const activeVerKey = active.active_version_id ?? (active.is_processed ? 'output' : 'original');
+
     if (viewfinder.variant === 'output' && preview.outputUrl) {
       imageOverlayActions.hidden = false;
 
-      const compareKey = `compare|${active.filename}|${preview.originalUrl}|${preview.outputUrl}`;
+      const compareKey = `compare|${active.filename}|${activeVerKey}|${preview.originalUrl}|${preview.outputUrl}`;
       if (lastCanvasRenderKey !== compareKey) {
         if (lastRenderedFilename === active.filename && controller.canvasZoomMode === 'manual') {
           if (!pendingZoomAnchor) captureZoomAnchor();
@@ -1304,7 +1319,7 @@ function bootstrapStudioApp(): void {
 
     imageOverlayActions.hidden = true;
 
-    const singleKey = `single|${active.filename}|${preview.originalUrl}`;
+    const singleKey = `single|${active.filename}|${activeVerKey}|${preview.originalUrl}`;
     if (lastCanvasRenderKey !== singleKey) {
       if (lastRenderedFilename === active.filename && controller.canvasZoomMode === 'manual') {
         if (!pendingZoomAnchor) captureZoomAnchor();
@@ -1392,11 +1407,14 @@ function bootstrapStudioApp(): void {
       .map((file) => {
         const isActive = controller.activeFilename === file.filename;
         const isSelected = selectedSet.has(file.filename);
+        const hasOutputs = Boolean(file.has_outputs ?? file.is_processed);
         const dims =
           file.is_processed && file.output_width && file.output_height
             ? `${file.output_width}×${file.output_height}`
             : `${file.width}×${file.height}`;
-        const sizeStr = formatBytes(file.output_size_bytes ?? file.size_bytes);
+        const sizeStr = formatBytes(
+          file.is_processed && file.output_size_bytes ? file.output_size_bytes : file.size_bytes
+        );
         const versionCount = controller.getVersionCount(file);
         const activeExt =
           file.is_processed && file.output_filename
@@ -1414,8 +1432,8 @@ function bootstrapStudioApp(): void {
                     : ''
                 }
                 ${
-                  file.is_processed
-                    ? `<span class="status-check" title="Оброблено" aria-label="Оброблено">${SVG_CHECKMARK}</span>`
+                  hasOutputs
+                    ? `<span class="status-check" title="Є оброблені версії" aria-label="Є оброблені версії">${SVG_CHECKMARK}</span>`
                     : ''
                 }
                 ${renderExtensionBadge(activeExt, 'ext-badge-thumb')}
@@ -1449,8 +1467,8 @@ function bootstrapStudioApp(): void {
             </div>
             <div>
               ${
-                file.is_processed
-                  ? `<span class="status-check" title="Оброблено" aria-label="Оброблено">${SVG_CHECKMARK}</span>`
+                hasOutputs
+                  ? `<span class="status-check" title="Є оброблені версії" aria-label="Є оброблені версії">${SVG_CHECKMARK}</span>`
                   : ''
               }
             </div>
@@ -1496,6 +1514,7 @@ function bootstrapStudioApp(): void {
         }
         openVersionFilename = fname;
         renderVersionPopup();
+        void controller.loadVersionThumbnails(fname);
         void controller.loadPreview(fname);
       });
     });
@@ -1516,6 +1535,7 @@ function bootstrapStudioApp(): void {
     });
     btnProcess.disabled = !controller.canProcessCurrent;
     btnProcessAll.disabled = !controller.canProcessAll;
+    btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;
     btnOpenFolder.disabled = !controller.isWorkerRunning;
@@ -1530,8 +1550,14 @@ function bootstrapStudioApp(): void {
       progressOverlay.hidden = true;
     }
 
+    const activeVerId = controller.activeFile?.active_version_id;
+    const activeVerLabel = activeVerId
+      ? activeVerId === 'original'
+        ? 'Оригінал'
+        : activeVerId
+      : null;
     statusLine.textContent = controller.activeFile
-      ? `Активний: ${controller.activeFile.filename} · ${controller.processedCount}/${controller.files.length} у output/`
+      ? `Активний: ${controller.activeFile.filename}${activeVerLabel ? ` [${activeVerLabel}]` : ''} · ${controller.processedCount}/${controller.files.length} у output/`
       : 'Додайте зображення у Project Folder';
 
     renderToolOptions();
@@ -1614,7 +1640,7 @@ function bootstrapStudioApp(): void {
     });
   });
 
-  // Process & Open Folder buttons (Control Strip)
+  // Process, Undo & Open Folder buttons (Control Strip)
   btnProcess.addEventListener('click', async () => {
     try {
       await controller.processCurrent();
@@ -1625,6 +1651,13 @@ function bootstrapStudioApp(): void {
   btnProcessAll.addEventListener('click', async () => {
     try {
       await controller.processSelected();
+    } catch (err: any) {
+      showToast(err?.message || String(err), true);
+    }
+  });
+  btnUndo.addEventListener('click', async () => {
+    try {
+      await controller.undoLastAction();
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
