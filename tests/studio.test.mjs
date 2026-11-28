@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   decodeEnvelope,
   isSupportedImageFilename,
+  resolveStudioAppId,
   sliceToUint8Array,
+  STUDIO_APP_ID,
 } from '/tmp/ai-photo-studio-test/codec.js';
 import {
   clampCropRect,
@@ -30,35 +32,162 @@ function encodeEnvelope(meta, binary = new Uint8Array()) {
   return out;
 }
 
-function makeFileEntry(filename, isProcessed = false) {
+function buildEntryState(filename, versionsList = [], activeVersionId = 'original', extra = {}) {
+  const stem = filename.replace(/\.[^.]+$/, '');
+  const origExt = filename.split('.').pop().toLowerCase();
+  const baseWidth = extra.width ?? 640;
+  const baseHeight = extra.height ?? 480;
+  const origVer = {
+    version_id: 'original',
+    version_num: 0,
+    label: 'Оригінал',
+    filename,
+    extension: origExt,
+    mime_type: extra.mime_type ?? 'image/png',
+    size_bytes: extra.size_bytes ?? 1200,
+    width: baseWidth,
+    height: baseHeight,
+    modified_ms: 1700000000000,
+    is_original: true,
+    is_active_work: activeVersionId === 'original',
+    can_delete: false,
+    dpi_x: extra.dpi_x ?? null,
+    dpi_y: extra.dpi_y ?? null,
+    color_mode: extra.color_mode ?? null,
+  };
+  const outVers = versionsList.map((v) => ({
+    ...v,
+    is_original: false,
+    is_active_work: v.version_id === activeVersionId,
+    can_delete: true,
+  }));
+  const activeOut = outVers.find((v) => v.version_id === activeVersionId) ?? null;
+  const isProcessed = activeOut !== null;
   return {
     filename,
-    stem: filename.replace(/\.[^.]+$/, ''),
-    extension: filename.split('.').pop().toLowerCase(),
-    mime_type: 'image/png',
-    size_bytes: 1200,
-    width: 640,
-    height: 480,
+    stem,
+    extension: origExt,
+    mime_type: origVer.mime_type,
+    size_bytes: origVer.size_bytes,
+    width: origVer.width,
+    height: origVer.height,
     modified_ms: 1700000000000,
     is_processed: isProcessed,
-    output_filename: isProcessed ? `${filename.replace(/\.[^.]+$/, '')}.png` : null,
-    output_mime_type: isProcessed ? 'image/png' : null,
-    output_size_bytes: isProcessed ? 1500 : null,
-    output_width: isProcessed ? 1280 : null,
-    output_height: isProcessed ? 960 : null,
+    output_filename: activeOut ? activeOut.filename : null,
+    output_mime_type: activeOut ? activeOut.mime_type : null,
+    output_size_bytes: activeOut ? activeOut.size_bytes : null,
+    output_width: activeOut ? activeOut.width : null,
+    output_height: activeOut ? activeOut.height : null,
     thumb_offset: 0,
     thumb_length: 4,
     thumb_mime: 'image/webp',
+    dpi_x: extra.dpi_x ?? null,
+    dpi_y: extra.dpi_y ?? null,
+    color_mode: extra.color_mode ?? null,
+    output_dpi_x: activeOut ? activeOut.dpi_x ?? null : null,
+    output_dpi_y: activeOut ? activeOut.dpi_y ?? null : null,
+    output_color_mode: activeOut ? activeOut.color_mode ?? null : null,
+    active_version_id: isProcessed ? activeOut.version_id : 'original',
+    version_count: 1 + outVers.length,
+    has_outputs: outVers.length > 0,
+    versions: [origVer, ...outVers],
   };
+}
+
+function makeFileEntry(filename, isProcessed = false) {
+  const stem = filename.replace(/\.[^.]+$/, '');
+  const ext = filename.split('.').pop().toLowerCase();
+  if (!isProcessed) {
+    return buildEntryState(filename, [], 'original');
+  }
+  const v1 = {
+    version_id: 'v001',
+    version_num: 1,
+    label: 'v001',
+    filename: `${stem}-v001.${ext}`,
+    extension: ext,
+    mime_type: 'image/png',
+    size_bytes: 1500,
+    width: 1280,
+    height: 960,
+    modified_ms: 1700000001000,
+    dpi_x: null,
+    dpi_y: null,
+    color_mode: null,
+    bytes: new Uint8Array([40, 50, 60, 70]),
+  };
+  return buildEntryState(filename, [v1], 'v001');
 }
 
 class MockStudioClient {
   constructor(initialFiles = []) {
-    this.files = initialFiles;
+    this._states = new Map();
+    for (const f of initialFiles) {
+      const outs = (f.versions ?? [])
+        .filter((v) => !v.is_original)
+        .map((v, idx) => ({
+          ...v,
+          bytes: v.bytes ?? new Uint8Array([40 + idx, 50, 60, 70]),
+        }));
+      this._states.set(f.filename, {
+        extra: {
+          width: f.width,
+          height: f.height,
+          size_bytes: f.size_bytes,
+          mime_type: f.mime_type,
+          dpi_x: f.dpi_x ?? null,
+          dpi_y: f.dpi_y ?? null,
+          color_mode: f.color_mode ?? null,
+        },
+        versions: outs,
+        activeVersionId: f.active_version_id ?? (f.is_processed ? 'v001' : 'original'),
+        nextNum: outs.reduce((m, v) => Math.max(m, v.version_num), 0) + 1,
+      });
+    }
+    this.undoStack = [];
     this.calls = [];
     this.listeners = new Map();
     this.openFolderResult = { opened: true, path: '/tmp/app_home', message: null };
   }
+
+  get files() {
+    return Array.from(this._states.entries()).map(([filename, st]) =>
+      buildEntryState(filename, st.versions, st.activeVersionId, st.extra)
+    );
+  }
+
+  set files(nextList) {
+    // Allow test overrides that mutate file properties (e.g. output_width/height)
+    for (const f of nextList) {
+      const st = this._states.get(f.filename);
+      if (st && f.is_processed && st.versions.length > 0) {
+        const activeOut =
+          st.versions.find((v) => v.version_id === st.activeVersionId) ??
+          st.versions[st.versions.length - 1];
+        if (activeOut) {
+          if (f.output_width) activeOut.width = f.output_width;
+          if (f.output_height) activeOut.height = f.output_height;
+        }
+      }
+    }
+  }
+
+  _totalOutputVersions() {
+    let total = 0;
+    for (const st of this._states.values()) {
+      total += st.versions.length;
+    }
+    return total;
+  }
+
+  _processedCount() {
+    let count = 0;
+    for (const st of this._states.values()) {
+      if (st.versions.length > 0) count += 1;
+    }
+    return count;
+  }
+
   isConnected() {
     return true;
   }
@@ -78,7 +207,9 @@ class MockStudioClient {
         payload: encodeEnvelope(
           {
             working_dir: '/tmp/app_home',
-            processed_count: entries.filter((e) => e.is_processed).length,
+            processed_count: this._processedCount(),
+            total_output_versions: this._totalOutputVersions(),
+            can_undo: this.undoStack.length > 0,
             accelerator: 'mps',
             onnx_providers: ['CoreMLExecutionProvider', 'CPUExecutionProvider'],
             files: entries,
@@ -89,7 +220,17 @@ class MockStudioClient {
     }
     if (opcode === 'studio.upload_files') {
       const entry = makeFileEntry(meta.filename, false);
-      this.files = [...this.files.filter((f) => f.filename !== meta.filename), entry];
+      this._states.set(meta.filename, {
+        extra: {
+          width: entry.width,
+          height: entry.height,
+          size_bytes: entry.size_bytes,
+          mime_type: entry.mime_type,
+        },
+        versions: [],
+        activeVersionId: 'original',
+        nextNum: 1,
+      });
       return {
         opcode: 'studio.upload_files.ok',
         correlationId: 2,
@@ -98,20 +239,32 @@ class MockStudioClient {
     }
     if (opcode === 'studio.get_image') {
       const orig = new Uint8Array([10, 20, 30]);
+      const st = this._states.get(meta.filename);
       const entry = this.files.find((f) => f.filename === meta.filename);
-      const out = entry?.is_processed ? new Uint8Array([40, 50, 60, 70]) : new Uint8Array();
+      let targetVer = null;
+      if (st) {
+        if (meta.version_id) {
+          if (meta.version_id !== 'original') {
+            targetVer = st.versions.find((v) => v.version_id === meta.version_id) ?? null;
+          }
+        } else if (st.activeVersionId !== 'original') {
+          targetVer = st.versions.find((v) => v.version_id === st.activeVersionId) ?? null;
+        }
+      }
+      const out = targetVer ? targetVer.bytes ?? new Uint8Array([40, 50, 60, 70]) : new Uint8Array();
       return {
         opcode: 'studio.get_image.ok',
         correlationId: 3,
         payload: encodeEnvelope(
           {
             filename: meta.filename,
-            is_processed: Boolean(entry?.is_processed),
+            is_processed: Boolean(targetVer),
+            output_version_id: targetVer ? targetVer.version_id : null,
             original_mime: 'image/png',
             original_offset: 0,
             original_length: orig.byteLength,
-            output_filename: entry?.output_filename ?? null,
-            output_mime: entry?.output_mime_type ?? null,
+            output_filename: targetVer ? targetVer.filename : null,
+            output_mime: targetVer ? targetVer.mime_type : null,
             output_offset: orig.byteLength,
             output_length: out.byteLength,
           },
@@ -119,41 +272,208 @@ class MockStudioClient {
         ),
       };
     }
+    if (opcode === 'studio.get_version_thumbnails') {
+      const st = this._states.get(meta.filename);
+      const thumbs = [];
+      const chunks = [];
+      let offset = 0;
+      const pushThumb = (vid, b) => {
+        thumbs.push({
+          version_id: vid,
+          thumb_offset: offset,
+          thumb_length: b.byteLength,
+          thumb_mime: 'image/webp',
+        });
+        chunks.push(b);
+        offset += b.byteLength;
+      };
+      pushThumb('original', new Uint8Array([1, 1, 1]));
+      if (st) {
+        st.versions.forEach((v, i) => pushThumb(v.version_id, new Uint8Array([2 + i, 2, 2, 2])));
+      }
+      const merged = new Uint8Array(offset);
+      let pos = 0;
+      for (const c of chunks) {
+        merged.set(c, pos);
+        pos += c.byteLength;
+      }
+      return {
+        opcode: 'studio.get_version_thumbnails.ok',
+        correlationId: 31,
+        payload: encodeEnvelope({ filename: meta.filename, thumbnails: thumbs }, merged),
+      };
+    }
+    if (opcode === 'studio.select_version') {
+      const st = this._states.get(meta.filename);
+      if (!st) throw new Error(`Missing file ${meta.filename}`);
+      st.activeVersionId = meta.version_id;
+      const entry = buildEntryState(meta.filename, st.versions, st.activeVersionId, st.extra);
+      return {
+        opcode: 'studio.select_version.ok',
+        correlationId: 32,
+        payload: encodeEnvelope(
+          {
+            file: entry,
+            processed_count: this._processedCount(),
+            total_output_versions: this._totalOutputVersions(),
+            can_undo: this.undoStack.length > 0,
+          },
+          new Uint8Array([1, 2, 3, 4])
+        ),
+      };
+    }
+    if (opcode === 'studio.delete_version') {
+      const st = this._states.get(meta.filename);
+      if (!st) throw new Error(`Missing file ${meta.filename}`);
+      if (meta.version_id === 'original') throw new Error('Cannot delete original');
+      st.versions = st.versions.filter((v) => v.version_id !== meta.version_id);
+      if (st.activeVersionId === meta.version_id) {
+        st.activeVersionId = st.versions.length > 0 ? st.versions[st.versions.length - 1].version_id : 'original';
+      }
+      this.undoStack = this.undoStack
+        .map((act) => ({
+          ...act,
+          items: act.items.filter(
+            (it) => !(it.filename === meta.filename && it.versionId === meta.version_id)
+          ),
+        }))
+        .filter((act) => act.items.length > 0);
+      const entry = buildEntryState(meta.filename, st.versions, st.activeVersionId, st.extra);
+      return {
+        opcode: 'studio.delete_version.ok',
+        correlationId: 33,
+        payload: encodeEnvelope(
+          {
+            file: entry,
+            deleted_version_id: meta.version_id,
+            processed_count: this._processedCount(),
+            total_output_versions: this._totalOutputVersions(),
+            can_undo: this.undoStack.length > 0,
+          },
+          new Uint8Array([1, 2, 3, 4])
+        ),
+      };
+    }
     if (opcode === 'studio.process') {
-      const targetSet = new Set(meta.filenames);
-      this.files = this.files.map((f) =>
-        targetSet.has(f.filename) ? makeFileEntry(f.filename, true) : f
-      );
-      const processed = this.files.filter((f) => targetSet.has(f.filename));
+      const undoItems = [];
+      const processed = [];
+      for (const fname of meta.filenames) {
+        const st = this._states.get(fname);
+        if (!st) continue;
+        const num = st.nextNum++;
+        const vid = `v${String(num).padStart(3, '0')}`;
+        const stem = fname.replace(/\.[^.]+$/, '');
+        const ext = meta.output_format && meta.output_format !== 'auto'
+          ? meta.output_format
+          : fname.split('.').pop().toLowerCase();
+        const prevActive = st.activeVersionId;
+        st.versions.push({
+          version_id: vid,
+          version_num: num,
+          label: vid,
+          filename: `${stem}-${vid}.${ext}`,
+          extension: ext,
+          mime_type: ext === 'webp' ? 'image/webp' : ext === 'jpg' ? 'image/jpeg' : 'image/png',
+          size_bytes: 1500 + (num - 1) * 100,
+          width: 1280 + (num - 1) * 10,
+          height: 960 + (num - 1) * 10,
+          modified_ms: 1700000000000 + num * 1000,
+          dpi_x: st.extra.dpi_x ?? null,
+          dpi_y: st.extra.dpi_y ?? null,
+          color_mode: st.extra.color_mode ?? null,
+          bytes: new Uint8Array([40 + num, 50, 60, 70]),
+        });
+        st.activeVersionId = vid;
+        undoItems.push({ filename: fname, versionId: vid, prevActive });
+        processed.push(buildEntryState(fname, st.versions, st.activeVersionId, st.extra));
+      }
+      if (undoItems.length > 0) {
+        this.undoStack.push({ tool: meta.tool, items: undoItems });
+      }
       return {
         opcode: 'studio.process.ok',
         correlationId: 4,
         payload: encodeEnvelope({
           job_id: meta.job_id,
           processed_files: processed,
-          processed_count: this.files.filter((f) => f.is_processed).length,
+          processed_count: this._processedCount(),
+          total_output_versions: this._totalOutputVersions(),
+          can_undo: this.undoStack.length > 0,
         }),
+      };
+    }
+    if (opcode === 'studio.undo') {
+      const act = this.undoStack.pop();
+      if (!act) throw new Error('Nothing to undo');
+      const removed = [];
+      for (const it of act.items) {
+        const st = this._states.get(it.filename);
+        if (!st) continue;
+        st.versions = st.versions.filter((v) => v.version_id !== it.versionId);
+        st.activeVersionId = st.versions.some((v) => v.version_id === it.prevActive) || it.prevActive === 'original'
+          ? it.prevActive
+          : st.versions.length > 0
+            ? st.versions[st.versions.length - 1].version_id
+            : 'original';
+        removed.push({ filename: it.filename, version_id: it.versionId });
+      }
+      const entries = this.files.map((f) => ({ ...f, thumb_offset: 0, thumb_length: 4 }));
+      return {
+        opcode: 'studio.undo.ok',
+        correlationId: 34,
+        payload: encodeEnvelope(
+          {
+            undone_tool: act.tool,
+            removed,
+            files: entries,
+            processed_count: this._processedCount(),
+            total_output_versions: this._totalOutputVersions(),
+            can_undo: this.undoStack.length > 0,
+          },
+          new Uint8Array([1, 2, 3, 4])
+        ),
       };
     }
     if (opcode === 'studio.restore') {
       if (meta.restore_all) {
-        const count = this.files.filter((f) => f.is_processed).length;
-        this.files = this.files.map((f) => makeFileEntry(f.filename, false));
+        let count = 0;
+        for (const st of this._states.values()) {
+          if (st.versions.length > 0) count += 1;
+          st.versions = [];
+          st.activeVersionId = 'original';
+        }
+        this.undoStack = [];
         return {
           opcode: 'studio.restore.ok',
           correlationId: 5,
-          payload: encodeEnvelope({ restored_count: count, processed_count: 0 }),
+          payload: encodeEnvelope({
+            restored_count: count,
+            processed_count: 0,
+            total_output_versions: 0,
+            can_undo: false,
+          }),
         };
       }
-      this.files = this.files.map((f) =>
-        f.filename === meta.filename ? makeFileEntry(f.filename, false) : f
-      );
+      const st = this._states.get(meta.filename);
+      const had = st && st.versions.length > 0 ? 1 : 0;
+      if (st) {
+        st.versions = [];
+        st.activeVersionId = 'original';
+      }
+      this.undoStack = this.undoStack
+        .map((act) => ({
+          ...act,
+          items: act.items.filter((it) => it.filename !== meta.filename),
+        }))
+        .filter((act) => act.items.length > 0);
       return {
         opcode: 'studio.restore.ok',
         correlationId: 5,
         payload: encodeEnvelope({
-          restored_count: 1,
-          processed_count: this.files.filter((f) => f.is_processed).length,
+          restored_count: had,
+          processed_count: this._processedCount(),
+          total_output_versions: this._totalOutputVersions(),
+          can_undo: this.undoStack.length > 0,
         }),
       };
     }
@@ -163,7 +483,11 @@ class MockStudioClient {
         opcode: 'studio.download_zip.ok',
         correlationId: 6,
         payload: encodeEnvelope(
-          { filename: 'ai-photo-studio-output.zip', file_count: 2, total_bytes: zipBytes.byteLength },
+          {
+            filename: 'ai-photo-studio-output.zip',
+            file_count: this._totalOutputVersions(),
+            total_bytes: zipBytes.byteLength,
+          },
           zipBytes
         ),
       };
@@ -324,13 +648,16 @@ test('projectViewMode, zoom controls, and version actions work as specified', as
   // Fetch original & output blobs
   const origBlob = await ctrl.fetchVersionBlob('hero.png', 'original');
   assert.equal(origBlob.filename, 'hero.png');
-  const outBlob = await ctrl.fetchVersionBlob('hero.png', 'output');
-  assert.equal(outBlob.filename, 'hero.png');
+  const outBlob = await ctrl.fetchVersionBlob('hero.png', 'output', 'v001');
+  assert.equal(outBlob.filename, 'hero-v001.png');
 
-  // Take original into work restores output
+  // Take original into work switches active base without deleting intermediate v001
   await ctrl.takeVersionIntoWork('hero.png', 'original');
   assert.equal(ctrl.files[0].is_processed, false);
-  assert.equal(ctrl.getVersionCount(ctrl.files[0]), 1);
+  assert.equal(ctrl.files[0].active_version_id, 'original');
+  assert.equal(ctrl.files[0].has_outputs, true);
+  assert.equal(ctrl.getVersionCount(ctrl.files[0]), 2);
+  assert.equal(ctrl.processedCount, 1);
 
   // Fit-to-workspace expands small images & 100% restores 1:1
   assert.equal(computeFitCanvasScale(400, 300, 800, 600), 2);
@@ -668,4 +995,130 @@ test('resolveViewfinderImageState and StudioController always track latest proce
   assert.equal(vf?.variant, 'original');
   assert.equal(vf?.naturalWidth, 640);
   assert.equal(vf?.naturalHeight, 480);
+});
+
+test('infinite versions preserve history, support lazy thumbnails, non-destructive switching, and arbitrary deletion', async () => {
+  const client = new MockStudioClient([makeFileEntry('shot.png', false)]);
+  let urlSeq = 0;
+  const ctrl = new StudioController({
+    createObjectUrl: (bytes, mime) => `blob:${++urlSeq}:${mime}:${bytes.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Sequential processing builds v001, v002, v003
+  await ctrl.processCurrent();
+  await ctrl.processCurrent();
+  await ctrl.processCurrent();
+
+  assert.equal(ctrl.getVersionCount(ctrl.files[0]), 4);
+  assert.equal(ctrl.totalOutputVersions, 3);
+  assert.equal(ctrl.files[0].active_version_id, 'v003');
+  assert.deepEqual(
+    ctrl.getFileVersions(ctrl.files[0]).map((v) => v.id),
+    ['original', 'v001', 'v002', 'v003']
+  );
+
+  // Lazy load per-version thumbnails
+  const thumbs = await ctrl.loadVersionThumbnails('shot.png');
+  assert.equal(thumbs.size, 4);
+  assert.ok(ctrl.getVersionThumbUrl('shot.png', 'original'));
+  assert.ok(ctrl.getVersionThumbUrl('shot.png', 'v002'));
+
+  // Non-destructive switch to v001 updates viewfinder & resize/crop source dimensions
+  ctrl.setTool('resize');
+  await ctrl.takeVersionIntoWork('shot.png', 'v001');
+  assert.equal(ctrl.files[0].active_version_id, 'v001');
+  assert.equal(ctrl.resizeWidth, '1280');
+  assert.equal(ctrl.resizeHeight, '960');
+  assert.equal(resolveViewfinderImageState(ctrl.activeFile, ctrl.getActivePreview())?.variant, 'output');
+
+  // Switch to original updates viewfinder to single original and resyncs dims without deleting v001..v003
+  await ctrl.takeVersionIntoWork('shot.png', 'original');
+  assert.equal(ctrl.files[0].active_version_id, 'original');
+  assert.equal(ctrl.files[0].is_processed, false);
+  assert.equal(ctrl.files[0].has_outputs, true);
+  assert.equal(ctrl.getVersionCount(ctrl.files[0]), 4);
+  assert.equal(ctrl.resizeWidth, '640');
+  assert.equal(ctrl.resizeHeight, '480');
+  assert.equal(resolveViewfinderImageState(ctrl.activeFile, ctrl.getActivePreview())?.variant, 'original');
+
+  // Download specific inactive version v002 even while original is active
+  const v2Blob = await ctrl.fetchVersionBlob('shot.png', 'output', 'v002');
+  assert.equal(v2Blob.filename, 'shot-v002.png');
+
+  // Deleting original is rejected; deleting active v002 falls back cleanly
+  await assert.rejects(() => ctrl.deleteVersion('shot.png', 'original'));
+  await ctrl.takeVersionIntoWork('shot.png', 'v002');
+  await ctrl.deleteVersion('shot.png', 'v002');
+  assert.deepEqual(
+    ctrl.getFileVersions(ctrl.files[0]).map((v) => v.id),
+    ['original', 'v001', 'v003']
+  );
+  assert.equal(ctrl.files[0].active_version_id, 'v003');
+  assert.equal(ctrl.totalOutputVersions, 2);
+});
+
+test('undoLastAction reverts single and batch operations step by step', async () => {
+  const client = new MockStudioClient([
+    makeFileEntry('a.png', false),
+    makeFileEntry('b.jpg', false),
+  ]);
+  const ctrl = new StudioController({
+    createObjectUrl: (bytes, mime) => `mock://${mime}/${bytes.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  assert.equal(ctrl.canUndoAction, false);
+
+  // Step 1: single-file process on a.png -> v001
+  await ctrl.processCurrent();
+  assert.equal(ctrl.canUndoAction, true);
+  assert.equal(ctrl.totalOutputVersions, 1);
+
+  // Step 2: batch process on both a.png (v002) and b.jpg (v001)
+  ctrl.cycleSelectionMode();
+  ctrl.cycleSelectionMode(); // Select All
+  await ctrl.processSelected();
+  assert.equal(ctrl.totalOutputVersions, 3);
+  assert.equal(ctrl.files.find((f) => f.filename === 'a.png')?.active_version_id, 'v002');
+  assert.equal(ctrl.files.find((f) => f.filename === 'b.jpg')?.active_version_id, 'v001');
+
+  // Undo batch step -> removes a.png v002 and b.jpg v001, restores a.png active_version_id to v001
+  await ctrl.undoLastAction();
+  assert.equal(ctrl.totalOutputVersions, 1);
+  assert.equal(ctrl.canUndoAction, true);
+  assert.equal(ctrl.files.find((f) => f.filename === 'a.png')?.active_version_id, 'v001');
+  assert.equal(ctrl.files.find((f) => f.filename === 'b.jpg')?.has_outputs, false);
+
+  // Undo first step -> removes a.png v001, stack becomes empty
+  await ctrl.undoLastAction();
+  assert.equal(ctrl.totalOutputVersions, 0);
+  assert.equal(ctrl.processedCount, 0);
+  assert.equal(ctrl.canUndoAction, false);
+  assert.equal(ctrl.files.find((f) => f.filename === 'a.png')?.active_version_id, 'original');
+});
+
+test('resolveStudioAppId resolves hosted /apps/<id>/ path, query override, and default fallback', () => {
+  assert.equal(
+    resolveStudioAppId('/apps/tmp.dev.codingbro.ai-photo-studio/', ''),
+    'tmp.dev.codingbro.ai-photo-studio'
+  );
+  assert.equal(
+    resolveStudioAppId('/apps/dev.codingbro.ai-photo-studio/index.html', ''),
+    'dev.codingbro.ai-photo-studio'
+  );
+  assert.equal(
+    resolveStudioAppId('/apps/dev.codingbro.ai-photo-studio/', '?app_id=custom.app'),
+    'custom.app'
+  );
+  assert.equal(
+    resolveStudioAppId('/', '?appId=query.override.app'),
+    'query.override.app'
+  );
+  assert.equal(resolveStudioAppId('/', ''), STUDIO_APP_ID);
+  assert.equal(resolveStudioAppId('/', '', 'fallback.app'), 'fallback.app');
 });

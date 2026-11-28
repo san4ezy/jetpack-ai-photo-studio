@@ -7,9 +7,11 @@ import {
 } from './codec.js';
 import type {
   JetPackOpcodeMap,
+  StudioDeleteVersionResult,
   StudioDownloadZipResult,
   StudioFileEntry,
   StudioGetImageResult,
+  StudioGetVersionThumbnailsResult,
   StudioListFilesResult,
   StudioOpenFolderResult,
   StudioProcessMeta,
@@ -17,6 +19,8 @@ import type {
   StudioProcessProgress,
   StudioProcessResult,
   StudioRestoreResult,
+  StudioSelectVersionResult,
+  StudioUndoResult,
   StudioUploadResult,
 } from './jetpack-env.js';
 
@@ -548,6 +552,8 @@ export class StudioController {
   public isWorkerRunning: boolean = false;
   public isUploading: boolean = false;
   public isProcessing: boolean = false;
+  public canUndo: boolean = false;
+  public totalOutputVersions: number = 0;
   public progress: StudioProcessProgress | null = null;
   public sliderPercent: number = 50;
   public canvasZoomMode: CanvasZoomMode = 'auto';
@@ -555,6 +561,7 @@ export class StudioController {
 
   private activePreview: StudioPreviewUrls | null = null;
   private previewCache = new Map<string, StudioPreviewUrls>();
+  private versionThumbCache = new Map<string, Map<string, string>>();
   private previewRequestVersion = 0;
   private lastSyncedSourceKey: string = '';
 
@@ -585,6 +592,8 @@ export class StudioController {
     } else {
       this.isProcessing = false;
       this.isUploading = false;
+      this.canUndo = false;
+      this.totalOutputVersions = 0;
       this.progress = null;
     }
     this.notify();
@@ -596,6 +605,7 @@ export class StudioController {
       this.unsubscribeProgress = null;
     }
     this.revokeAllThumbUrls();
+    this.clearVersionThumbCache();
     this.clearPreviewCache();
   }
 
@@ -612,6 +622,25 @@ export class StudioController {
       if (f.thumbUrl) {
         this.revokeObjectUrl(f.thumbUrl);
       }
+    }
+  }
+
+  private clearVersionThumbCache(filename?: string): void {
+    if (!filename) {
+      for (const map of this.versionThumbCache.values()) {
+        for (const url of map.values()) {
+          this.revokeObjectUrl(url);
+        }
+      }
+      this.versionThumbCache.clear();
+      return;
+    }
+    const existing = this.versionThumbCache.get(filename);
+    if (existing) {
+      for (const url of existing.values()) {
+        this.revokeObjectUrl(url);
+      }
+      this.versionThumbCache.delete(filename);
     }
   }
 
@@ -650,7 +679,7 @@ export class StudioController {
   }
 
   public get processedCount(): number {
-    return this.files.filter((f) => f.is_processed).length;
+    return this.files.filter((f) => f.has_outputs ?? f.is_processed).length;
   }
 
   public get activeFile(): StudioFileView | null {
@@ -691,12 +720,16 @@ export class StudioController {
     );
   }
 
+  public get canUndoAction(): boolean {
+    return this.isWorkerRunning && !this.isBusy && this.canUndo;
+  }
+
   public get canDownloadAll(): boolean {
-    return this.isWorkerRunning && !this.isBusy && this.processedCount > 0;
+    return this.isWorkerRunning && !this.isBusy && (this.totalOutputVersions > 0 || this.processedCount > 0);
   }
 
   public get canRestoreAll(): boolean {
-    return this.isWorkerRunning && !this.isBusy && this.processedCount > 0;
+    return this.isWorkerRunning && !this.isBusy && (this.totalOutputVersions > 0 || this.processedCount > 0);
   }
 
   public getActivePreview(): StudioPreviewUrls | null {
@@ -706,6 +739,10 @@ export class StudioController {
 
   public getPreviewFor(filename: string): StudioPreviewUrls | null {
     return this.previewCache.get(filename) ?? null;
+  }
+
+  public getVersionThumbUrl(filename: string, versionId: string): string | null {
+    return this.versionThumbCache.get(filename)?.get(versionId) ?? null;
   }
 
   // --- Selection & Tool State ---
@@ -857,6 +894,25 @@ export class StudioController {
   }
 
   public getFileVersions(file: StudioFileEntry): StudioFileVersion[] {
+    if (Array.isArray(file.versions) && file.versions.length > 0) {
+      return file.versions.map((v) => ({
+        id: v.version_id,
+        variant: v.is_original ? 'original' : 'output',
+        label: v.label,
+        filename: v.filename,
+        width: v.width,
+        height: v.height,
+        sizeBytes: v.size_bytes,
+        mimeType: v.mime_type,
+        dpiX: v.dpi_x ?? null,
+        dpiY: v.dpi_y ?? null,
+        colorMode: v.color_mode ?? null,
+        isOriginal: v.is_original,
+        isActiveWork: v.is_active_work,
+        canDelete: v.can_delete,
+      }));
+    }
+    const activeVer = file.active_version_id ?? (file.is_processed ? 'output' : 'original');
     const versions: StudioFileVersion[] = [
       {
         id: 'original',
@@ -871,15 +927,16 @@ export class StudioController {
         dpiY: file.dpi_y ?? null,
         colorMode: file.color_mode ?? null,
         isOriginal: true,
-        isActiveWork: !file.is_processed,
+        isActiveWork: activeVer === 'original' || !file.is_processed,
         canDelete: false,
       },
     ];
     if (file.is_processed && file.output_filename) {
+      const outId = activeVer !== 'original' ? activeVer : 'v001';
       versions.push({
-        id: 'output',
+        id: outId,
         variant: 'output',
-        label: 'Оброблений',
+        label: outId === 'output' ? 'Оброблений' : outId,
         filename: file.output_filename,
         width: file.output_width ?? file.width,
         height: file.output_height ?? file.height,
@@ -889,7 +946,7 @@ export class StudioController {
         dpiY: file.output_dpi_y ?? null,
         colorMode: file.output_color_mode ?? null,
         isOriginal: false,
-        isActiveWork: true,
+        isActiveWork: activeVer !== 'original',
         canDelete: true,
       });
     }
@@ -897,7 +954,7 @@ export class StudioController {
   }
 
   public getVersionCount(file: StudioFileEntry): number {
-    return this.getFileVersions(file).length;
+    return file.version_count ?? this.getFileVersions(file).length;
   }
 
   public setTool(tool: StudioTool): void {
@@ -950,7 +1007,8 @@ export class StudioController {
       this.lastSyncedSourceKey = '';
       return;
     }
-    const srcKey = `${this.activeFilename ?? ''}|${src.width}x${src.height}`;
+    const activeVer = this.activeFile?.active_version_id ?? (this.activeFile?.is_processed ? 'output' : 'original');
+    const srcKey = `${this.activeFilename ?? ''}|${activeVer}|${src.width}x${src.height}`;
     const sourceChanged = force || srcKey !== this.lastSyncedSourceKey;
     this.lastSyncedSourceKey = srcKey;
 
@@ -1284,17 +1342,15 @@ export class StudioController {
 
   // --- Worker RPC Operations ---
 
-  public async refreshFiles(skipPreviewLoad = false): Promise<void> {
-    if (!this.client || !this.client.isConnected()) return;
-    const reply = await this.client.request('studio.list_files', null);
-    const { meta, binary } = decodeEnvelope<StudioListFilesResult>(reply.payload);
-
+  private applyFileListEntries(
+    entries: StudioFileEntry[],
+    binary: Uint8Array,
+    totalOutputVersions?: number,
+    canUndo?: boolean
+  ): void {
     const prevActive = this.activeFilename;
     this.revokeAllThumbUrls();
-    this.workingDir = meta.working_dir;
-    this.accelerator = meta.accelerator;
-    this.onnxProviders = meta.onnx_providers;
-    this.files = meta.files.map((entry) => {
+    this.files = entries.map((entry) => {
       let thumbUrl: string | null = null;
       if (entry.thumb_length > 0) {
         const slice = sliceToUint8Array(binary, entry.thumb_offset, entry.thumb_length);
@@ -1304,11 +1360,64 @@ export class StudioController {
     });
 
     const validSet = new Set(this.files.map((f) => f.filename));
+    for (const cachedName of Array.from(this.versionThumbCache.keys())) {
+      if (!validSet.has(cachedName)) {
+        this.clearVersionThumbCache(cachedName);
+      }
+    }
+
+    if (typeof totalOutputVersions === 'number') {
+      this.totalOutputVersions = totalOutputVersions;
+    } else {
+      this.totalOutputVersions = this.files.reduce(
+        (acc, f) => acc + Math.max(0, this.getVersionCount(f) - 1),
+        0
+      );
+    }
+    if (typeof canUndo === 'boolean') {
+      this.canUndo = canUndo;
+    }
+
     this.selectedOrder = this.selectedOrder.filter((name) => validSet.has(name));
     if (!this.activeFilename || !validSet.has(this.activeFilename)) {
       this.activeFilename = this.files[0]?.filename ?? null;
     }
     this.syncTransformDefaultsForActiveFile(this.activeFilename !== prevActive);
+  }
+
+  private replaceFileEntry(entry: StudioFileEntry, binary: Uint8Array): StudioFileView {
+    let thumbUrl: string | null = null;
+    if (entry.thumb_length > 0 && binary.byteLength >= entry.thumb_offset + entry.thumb_length) {
+      const slice = sliceToUint8Array(binary, entry.thumb_offset, entry.thumb_length);
+      thumbUrl = this.createObjectUrl(slice, entry.thumb_mime);
+    }
+    const prev = this.files.find((f) => f.filename === entry.filename);
+    if (prev?.thumbUrl) {
+      if (thumbUrl) {
+        this.revokeObjectUrl(prev.thumbUrl);
+      } else {
+        thumbUrl = prev.thumbUrl;
+      }
+    }
+    const updated: StudioFileView = { ...entry, thumbUrl };
+    const idx = this.files.findIndex((f) => f.filename === entry.filename);
+    if (idx >= 0) {
+      this.files = [...this.files.slice(0, idx), updated, ...this.files.slice(idx + 1)];
+    } else {
+      this.files = [...this.files, updated];
+    }
+    return updated;
+  }
+
+  public async refreshFiles(skipPreviewLoad = false): Promise<void> {
+    if (!this.client || !this.client.isConnected()) return;
+    const reply = await this.client.request('studio.list_files', null);
+    const { meta, binary } = decodeEnvelope<StudioListFilesResult>(reply.payload);
+
+    this.workingDir = meta.working_dir;
+    this.accelerator = meta.accelerator;
+    this.onnxProviders = meta.onnx_providers;
+    this.applyFileListEntries(meta.files, binary, meta.total_output_versions, meta.can_undo);
 
     this.notify();
     if (!skipPreviewLoad) {
@@ -1350,6 +1459,7 @@ export class StudioController {
         );
         const { meta } = decodeEnvelope<StudioUploadResult>(reply.payload);
         this.invalidatePreview(meta.file.filename);
+        this.clearVersionThumbCache(meta.file.filename);
         lastUploadedName = meta.file.filename;
         uploadedCount += 1;
       }
@@ -1430,6 +1540,33 @@ export class StudioController {
     return preview;
   }
 
+  public async loadVersionThumbnails(
+    filename: string,
+    forceRefresh = false
+  ): Promise<Map<string, string>> {
+    if (!forceRefresh && this.versionThumbCache.has(filename)) {
+      return this.versionThumbCache.get(filename)!;
+    }
+    if (!this.client || !this.client.isConnected()) {
+      return this.versionThumbCache.get(filename) ?? new Map();
+    }
+
+    const reply = await this.client.request('studio.get_version_thumbnails', { filename });
+    const { meta, binary } = decodeEnvelope<StudioGetVersionThumbnailsResult>(reply.payload);
+    const nextMap = new Map<string, string>();
+    for (const item of meta.thumbnails) {
+      if (item.thumb_length > 0) {
+        const slice = sliceToUint8Array(binary, item.thumb_offset, item.thumb_length);
+        nextMap.set(item.version_id, this.createObjectUrl(slice, item.thumb_mime));
+      }
+    }
+
+    this.clearVersionThumbCache(meta.filename);
+    this.versionThumbCache.set(meta.filename, nextMap);
+    this.notify();
+    return nextMap;
+  }
+
   private async preloadSelectedPreviews(): Promise<void> {
     const front = this.selectedOrder[0];
     if (!front || this.previewCache.has(front)) return;
@@ -1481,6 +1618,13 @@ export class StudioController {
       const { meta } = decodeEnvelope<StudioProcessResult>(reply.payload);
       for (const f of meta.processed_files) {
         this.invalidatePreview(f.filename);
+        this.clearVersionThumbCache(f.filename);
+      }
+      if (typeof meta.can_undo === 'boolean') {
+        this.canUndo = meta.can_undo;
+      }
+      if (typeof meta.total_output_versions === 'number') {
+        this.totalOutputVersions = meta.total_output_versions;
       }
       await this.refreshFiles(true);
       if (this.activeFilename) {
@@ -1509,6 +1653,13 @@ export class StudioController {
     });
     const { meta } = decodeEnvelope<StudioRestoreResult>(reply.payload);
     this.invalidatePreview(filename);
+    this.clearVersionThumbCache(filename);
+    if (typeof meta.can_undo === 'boolean') {
+      this.canUndo = meta.can_undo;
+    }
+    if (typeof meta.total_output_versions === 'number') {
+      this.totalOutputVersions = meta.total_output_versions;
+    }
     await this.refreshFiles(true);
     if (this.activeFilename === filename) {
       await this.loadPreview(filename, true);
@@ -1530,6 +1681,13 @@ export class StudioController {
     });
     const { meta } = decodeEnvelope<StudioRestoreResult>(reply.payload);
     this.clearPreviewCache();
+    this.clearVersionThumbCache();
+    if (typeof meta.can_undo === 'boolean') {
+      this.canUndo = meta.can_undo;
+    }
+    if (typeof meta.total_output_versions === 'number') {
+      this.totalOutputVersions = meta.total_output_versions;
+    }
     await this.refreshFiles(true);
     if (this.activeFilename) {
       await this.loadPreview(this.activeFilename, true);
@@ -1545,7 +1703,8 @@ export class StudioController {
 
   public async fetchVersionBlob(
     filename: string,
-    variant: 'original' | 'output'
+    variant: 'original' | 'output',
+    versionId?: string
   ): Promise<{ filename: string; blob: Blob }> {
     if (!this.client || !this.client.isConnected()) {
       throw new Error('Worker is not connected.');
@@ -1553,6 +1712,7 @@ export class StudioController {
     const reply = await this.client.request('studio.get_image', {
       filename,
       variant,
+      version_id: versionId ?? null,
     });
     const { meta, binary } = decodeEnvelope<StudioGetImageResult>(reply.payload);
     if (variant === 'output') {
@@ -1576,6 +1736,9 @@ export class StudioController {
   }
 
   public async takeVersionIntoWork(filename: string, versionId: string): Promise<void> {
+    if (!this.client || !this.client.isConnected()) {
+      throw new Error('Worker is not connected.');
+    }
     const file = this.files.find((f) => f.filename === filename);
     if (!file) return;
     if (this.selectionMode === 'selecting') {
@@ -1587,22 +1750,73 @@ export class StudioController {
       this.canvasZoomMode = 'auto';
     }
     this.activeFilename = filename;
-    if (changed) {
-      this.syncTransformDefaultsForActiveFile(true);
-    }
-    if (versionId === 'original' && file.is_processed) {
-      await this.restoreSingle(filename);
-      return;
-    }
+
+    const reply = await this.client.request('studio.select_version', {
+      filename,
+      version_id: versionId,
+    });
+    const { meta, binary } = decodeEnvelope<StudioSelectVersionResult>(reply.payload);
+    this.replaceFileEntry(meta.file, binary);
+    this.canUndo = Boolean(meta.can_undo);
+    this.totalOutputVersions = meta.total_output_versions;
+    this.invalidatePreview(filename);
+    this.syncTransformDefaultsForActiveFile(true);
     this.notify();
-    await this.loadPreview(filename);
+    await this.loadPreview(filename, true);
   }
 
   public async deleteVersion(filename: string, versionId: string): Promise<void> {
-    if (versionId !== 'output') {
+    if (versionId === 'original') {
       throw new Error('Базовий оригінал не можна видалити.');
     }
-    await this.restoreSingle(filename);
+    if (!this.client || !this.client.isConnected()) {
+      throw new Error('Worker is not connected.');
+    }
+    const reply = await this.client.request('studio.delete_version', {
+      filename,
+      version_id: versionId,
+    });
+    const { meta, binary } = decodeEnvelope<StudioDeleteVersionResult>(reply.payload);
+    this.clearVersionThumbCache(filename);
+    this.invalidatePreview(filename);
+    this.replaceFileEntry(meta.file, binary);
+    this.canUndo = Boolean(meta.can_undo);
+    this.totalOutputVersions = meta.total_output_versions;
+    this.syncTransformDefaultsForActiveFile(true);
+    this.notify();
+    if (this.activeFilename === filename) {
+      await this.loadPreview(filename, true);
+    }
+    this.toast(`Версію ${meta.deleted_version_id} файлу '${filename}' видалено.`);
+  }
+
+  public async undoLastAction(): Promise<void> {
+    if (!this.client || !this.client.isConnected() || this.isBusy || !this.canUndo) {
+      return;
+    }
+    this.isProcessing = true;
+    this.notify();
+    try {
+      const reply = await this.client.request('studio.undo', null);
+      const { meta, binary } = decodeEnvelope<StudioUndoResult>(reply.payload);
+      for (const item of meta.removed) {
+        this.invalidatePreview(item.filename);
+        this.clearVersionThumbCache(item.filename);
+      }
+      this.applyFileListEntries(meta.files, binary, meta.total_output_versions, meta.can_undo);
+      this.syncTransformDefaultsForActiveFile(true);
+      this.notify();
+      if (this.activeFilename) {
+        await this.loadPreview(this.activeFilename, true);
+      } else {
+        this.clearPreviewCache();
+      }
+      this.toast(`Скасовано дію (${meta.undone_tool}): видалено ${meta.removed.length} файл(ів).`);
+    } finally {
+      this.isProcessing = false;
+      this.progress = null;
+      this.notify();
+    }
   }
 
   public async fetchAllOutputZip(): Promise<{ filename: string; blob: Blob; fileCount: number }> {

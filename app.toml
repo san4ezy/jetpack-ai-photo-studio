@@ -1,5 +1,5 @@
 [package]
-id = "dev.codingbro.ai-photo-studio"
+id = "tmp.dev.codingbro.ai-photo-studio"
 name = "JetPack: AI Photo Studio"
 version = "0.1.0"
 description = "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline."
