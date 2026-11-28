@@ -147,6 +147,18 @@
             <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" title="Формат збереження .JPG" aria-pressed="false">.JPG</button>
             <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" title="Формат збереження .WEBP" aria-pressed="false">.WEBP</button>
           </div>
+          <div id="loupe-controls" class="loupe-controls" role="group" aria-label="Порівняльна подвійна лупа 2x">
+            <select id="select-loupe-prev" class="glass-select loupe-version-select" title="Попередня версія для порівняння" aria-label="Попередня версія для лупи" disabled></select>
+            <span class="loupe-arrow muted-meta" aria-hidden="true">→</span>
+            <select id="select-loupe-next" class="glass-select loupe-version-select" title="Оброблена версія для порівняння" aria-label="Оброблена версія для лупи" disabled></select>
+            <button id="btn-loupe-toggle" type="button" class="btn btn-ghost btn-icon-sm btn-loupe-toggle" aria-pressed="false" title="Подвійна лупа 2x" aria-label="Подвійна лупа 2x" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7.5" />
+                <line x1="21" y1="21" x2="16.4" y2="16.4" />
+              </svg>
+              <span class="loupe-mag-badge">2x</span>
+            </button>
+          </div>
         </section>
 
         <!-- Compact Tabbed Toolbar -->
@@ -187,6 +199,30 @@
         <div id="preview-stage" class="preview-stage glass-panel">
           <div id="canvas-viewport" class="canvas-viewport">
             <div id="canvas-content" class="canvas-content"></div>
+          </div>
+
+          <!-- Floating Dual Loupe (2x Side-by-Side) -->
+          <div id="loupe-overlay" class="loupe-overlay" aria-hidden="true" hidden>
+            <div class="loupe-pane" id="loupe-pane-prev">
+              <div class="loupe-pane-head">
+                <span class="loupe-pane-role">Попередня</span>
+                <span class="loupe-pane-ver" id="loupe-label-prev">—</span>
+              </div>
+              <div class="loupe-viewport" id="loupe-viewport-prev">
+                <img id="loupe-img-prev" alt="" draggable="false" />
+                <span class="loupe-crosshair" aria-hidden="true"></span>
+              </div>
+            </div>
+            <div class="loupe-pane" id="loupe-pane-next">
+              <div class="loupe-pane-head">
+                <span class="loupe-pane-role">Оброблена</span>
+                <span class="loupe-pane-ver" id="loupe-label-next">—</span>
+              </div>
+              <div class="loupe-viewport" id="loupe-viewport-next">
+                <img id="loupe-img-next" alt="" draggable="false" />
+                <span class="loupe-crosshair" aria-hidden="true"></span>
+              </div>
+            </div>
           </div>
 
           <!-- Per-image Download / Restore Overlay (when processed) -->

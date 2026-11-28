@@ -12,6 +12,7 @@ import {
   computeAnchoredZoomScroll,
   computeCenteredCropRect,
   computeContainedImageRect,
+  computeDualLoupeLayout,
   computeFitCanvasScale,
   computeInitialCanvasScale,
   computeMaxCropPixelDimensions,
@@ -19,6 +20,8 @@ import {
   computeMinimapViewportRect,
   computeNormalizedVisibleWindow,
   CROP_ASPECT_PRESETS,
+  LOUPE_MAGNIFICATION,
+  resolveDefaultLoupeVersions,
   resolveViewfinderImageState,
   StudioController,
 } from '/tmp/ai-photo-studio-test/studio-controller.js';
@@ -1122,3 +1125,177 @@ test('resolveStudioAppId resolves hosted /apps/<id>/ path, query override, and d
   assert.equal(resolveStudioAppId('/', ''), STUDIO_APP_ID);
   assert.equal(resolveStudioAppId('/', '', 'fallback.app'), 'fallback.app');
 });
+
+test('resolveDefaultLoupeVersions selects predecessor/active pair, original/latest fallback, and null for single version', () => {
+  const singleVersions = [{ id: 'original', isActiveWork: true }];
+  assert.deepEqual(
+    resolveDefaultLoupeVersions({ active_version_id: 'original', is_processed: false }, singleVersions),
+    { prevVersionId: null, nextVersionId: null }
+  );
+
+  const multiVersions = [
+    { id: 'original', isActiveWork: false },
+    { id: 'v001', isActiveWork: false },
+    { id: 'v002', isActiveWork: false },
+    { id: 'v003', isActiveWork: true },
+  ];
+  assert.deepEqual(
+    resolveDefaultLoupeVersions({ active_version_id: 'v003', is_processed: true }, multiVersions),
+    { prevVersionId: 'v002', nextVersionId: 'v003' }
+  );
+
+  assert.deepEqual(
+    resolveDefaultLoupeVersions({ active_version_id: 'v001', is_processed: true }, multiVersions),
+    { prevVersionId: 'original', nextVersionId: 'v001' }
+  );
+
+  // When Original is active in work but outputs exist, compare Original against latest output
+  assert.deepEqual(
+    resolveDefaultLoupeVersions({ active_version_id: 'original', is_processed: false }, multiVersions),
+    { prevVersionId: 'original', nextVersionId: 'v003' }
+  );
+});
+
+test('computeDualLoupeLayout computes 2x magnification, identical normalized center, aspect preservation, and stage edge clamp/flip', () => {
+  assert.equal(LOUPE_MAGNIFICATION, 2);
+
+  // 1. Center hover on 500x400 frame inside 1000x700 stage
+  const center = computeDualLoupeLayout({
+    pointerClientX: 350,
+    pointerClientY: 300,
+    frameRect: { left: 100, top: 100, width: 500, height: 400 },
+    stageRect: { left: 0, top: 0, width: 1000, height: 700 },
+    prevSize: { naturalWidth: 500, naturalHeight: 400 },
+    nextSize: { naturalWidth: 1000, naturalHeight: 800 },
+    lensSize: 160,
+    overlayWidth: 346,
+    overlayHeight: 198,
+  });
+  assert.ok(Math.abs(center.normX - 0.5) < 1e-6);
+  assert.ok(Math.abs(center.normY - 0.5) < 1e-6);
+  assert.equal(center.prev.imageWidth, 1000);
+  assert.equal(center.prev.imageHeight, 800);
+  assert.equal(center.next.imageWidth, 1000);
+  assert.equal(center.next.imageHeight, 800);
+  assert.equal(center.prev.translateX, 80 - 500);
+  assert.equal(center.prev.translateY, 80 - 400);
+  assert.equal(center.next.translateX, 80 - 500);
+  assert.equal(center.next.translateY, 80 - 400);
+  assert.equal(center.overlayLeft, 368);
+  assert.equal(center.overlayTop, 318);
+
+  // 2. Different aspect ratios (prev 1080x540 vs next 540x540 in 540x540 frame) preserve aspect via contain
+  const diffAspect = computeDualLoupeLayout({
+    pointerClientX: 270,
+    pointerClientY: 135,
+    frameRect: { left: 0, top: 0, width: 540, height: 540 },
+    stageRect: { left: 0, top: 0, width: 1000, height: 700 },
+    prevSize: { naturalWidth: 1080, naturalHeight: 540 },
+    nextSize: { naturalWidth: 540, naturalHeight: 540 },
+    lensSize: 160,
+  });
+  assert.equal(diffAspect.prev.imageWidth, 1080);
+  assert.equal(diffAspect.prev.imageHeight, 540);
+  assert.equal(diffAspect.next.imageWidth, 1080);
+  assert.equal(diffAspect.next.imageHeight, 1080);
+  assert.ok(Math.abs(diffAspect.prev.translateX - (80 - 0.5 * 1080)) < 1e-6);
+  assert.ok(Math.abs(diffAspect.prev.translateY - (80 - 0.25 * 540)) < 1e-6);
+  assert.ok(Math.abs(diffAspect.next.translateY - (80 - 0.25 * 1080)) < 1e-6);
+
+  // 3. Near bottom-right corner flips left/up and clamps inside stageRect
+  const edge = computeDualLoupeLayout({
+    pointerClientX: 780,
+    pointerClientY: 590,
+    frameRect: { left: 100, top: 50, width: 700, height: 550 },
+    stageRect: { left: 0, top: 0, width: 800, height: 600 },
+    prevSize: { naturalWidth: 700, naturalHeight: 550 },
+    nextSize: { naturalWidth: 700, naturalHeight: 550 },
+    overlayWidth: 346,
+    overlayHeight: 198,
+    cursorOffset: 18,
+    stagePadding: 10,
+  });
+  assert.ok(edge.overlayLeft >= 10);
+  assert.ok(edge.overlayLeft + 346 <= 790);
+  assert.ok(edge.overlayTop >= 10);
+  assert.ok(edge.overlayTop + 198 <= 590);
+  assert.equal(edge.overlayLeft, 780 - 18 - 346);
+  assert.equal(edge.overlayTop, 590 - 18 - 198);
+});
+
+test('StudioController dual loupe state, lazy version loading, cascade disable, and cache revocation', async () => {
+  const client = new MockStudioClient([
+    makeFileEntry('one.png', false),
+    makeFileEntry('two.jpg', false),
+  ]);
+  let urlSeq = 0;
+  const revokedUrls = [];
+  const ctrl = new StudioController({
+    createObjectUrl: (bytes, mime) => `blob:${++urlSeq}:${mime}:${bytes.byteLength}`,
+    revokeObjectUrl: (url) => revokedUrls.push(url),
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Single-version file cannot use loupe
+  assert.equal(ctrl.canUseLoupe, false);
+  assert.equal(ctrl.loupePrevVersionId, null);
+  assert.equal(ctrl.loupeNextVersionId, null);
+
+  // Build v001, v002, v003 on one.png
+  await ctrl.processCurrent();
+  await ctrl.processCurrent();
+  await ctrl.processCurrent();
+
+  assert.equal(ctrl.canUseLoupe, true);
+  assert.equal(ctrl.loupePrevVersionId, 'v002');
+  assert.equal(ctrl.loupeNextVersionId, 'v003');
+
+  // Enabling loupe reuses activePreview for v003 and fetches only v002 via studio.get_image
+  const getImgCountBefore = client.calls.filter((c) => c.opcode === 'studio.get_image').length;
+  ctrl.setLoupeEnabled(true);
+  await ctrl.ensureLoupeVersionsLoaded();
+  const getImgAfter = client.calls.filter((c) => c.opcode === 'studio.get_image');
+  assert.equal(getImgAfter.length - getImgCountBefore, 1);
+  assert.equal(getImgAfter.at(-1).meta.version_id, 'v002');
+
+  const v2Url = ctrl.getVersionImageUrl('one.png', 'v002');
+  const v3Url = ctrl.getVersionImageUrl('one.png', 'v003');
+  assert.ok(v2Url);
+  assert.ok(v3Url);
+  assert.equal(v3Url, ctrl.getActivePreview()?.outputUrl);
+
+  // Second ensureLoupeVersionsLoaded hits cache (no extra RPC)
+  await ctrl.ensureLoupeVersionsLoaded();
+  assert.equal(client.calls.filter((c) => c.opcode === 'studio.get_image').length, getImgAfter.length);
+
+  // Switching selector manually updates pair without changing active_version_id ('v003')
+  ctrl.setLoupePrevVersion('original');
+  assert.equal(ctrl.loupePrevVersionId, 'original');
+  assert.equal(ctrl.activeFile?.active_version_id, 'v003');
+  assert.equal(ctrl.getVersionImageUrl('one.png', 'original'), ctrl.getActivePreview()?.originalUrl);
+
+  // Multi-selection cascade (>=2 files) disables canUseLoupe while preserving loupeEnabled
+  ctrl.cycleSelectionMode();
+  ctrl.cycleSelectionMode(); // Select All (2 files)
+  assert.equal(ctrl.canUseLoupe, false);
+  assert.equal(ctrl.loupeEnabled, true);
+  ctrl.cycleSelectionMode(); // Reset back to single
+  assert.equal(ctrl.canUseLoupe, true);
+
+  // Deleting v002 revokes cached v002 ObjectURL and resyncs loupe pair to ['v001', 'v003']
+  await ctrl.deleteVersion('one.png', 'v002');
+  assert.ok(revokedUrls.includes(v2Url));
+  assert.equal(ctrl.loupePrevVersionId, 'v001');
+  assert.equal(ctrl.loupeNextVersionId, 'v003');
+  await ctrl.ensureLoupeVersionsLoaded();
+  const v1Url = ctrl.getVersionImageUrl('one.png', 'v001');
+  assert.ok(v1Url);
+
+  // Undo & dispose clean up cached version URLs cleanly
+  await ctrl.undoLastAction();
+  assert.ok(revokedUrls.includes(v1Url));
+  await ctrl.ensureLoupeVersionsLoaded();
+  ctrl.dispose();
+});
+
