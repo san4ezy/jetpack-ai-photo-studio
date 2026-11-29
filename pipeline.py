@@ -99,6 +99,8 @@ ALL_STUDIO_TOOLS: Tuple[str, ...] = (
     "crop",
     "resize",
     "convert",
+    "magic_eraser",
+    "watermark_remover",
 )
 
 FORMAT_MIME_TYPES: Dict[str, str] = {
@@ -128,6 +130,13 @@ SPANDREL_MODEL_SPECS: Dict[str, Dict[str, str]] = {
     "enhance_1x": {
         "filename": "1x-ITF-SkinDiffDetail-Lite-v1.pth",
         "url": "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/1x-ITF-SkinDiffDetail-Lite-v1.pth",
+    },
+}
+
+INPAINT_MODEL_SPECS: Dict[str, Dict[str, str]] = {
+    "lama": {
+        "filename": "big-lama.pt",
+        "url": "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt",
     },
 }
 
@@ -290,6 +299,7 @@ def configure_model_cache(
     torch_dir = cache_root / "torch"
     u2net_dir = cache_root / "u2net"
     spandrel_dir = cache_root / "spandrel"
+    lama_dir = cache_root / "lama"
     numba_dir = cache_root / "numba"
     xdg_cache_dir = cache_root / "xdg_cache"
     xdg_data_dir = cache_root / "xdg_data"
@@ -300,6 +310,7 @@ def configure_model_cache(
         torch_dir,
         u2net_dir,
         spandrel_dir,
+        lama_dir,
         numba_dir,
         xdg_cache_dir,
         xdg_data_dir,
@@ -479,6 +490,9 @@ class StudioPipeline:
         max_cpu_workers: Optional[int] = None,
         spandrel_runner: Optional[Callable[[Image.Image, str, Callable[[str, float], None]], Image.Image]] = None,
         rembg_runner: Optional[Callable[[Image.Image, bool, Callable[[str, float], None]], Image.Image]] = None,
+        inpaint_runner: Optional[
+            Callable[[Image.Image, Image.Image, Callable[[str, float], None]], Image.Image]
+        ] = None,
         folder_opener: Optional[Callable[[Path], None]] = None,
         tool_format_overrides: Optional[Dict[str, Iterable[str]]] = None,
     ) -> None:
@@ -503,10 +517,12 @@ class StudioPipeline:
             thread_name_prefix="studio-cpu",
         )
         self._spandrel_models: Dict[str, Any] = {}
+        self._inpaint_models: Dict[str, Any] = {}
         self._rembg_session: Any = None
         self._rembg_providers: List[str] = []
         self._spandrel_runner = spandrel_runner
         self._rembg_runner = rembg_runner
+        self._inpaint_runner = inpaint_runner
         self._folder_opener = folder_opener
         self._tool_format_overrides: Dict[str, Tuple[str, ...]] = {}
         if tool_format_overrides:
@@ -1624,7 +1640,413 @@ class StudioPipeline:
             result = Image.open(io.BytesIO(result))
         return result
 
+    def _download_inpaint_model_if_needed(
+        self,
+        model_key: str,
+        emit_progress: Callable[[str, float], None],
+    ) -> Path:
+        spec = INPAINT_MODEL_SPECS[model_key]
+        lama_dir = self.model_cache_dir / "lama"
+        lama_dir.mkdir(parents=True, exist_ok=True)
+        dest = lama_dir / spec["filename"]
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+
+        emit_progress("downloading_model", 5.0)
+        tmp_dest = lama_dir / f".tmp_{uuid.uuid4().hex}_{spec['filename']}"
+        req = urllib.request.Request(
+            spec["url"],
+            headers={"User-Agent": "JetPack-AI-Photo-Studio/0.1.0"},
+        )
+        try:
+            ssl_ctx = _build_ssl_context()
+            with urllib.request.urlopen(req, timeout=180, context=ssl_ctx) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with open(tmp_dest, "wb") as out_f:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct = min(35.0, 5.0 + 30.0 * (downloaded / total))
+                            emit_progress("downloading_model", pct)
+            os.replace(tmp_dest, dest)
+        finally:
+            if tmp_dest.exists():
+                tmp_dest.unlink(missing_ok=True)
+        return dest
+
+    def _get_lama_model(
+        self,
+        emit_progress: Callable[[str, float], None],
+        *,
+        force_cpu: bool = False,
+    ) -> Tuple[Any, str]:
+        device = "cpu" if force_cpu else get_torch_device()
+        cache_key = f"lama:{device}"
+        with self._model_lock:
+            cached = self._inpaint_models.get(cache_key)
+            if cached is not None:
+                return cached, device
+
+            model_path = self._download_inpaint_model_if_needed("lama", emit_progress)
+            emit_progress("loading_model", 40.0)
+            import torch  # type: ignore
+
+            try:
+                model = torch.jit.load(str(model_path), map_location=device)
+                model.eval()
+                self._inpaint_models[cache_key] = model
+                return model, device
+            except Exception as exc:
+                if device != "cpu":
+                    print(
+                        f"[PhotoStudio] LaMa load on {device} failed ({exc}); falling back to cpu.",
+                        flush=True,
+                    )
+                    cpu_key = "lama:cpu"
+                    cached_cpu = self._inpaint_models.get(cpu_key)
+                    if cached_cpu is None:
+                        cached_cpu = torch.jit.load(str(model_path), map_location="cpu")
+                        cached_cpu.eval()
+                        self._inpaint_models[cpu_key] = cached_cpu
+                    return cached_cpu, "cpu"
+                raise
+
+    @staticmethod
+    def _decode_mask_bytes(
+        mask_bytes: bytes | bytearray | memoryview,
+        target_size: Tuple[int, int],
+    ) -> Image.Image:
+        """Decodes PNG/image mask bytes into a normalized binary 'L' mask matching target_size."""
+        import numpy as np  # type: ignore
+
+        raw = bytes(mask_bytes)
+        if not raw:
+            raise PipelineError("Mask payload is empty.")
+        try:
+            with Image.open(io.BytesIO(raw)) as raw_mask:
+                raw_mask.load()
+                if raw_mask.mode in ("RGBA", "LA", "PA") or (
+                    raw_mask.mode == "P" and "transparency" in raw_mask.info
+                ):
+                    rgba = raw_mask.convert("RGBA")
+                    alpha = rgba.getchannel("A")
+                    if alpha.getextrema()[0] < 255:
+                        mask_l = alpha
+                    else:
+                        mask_l = rgba.convert("L")
+                else:
+                    mask_l = raw_mask.convert("L")
+        except Exception as exc:
+            raise PipelineError(f"Invalid mask image: {exc}") from exc
+
+        if mask_l.size != target_size:
+            mask_l = mask_l.resize(target_size, Image.Resampling.BILINEAR)
+
+        mask_arr = (np.asarray(mask_l, dtype=np.uint8) > 16).astype(np.uint8) * 255
+        return Image.fromarray(mask_arr, mode="L")
+
+    @staticmethod
+    def _cv_harmonic_inpaint(image_rgb: Image.Image, mask_l: Image.Image) -> Image.Image:
+        """Pure NumPy/SciPy multi-scale harmonic diffusion fallback when LaMa weights are unavailable."""
+        import numpy as np  # type: ignore
+        from scipy.ndimage import distance_transform_edt, gaussian_filter  # type: ignore
+
+        arr = np.asarray(image_rgb, dtype=np.float32)
+        mask_bin = np.asarray(mask_l, dtype=np.uint8) > 16
+        if not mask_bin.any():
+            return image_rgb.copy()
+
+        # Initialize masked pixels with nearest valid boundary pixel
+        _, nearest_idx = distance_transform_edt(mask_bin, return_indices=True)
+        out = arr.copy()
+        out[mask_bin] = arr[nearest_idx[0][mask_bin], nearest_idx[1][mask_bin]]
+
+        # Multi-scale iterative Gaussian diffusion keeping unmasked pixels fixed
+        for sigma, steps in ((8.0, 6), (4.0, 8), (2.0, 10), (1.0, 8)):
+            for _ in range(steps):
+                blurred = np.stack(
+                    [gaussian_filter(out[:, :, c], sigma=sigma, mode="nearest") for c in range(3)],
+                    axis=2,
+                )
+                out[mask_bin] = blurred[mask_bin]
+
+        out_u8 = np.clip(np.round(out), 0, 255).astype(np.uint8)
+        return Image.fromarray(out_u8, mode="RGB")
+
+    def _run_inpaint(
+        self,
+        image: Image.Image,
+        mask: Image.Image,
+        emit_progress: Callable[[str, float], None],
+        *,
+        force_cpu: bool = False,
+    ) -> Image.Image:
+        """Runs local inpainting strictly inside non-zero pixels of mask while preserving outside pixels and alpha."""
+        import numpy as np  # type: ignore
+
+        mask_l = mask.convert("L")
+        if mask_l.size != image.size:
+            mask_l = mask_l.resize(image.size, Image.Resampling.BILINEAR)
+        mask_bin_arr = (np.asarray(mask_l, dtype=np.uint8) > 16).astype(np.uint8) * 255
+        if mask_bin_arr.max() == 0:
+            return image.copy()
+        strict_mask = Image.fromarray(mask_bin_arr, mode="L")
+
+        has_alpha = image.mode in ("RGBA", "LA", "PA")
+        orig_alpha = image.getchannel("A") if has_alpha else None
+        orig_rgb = image.convert("RGB")
+
+        if self._inpaint_runner is not None:
+            runner_res = self._inpaint_runner(image, strict_mask, emit_progress)
+            if not isinstance(runner_res, Image.Image):
+                runner_res = Image.open(io.BytesIO(runner_res))
+            pred_rgb = runner_res.convert("RGB")
+            if pred_rgb.size != orig_rgb.size:
+                pred_rgb = pred_rgb.resize(orig_rgb.size, Image.Resampling.LANCZOS)
+            composited_rgb = Image.composite(pred_rgb, orig_rgb, strict_mask)
+            if orig_alpha is not None:
+                out_rgba = composited_rgb.convert("RGBA")
+                out_rgba.putalpha(orig_alpha)
+                return out_rgba
+            return composited_rgb
+
+        w, h = orig_rgb.size
+        ys, xs = np.where(mask_bin_arr > 0)
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        bh = y1 - y0
+        bw = x1 - x0
+        pad = max(64, int(round(max(bw, bh) * 0.6)))
+        roi_x0 = max(0, x0 - pad)
+        roi_y0 = max(0, y0 - pad)
+        roi_x1 = min(w, x1 + pad)
+        roi_y1 = min(h, y1 + pad)
+        if (roi_x1 - roi_x0) * (roi_y1 - roi_y0) >= 0.72 * w * h:
+            roi_x0, roi_y0, roi_x1, roi_y1 = 0, 0, w, h
+
+        roi_rgb = orig_rgb.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+        roi_mask = strict_mask.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+
+        # Downscale huge ROIs cleanly to avoid excessive VRAM/RAM spikes during inference
+        rw, rh = roi_rgb.size
+        max_infer_side = 1536
+        scale_down = min(1.0, max_infer_side / max(rw, rh))
+        if scale_down < 1.0:
+            infer_w = max(8, int(round(rw * scale_down)))
+            infer_h = max(8, int(round(rh * scale_down)))
+            infer_rgb = roi_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
+            infer_mask = roi_mask.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
+        else:
+            infer_rgb = roi_rgb
+            infer_mask = roi_mask
+
+        # Slightly dilate input mask inside inference ROI so edge halos are cleanly covered
+        infer_mask_dilated = infer_mask.filter(ImageFilter.MaxFilter(3))
+
+        try:
+            import torch  # type: ignore
+            import torch.nn.functional as F  # type: ignore
+
+            model, device = self._get_lama_model(emit_progress, force_cpu=force_cpu)
+            emit_progress("processing", 60.0)
+
+            np_img = np.asarray(infer_rgb, dtype=np.float32) / 255.0
+            np_mask = (np.asarray(infer_mask_dilated, dtype=np.uint8) > 16).astype(np.float32)
+
+            img_t = torch.from_numpy(np.transpose(np_img, (2, 0, 1))).unsqueeze(0)
+            mask_t = torch.from_numpy(np_mask).unsqueeze(0).unsqueeze(0)
+
+            ih, iw = img_t.shape[2], img_t.shape[3]
+            pad_h = (8 - (ih % 8)) % 8
+            pad_w = (8 - (iw % 8)) % 8
+            if pad_h > 0 or pad_w > 0:
+                img_t = F.pad(img_t, (0, pad_w, 0, pad_h), mode="reflect")
+                mask_t = F.pad(mask_t, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+
+            with torch.inference_mode():
+                pred_t = model(img_t.to(device), mask_t.to(device))
+            pred_t = pred_t[:, :, :ih, :iw].squeeze(0).detach().cpu()
+            pred_hwc = np.transpose(pred_t.numpy(), (1, 2, 0))
+            if float(pred_hwc.max()) <= 1.5 and float(np_img.max()) > 0.02:
+                pred_hwc = pred_hwc * 255.0
+            pred_u8 = np.clip(np.round(pred_hwc), 0, 255).astype(np.uint8)
+            pred_roi = Image.fromarray(pred_u8, mode="RGB")
+            if pred_roi.size != (rw, rh):
+                pred_roi = pred_roi.resize((rw, rh), Image.Resampling.LANCZOS)
+        except Exception as exc:
+            if not force_cpu:
+                try:
+                    return self._run_inpaint(image, strict_mask, emit_progress, force_cpu=True)
+                except Exception as cpu_exc:
+                    exc = cpu_exc
+            print(
+                f"[PhotoStudio] LaMa inference unavailable ({exc}); falling back to local harmonic inpaint.",
+                flush=True,
+            )
+            emit_progress("processing", 65.0)
+            pred_roi = self._cv_harmonic_inpaint(roi_rgb, roi_mask)
+
+        emit_progress("compositing", 85.0)
+        full_pred_rgb = orig_rgb.copy()
+        full_pred_rgb.paste(pred_roi, (roi_x0, roi_y0))
+        composited_rgb = Image.composite(full_pred_rgb, orig_rgb, strict_mask)
+
+        if orig_alpha is not None:
+            out_rgba = composited_rgb.convert("RGBA")
+            out_rgba.putalpha(orig_alpha)
+            return out_rgba
+        return composited_rgb
+
+    @staticmethod
+    def _detect_watermark_mask(
+        image: Image.Image,
+        roi_mask: Optional[Image.Image] = None,
+    ) -> Image.Image:
+        """Detects watermark regions using local high-pass, saturation, edge, and spatial priors."""
+        import numpy as np  # type: ignore
+        from scipy.ndimage import (  # type: ignore
+            binary_closing,
+            binary_dilation,
+            gaussian_filter,
+            label,
+            sobel,
+        )
+
+        rgb = image.convert("RGB")
+        w, h = rgb.size
+        arr = np.asarray(rgb, dtype=np.float32) / 255.0
+
+        lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        c_max = arr.max(axis=2)
+        c_min = arr.min(axis=2)
+        sat = np.where(c_max > 1e-6, (c_max - c_min) / (c_max + 1e-6), 0.0)
+
+        bg_fine = gaussian_filter(lum, sigma=2.2)
+        bg_med = gaussian_filter(lum, sigma=6.0)
+        res_fine = np.abs(lum - bg_fine)
+        res_med = np.abs(lum - bg_med)
+
+        gx = sobel(lum, axis=1)
+        gy = sobel(lum, axis=0)
+        grad = np.hypot(gx, gy) / 4.0
+
+        if roi_mask is not None:
+            roi_l = roi_mask.convert("L")
+            if roi_l.size != (w, h):
+                roi_l = roi_l.resize((w, h), Image.Resampling.BILINEAR)
+            roi_bin = np.asarray(roi_l, dtype=np.uint8) > 16
+            if not roi_bin.any():
+                return Image.new("L", (w, h), 0)
+
+            stroke_score = (res_fine * 0.65 + res_med * 0.35 + grad * 0.25) * (1.0 - np.clip(sat * 0.6, 0.0, 0.5))
+            roi_vals = stroke_score[roi_bin]
+            thresh = max(0.025, float(np.percentile(roi_vals, 55)) if roi_vals.size > 0 else 0.025)
+            cand = roi_bin & ((stroke_score > thresh) | (res_fine > 0.03) | (np.abs(lum - float(np.median(lum[roi_bin]))) > 0.04))
+            if int(cand.sum()) < max(4, int(roi_bin.sum() * 0.03)):
+                # User painted a tight mask over a low-contrast watermark -> treat entire ROI as watermark
+                cand = roi_bin
+            else:
+                cand = binary_dilation(binary_closing(cand, iterations=1), iterations=2) & roi_bin
+            return Image.fromarray((cand.astype(np.uint8) * 255), mode="L")
+
+        # Auto detection mode (no user mask provided)
+        neutral_weight = 1.0 - np.clip(sat * 2.2, 0.0, 0.78)
+        bright_overlay = np.clip((lum - 0.68) * 2.5, 0.0, 1.0)
+        dark_overlay = np.clip((0.28 - lum) * 2.2, 0.0, 1.0)
+        overlay_boost = 1.0 + 0.35 * np.maximum(bright_overlay, dark_overlay)
+
+        # Edge/corner prior (typical corner text & edge stamp positions)
+        yy, xx = np.mgrid[0:h, 0:w]
+        margin_mask = (
+            (yy < max(16, int(round(h * 0.22))))
+            | (yy >= h - max(16, int(round(h * 0.22))))
+            | (xx < max(16, int(round(w * 0.22))))
+            | (xx >= w - max(16, int(round(w * 0.22))))
+        )
+        spatial_prior = np.where(margin_mask, 1.35, 0.85)
+
+        score = (res_fine * 0.75 + res_med * 0.45 + grad * 0.3) * neutral_weight * overlay_boost * spatial_prior
+        raw_cand = (score > 0.085) & (res_fine > 0.032)
+        closed = binary_closing(raw_cand, iterations=1)
+
+        labeled, num_features = label(closed)
+        filtered = np.zeros((h, w), dtype=bool)
+        total_area = float(w * h)
+        min_comp_area = max(8, int(round(total_area * 0.00012)))
+        max_comp_area = max(64, int(round(total_area * 0.22)))
+
+        for comp_idx in range(1, num_features + 1):
+            comp = labeled == comp_idx
+            area = int(comp.sum())
+            if area < min_comp_area or area > max_comp_area:
+                continue
+            c_ys, c_xs = np.where(comp)
+            cy0, cy1 = int(c_ys.min()), int(c_ys.max()) + 1
+            cx0, cx1 = int(c_xs.min()), int(c_xs.max()) + 1
+            box_area = max(1, (cy1 - cy0) * (cx1 - cx0))
+            # Text/logo watermarks have moderate stroke density & high local residual compared to scene patches
+            mean_res = float(res_fine[comp].mean())
+            mean_sat = float(sat[comp].mean())
+            in_margin = bool((comp & margin_mask).any())
+            fill_ratio = area / box_area
+            if in_margin and mean_res > 0.04 and (mean_sat < 0.38 or fill_ratio < 0.75):
+                filtered |= comp
+            elif mean_res > 0.065 and mean_sat < 0.26 and 0.08 <= fill_ratio <= 0.72:
+                filtered |= comp
+
+        if filtered.any():
+            filtered = binary_dilation(filtered, iterations=3)
+
+        return Image.fromarray((filtered.astype(np.uint8) * 255), mode="L")
+
     # --- Tool Implementations ---
+
+    def _tool_magic_eraser(
+        self,
+        image: Image.Image,
+        mask_bytes: Optional[bytes | bytearray | memoryview],
+        _params: Dict[str, Any],
+        emit_progress: Callable[[str, float], None],
+    ) -> Image.Image:
+        if not mask_bytes:
+            raise PipelineError("Magic Eraser requires an active non-empty mask.")
+        mask_img = self._decode_mask_bytes(mask_bytes, image.size)
+        if mask_img.getextrema()[1] == 0:
+            raise PipelineError("Magic Eraser requires an active non-empty mask.")
+        with self._gpu_semaphore:
+            return self._run_inpaint(image, mask_img, emit_progress)
+
+    def _tool_watermark_remover(
+        self,
+        image: Image.Image,
+        mask_bytes: Optional[bytes | bytearray | memoryview],
+        _params: Dict[str, Any],
+        emit_progress: Callable[[str, float], None],
+    ) -> Image.Image:
+        user_mask: Optional[Image.Image] = None
+        if mask_bytes:
+            decoded = self._decode_mask_bytes(mask_bytes, image.size)
+            if decoded.getextrema()[1] > 0:
+                user_mask = decoded
+
+        emit_progress("detecting_watermark", 20.0)
+        if user_mask is not None:
+            wm_mask = self._detect_watermark_mask(image, roi_mask=user_mask)
+            if wm_mask.getextrema()[1] == 0:
+                wm_mask = user_mask
+        else:
+            wm_mask = self._detect_watermark_mask(image, roi_mask=None)
+            if wm_mask.getextrema()[1] == 0:
+                emit_progress("processing", 90.0)
+                return image.copy()
+
+        with self._gpu_semaphore:
+            return self._run_inpaint(image, wm_mask, emit_progress)
 
     def _tool_upscale(
         self,
@@ -1909,11 +2331,13 @@ class StudioPipeline:
         params: Optional[Dict[str, Any]] = None,
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, float], None]] = None,
+        mask_bytes: Optional[bytes | bytearray | memoryview] = None,
     ) -> Tuple[StudioFileRecord, UndoItem]:
         """Processes a single image non-destructively from its active working version."""
         opts = dict(params or {})
         tool_name = (tool or "").strip().lower()
         emit = on_progress or (lambda _stage, _pct: None)
+        mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None
 
         if tool_name not in ALL_STUDIO_TOOLS:
             raise PipelineError(f"Unsupported tool '{tool}'.")
@@ -1968,6 +2392,10 @@ class StudioPipeline:
             result_img = self._tool_crop(image, opts, emit)
         elif tool_name == "resize":
             result_img = self._tool_resize(image, opts, emit)
+        elif tool_name == "magic_eraser":
+            result_img = self._tool_magic_eraser(image, mask_buf, opts, emit)
+        elif tool_name == "watermark_remover":
+            result_img = self._tool_watermark_remover(image, mask_buf, opts, emit)
         else:
             emit("converting", 50.0)
             result_img = image.copy()
@@ -1997,6 +2425,7 @@ class StudioPipeline:
         params: Optional[Dict[str, Any]] = None,
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, float], None]] = None,
+        mask_bytes: Optional[bytes | bytearray | memoryview] = None,
     ) -> StudioFileRecord:
         """Processes a single image non-destructively and records a single Undo action."""
         tool_name = (tool or "").strip().lower()
@@ -2006,6 +2435,7 @@ class StudioPipeline:
             params=params,
             output_format=output_format,
             on_progress=on_progress,
+            mask_bytes=mask_bytes,
         )
         with self._undo_lock:
             self._undo_stack.append(UndoAction(tool=tool_name, items=(undo_item,)))
@@ -2018,6 +2448,7 @@ class StudioPipeline:
         params: Optional[Dict[str, Any]] = None,
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, int, int, float, str], None]] = None,
+        mask_bytes: Optional[bytes | bytearray | memoryview] = None,
     ) -> List[StudioFileRecord]:
         """Processes one or more files sequentially or concurrently (CPU) as one Undo batch."""
         file_list = list(filenames)
@@ -2025,6 +2456,7 @@ class StudioPipeline:
             raise PipelineError("No files specified for processing.")
         total = len(file_list)
         tool_name = (tool or "").strip().lower()
+        mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None
         results: List[StudioFileRecord] = []
 
         if tool_name in ("resize", "crop", "convert") and total > 1:
@@ -2052,6 +2484,7 @@ class StudioPipeline:
                     params=params,
                     output_format=output_format,
                     on_progress=_item_prog,
+                    mask_bytes=mask_buf,
                 )
                 with lock:
                     undo_entries.append((idx, undo_item))
@@ -2091,6 +2524,7 @@ class StudioPipeline:
                     params=params,
                     output_format=output_format,
                     on_progress=_item_prog,
+                    mask_bytes=mask_buf,
                 )
                 undo_items.append(undo_item)
                 results.append(rec)

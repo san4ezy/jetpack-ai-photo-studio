@@ -207,7 +207,17 @@ class StudioProcessParams(BaseModel):
 
 class StudioProcessMeta(BaseModel):
     filenames: List[str]
-    tool: Literal["upscale", "enhance", "remove_bg", "blur_bg", "crop", "resize", "convert"]
+    tool: Literal[
+        "upscale",
+        "enhance",
+        "remove_bg",
+        "blur_bg",
+        "crop",
+        "resize",
+        "convert",
+        "magic_eraser",
+        "watermark_remover",
+    ]
     params: Optional[StudioProcessParams] = None
     output_format: Literal[
         "auto",
@@ -223,6 +233,8 @@ class StudioProcessMeta(BaseModel):
         "heif",
     ] = "auto"
     job_id: Optional[str] = None
+    has_mask: bool = False
+    mask_mime: Optional[str] = None
 
 
 class StudioProcessProgress(BaseModel):
@@ -674,7 +686,7 @@ class PhotoStudioWorker:
             correlation_id=None,
         )
 
-    @opcode("studio.process", request=StudioProcessMeta, response=StudioProcessResult, binary=False)
+    @opcode("studio.process", request=StudioProcessMeta, response=StudioProcessResult, binary=True)
     def handle_process(
         self,
         channel_id: int,
@@ -683,12 +695,14 @@ class PhotoStudioWorker:
         *,
         async_exec: bool = True,
     ) -> None:
-        meta, _ = decode_request_payload(raw_payload)
+        meta, binary_mv = decode_request_payload(raw_payload)
         filenames = [str(f) for f in (meta.get("filenames") or [])]
         tool = str(meta.get("tool") or "")
         params = dict(meta.get("params") or {})
         output_format = str(meta.get("output_format") or "auto")
         job_id = str(meta.get("job_id") or uuid.uuid4().hex)
+        has_mask = bool(meta.get("has_mask", False))
+        mask_bytes: Optional[bytes] = bytes(binary_mv) if has_mask and len(binary_mv) > 0 else None
 
         def _run_job() -> None:
             try:
@@ -697,6 +711,7 @@ class PhotoStudioWorker:
                     tool,
                     params=params,
                     output_format=output_format,
+                    mask_bytes=mask_bytes,
                     on_progress=lambda fname, idx, total, pct, stage: self.emit_process_progress(
                         channel_id, job_id, fname, idx, total, pct, stage
                     ),

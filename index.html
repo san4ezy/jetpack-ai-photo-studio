@@ -139,40 +139,152 @@
 
       <!-- Right Panel: 2/3 Width Workspace -->
       <section class="right-panel">
-        <!-- Secondary Control Panel (matches Control Panel height above Project Folder) -->
+        <!-- Secondary Control Panel (Tabbed: File Type | Loupe | Mask) -->
         <section class="secondary-control-strip glass-panel" aria-label="Додаткова панель керування">
-          <div class="secondary-control-left">
-            <div id="file-type-group" class="btn-group file-type-group" role="group" aria-label="Формат вихідного файлу">
-              <button type="button" class="btn btn-file-type ext-auto active" data-output-format="auto" title="Автоматичний формат (як оригінал або .PNG для прозорості)" aria-pressed="true">AUTO</button>
-              <button type="button" class="btn btn-file-type ext-png" data-output-format="png" title="Формат збереження .PNG" aria-pressed="false">.PNG</button>
-              <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" title="Формат збереження .JPG" aria-pressed="false">.JPG</button>
-              <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" title="Формат збереження .WEBP" aria-pressed="false">.WEBP</button>
-              <button type="button" class="btn btn-file-type ext-avif" data-output-format="avif" title="Формат збереження .AVIF" aria-pressed="false">.AVIF</button>
-              <button type="button" class="btn btn-file-type ext-tiff" data-output-format="tiff" title="Формат збереження .TIFF" aria-pressed="false">.TIFF</button>
-              <button type="button" class="btn btn-file-type ext-gif" data-output-format="gif" title="Формат збереження .GIF" aria-pressed="false">.GIF</button>
-              <button type="button" class="btn btn-file-type ext-ico" data-output-format="ico" title="Формат збереження .ICO (до 256×256)" aria-pressed="false">.ICO</button>
-              <button type="button" class="btn btn-file-type ext-bmp" data-output-format="bmp" title="Формат збереження .BMP" aria-pressed="false">.BMP</button>
-              <button type="button" class="btn btn-file-type ext-heic" data-output-format="heic" title="Формат збереження .HEIC" aria-pressed="false">.HEIC</button>
-              <button type="button" class="btn btn-file-type ext-heif" data-output-format="heif" title="Формат збереження .HEIF" aria-pressed="false">.HEIF</button>
-            </div>
-            <button id="btn-apply-format" type="button" class="btn btn-accent-soft btn-apply-format" disabled title="Оберіть цільовий формат (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF), відмінний від поточного формату файлу">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="20 6 9 17 4 12" />
+          <div class="secondary-tabs" role="tablist" aria-label="Додаткові режими">
+            <button
+              id="sec-tab-file-type"
+              class="secondary-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="sec-panel-file-type"
+              data-secondary-tab="file_type"
+              title="Вихідний формат файлу та швидка конвертація"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <path d="M9 15h6" />
               </svg>
-              <span>Apply now</span>
+              <span>File Type</span>
+              <span id="tab-badge-file-type" class="sec-tab-badge ext-auto">Auto</span>
             </button>
-          </div>
-          <div id="loupe-controls" class="loupe-controls" role="group" aria-label="Порівняльна подвійна лупа 2x">
-            <select id="select-loupe-prev" class="glass-select loupe-version-select" title="Попередня версія для порівняння" aria-label="Попередня версія для лупи" disabled></select>
-            <span class="loupe-arrow muted-meta" aria-hidden="true">→</span>
-            <select id="select-loupe-next" class="glass-select loupe-version-select" title="Оброблена версія для порівняння" aria-label="Оброблена версія для лупи" disabled></select>
-            <button id="btn-loupe-toggle" type="button" class="btn btn-ghost btn-icon-sm btn-loupe-toggle" aria-pressed="false" title="Подвійна лупа 2x" aria-label="Подвійна лупа 2x" disabled>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <button
+              id="sec-tab-loupe"
+              class="secondary-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="sec-panel-loupe"
+              data-secondary-tab="loupe"
+              title="Порівняльна подвійна лупа між версіями"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="7.5" />
                 <line x1="21" y1="21" x2="16.4" y2="16.4" />
               </svg>
-              <span class="loupe-mag-badge">2x</span>
+              <span>Loupe</span>
+              <span id="tab-badge-loupe" class="sec-tab-badge sec-tab-badge-loupe" hidden>2x</span>
             </button>
+            <button
+              id="sec-tab-mask"
+              class="secondary-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="sec-panel-mask"
+              data-secondary-tab="mask"
+              title="Локальна маска зони обробки для інструментів"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19l7-7 3 3-7 7-3-3z" />
+                <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+                <path d="M2 2l7.586 7.586" />
+                <circle cx="11" cy="11" r="2" />
+              </svg>
+              <span>Mask</span>
+              <span id="tab-badge-mask" class="sec-tab-badge sec-tab-badge-mask" hidden>ON</span>
+            </button>
+          </div>
+
+          <div class="secondary-tabpanel-wrap">
+            <!-- Tab Panel: File Type -->
+            <div id="sec-panel-file-type" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-file-type" data-secondary-panel="file_type">
+              <div id="file-type-group" class="btn-group file-type-group" role="group" aria-label="Формат вихідного файлу">
+                <button type="button" class="btn btn-file-type ext-auto active" data-output-format="auto" title="Автоматичний формат (як оригінал або .PNG для прозорості)" aria-pressed="true">AUTO</button>
+                <button type="button" class="btn btn-file-type ext-png" data-output-format="png" title="Формат збереження .PNG" aria-pressed="false">.PNG</button>
+                <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" title="Формат збереження .JPG" aria-pressed="false">.JPG</button>
+                <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" title="Формат збереження .WEBP" aria-pressed="false">.WEBP</button>
+                <button type="button" class="btn btn-file-type ext-avif" data-output-format="avif" title="Формат збереження .AVIF" aria-pressed="false">.AVIF</button>
+                <button type="button" class="btn btn-file-type ext-tiff" data-output-format="tiff" title="Формат збереження .TIFF" aria-pressed="false">.TIFF</button>
+                <button type="button" class="btn btn-file-type ext-gif" data-output-format="gif" title="Формат збереження .GIF" aria-pressed="false">.GIF</button>
+                <button type="button" class="btn btn-file-type ext-ico" data-output-format="ico" title="Формат збереження .ICO (до 256×256)" aria-pressed="false">.ICO</button>
+                <button type="button" class="btn btn-file-type ext-bmp" data-output-format="bmp" title="Формат збереження .BMP" aria-pressed="false">.BMP</button>
+                <button type="button" class="btn btn-file-type ext-heic" data-output-format="heic" title="Формат збереження .HEIC" aria-pressed="false">.HEIC</button>
+                <button type="button" class="btn btn-file-type ext-heif" data-output-format="heif" title="Формат збереження .HEIF" aria-pressed="false">.HEIF</button>
+              </div>
+              <button id="btn-apply-format" type="button" class="btn btn-accent-soft btn-apply-format" disabled title="Оберіть цільовий формат (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF), відмінний від поточного формату файлу">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+                <span>Apply now</span>
+              </button>
+            </div>
+
+            <!-- Tab Panel: Loupe -->
+            <div id="sec-panel-loupe" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-loupe" data-secondary-panel="loupe" hidden>
+              <div id="loupe-controls" class="loupe-controls" role="group" aria-label="Порівняльна подвійна лупа">
+                <select id="select-loupe-prev" class="glass-select loupe-version-select" title="Попередня версія для порівняння" aria-label="Попередня версія для лупи" disabled></select>
+                <span class="loupe-arrow muted-meta" aria-hidden="true">→</span>
+                <select id="select-loupe-next" class="glass-select loupe-version-select" title="Оброблена версія для порівняння" aria-label="Оброблена версія для лупи" disabled></select>
+                <button id="btn-loupe-toggle" type="button" class="btn btn-ghost btn-icon-sm btn-loupe-toggle" aria-pressed="false" title="Увімкнути/вимкнути подвійну лупу" aria-label="Подвійна лупа" disabled>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7.5" />
+                    <line x1="21" y1="21" x2="16.4" y2="16.4" />
+                  </svg>
+                  <span id="loupe-mag-label" class="loupe-mag-badge">2x</span>
+                </button>
+                <div id="loupe-mag-group" class="btn-group loupe-mag-group" role="group" aria-label="Кратність збільшення лупи">
+                  <button type="button" class="btn btn-ghost btn-loupe-mag active" data-loupe-mag="2" aria-pressed="true" title="Збільшення 2x">2x</button>
+                  <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="4" aria-pressed="false" title="Збільшення 4x">4x</button>
+                  <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="8" aria-pressed="false" title="Збільшення 8x">8x</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab Panel: Mask -->
+            <div id="sec-panel-mask" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-mask" data-secondary-panel="mask" hidden>
+              <div id="mask-controls" class="mask-controls" role="group" aria-label="Керування маскою">
+                <button id="btn-mask-toggle" type="button" class="btn btn-ghost btn-mask-toggle" aria-pressed="false" title="Увімкнути або приховати маску (заливка не втрачається)" aria-label="Увімкнути маску" disabled>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9.06 11.9 19.7 1.26a2.1 2.1 0 0 1 2.97 2.97L12.03 14.87" />
+                    <path d="M7 14c-1.66 0-3 1.34-3 3 0 1.31-1.16 2-2 2 .92 1.22 2.49 2 4 2 2.21 0 4-1.79 4-4 0-1.66-1.34-3-3-3z" />
+                  </svg>
+                  <span>Mask</span>
+                </button>
+                <button id="btn-mask-clear" type="button" class="btn btn-ghost btn-danger-soft btn-mask-clear" title="Стерти маску повністю без можливості відновлення" aria-label="Стерти маску повністю" disabled>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+                    <path d="M22 21H7" />
+                    <path d="m5 11 9 9" />
+                  </svg>
+                  <span>Clear</span>
+                </button>
+                <div class="mask-size-control" title="Розмір курсору (діаметр кисті)">
+                  <span class="field-label">Size</span>
+                  <input id="input-mask-size" type="range" min="6" max="160" value="28" aria-label="Розмір пензля маски" />
+                  <span id="mask-size-val" class="badge badge-subtle mask-size-val">28px</span>
+                </div>
+                <div id="mask-shape-group" class="btn-group mask-shape-group" role="group" aria-label="Форма пензля маски">
+                  <button type="button" class="btn btn-ghost btn-mask-shape active" data-mask-shape="circle" aria-pressed="true" title="Кругла кисть" aria-label="Кругла кисть">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8" />
+                    </svg>
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-mask-shape" data-mask-shape="square" aria-pressed="false" title="Квадратна кисть" aria-label="Квадратна кисть">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <rect x="4" y="4" width="16" height="16" rx="1.5" />
+                    </svg>
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-mask-shape" data-mask-shape="rect" aria-pressed="false" title="Заливка прямокутником (розтягування рамки)" aria-label="Заливка прямокутником">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 2.5" aria-hidden="true">
+                      <rect x="3" y="6" width="18" height="12" rx="1.5" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -203,6 +315,14 @@
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 12h6M12 9v6"/></svg>
               <span>Resize</span>
             </button>
+            <button class="tool-tab" data-tool="magic_eraser" type="button" role="tab" aria-selected="false" title="Magic Eraser — видалення об'єктів під маскою">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="M18 3l1.5 1.5"/></svg>
+              <span>Magic Eraser</span>
+            </button>
+            <button class="tool-tab" data-tool="watermark_remover" type="button" role="tab" aria-selected="false" title="Watermark Remover — автовидалення вотермарок або під маскою">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m4 20 16-16"/><path d="M9 12l2 2 4-4" opacity="0.75"/></svg>
+              <span>Watermark</span>
+            </button>
           </div>
 
           <div class="toolbar-body">
@@ -216,7 +336,7 @@
             <div id="canvas-content" class="canvas-content"></div>
           </div>
 
-          <!-- Floating Dual Loupe (2x Side-by-Side) -->
+          <!-- Floating Dual Loupe (2x/4x/8x Side-by-Side) -->
           <div id="loupe-overlay" class="loupe-overlay" aria-hidden="true" hidden>
             <div class="loupe-pane" id="loupe-pane-prev">
               <div class="loupe-pane-head">
@@ -239,6 +359,9 @@
               </div>
             </div>
           </div>
+
+          <!-- Interactive Mask Brush Cursor Preview -->
+          <div id="mask-cursor-preview" class="mask-cursor-preview" hidden aria-hidden="true"></div>
 
           <!-- Per-image Download / Restore Overlay (when processed) -->
           <div id="image-overlay-actions" class="image-overlay-actions btn-group" hidden>

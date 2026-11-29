@@ -15,8 +15,11 @@ import {
   type CropAspectPresetId,
   type CropMode,
   type DualLoupeVersionSize,
+  type LoupeMagnification,
+  type MaskBrushShape,
   type RectBox,
   type ResizeMode,
+  type SecondaryPanelTab,
   type StudioFileVersion,
   type StudioOutputFormat,
   type StudioTool,
@@ -232,6 +235,12 @@ function bootstrapStudioApp(): void {
   const versionPopup = document.getElementById('version-popup')!;
   const fileInfoPopover = document.getElementById('file-info-popover')!;
 
+  const secondaryTabButtons = document.querySelectorAll<HTMLButtonElement>('[data-secondary-tab]');
+  const secondaryTabPanels = document.querySelectorAll<HTMLElement>('[data-secondary-panel]');
+  const tabBadgeFileType = document.getElementById('tab-badge-file-type')!;
+  const tabBadgeLoupe = document.getElementById('tab-badge-loupe')!;
+  const tabBadgeMask = document.getElementById('tab-badge-mask')!;
+
   const toolButtons = document.getElementById('tool-buttons')!;
   const toolOptionsEl = document.getElementById('tool-options')!;
   const fileTypeGroup = document.getElementById('file-type-group')!;
@@ -239,6 +248,13 @@ function bootstrapStudioApp(): void {
   const selectLoupePrev = document.getElementById('select-loupe-prev') as HTMLSelectElement;
   const selectLoupeNext = document.getElementById('select-loupe-next') as HTMLSelectElement;
   const btnLoupeToggle = document.getElementById('btn-loupe-toggle') as HTMLButtonElement;
+  const loupeMagLabel = document.getElementById('loupe-mag-label')!;
+  const loupeMagGroup = document.getElementById('loupe-mag-group')!;
+  const btnMaskToggle = document.getElementById('btn-mask-toggle') as HTMLButtonElement;
+  const btnMaskClear = document.getElementById('btn-mask-clear') as HTMLButtonElement;
+  const inputMaskSize = document.getElementById('input-mask-size') as HTMLInputElement;
+  const maskSizeVal = document.getElementById('mask-size-val')!;
+  const maskShapeGroup = document.getElementById('mask-shape-group')!;
   const btnProcess = document.getElementById('btn-process') as HTMLButtonElement;
   const btnProcessAll = document.getElementById('btn-process-all') as HTMLButtonElement;
   const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
@@ -247,6 +263,7 @@ function bootstrapStudioApp(): void {
   const canvasViewport = document.getElementById('canvas-viewport')!;
   const canvasContent = document.getElementById('canvas-content')!;
   const loupeOverlay = document.getElementById('loupe-overlay')!;
+  const maskCursorPreview = document.getElementById('mask-cursor-preview')!;
   const loupeLabelPrev = document.getElementById('loupe-label-prev')!;
   const loupeLabelNext = document.getElementById('loupe-label-next')!;
   const loupeViewportPrev = document.getElementById('loupe-viewport-prev')!;
@@ -304,6 +321,10 @@ function bootstrapStudioApp(): void {
   let lastLoupePointer: { clientX: number; clientY: number } | null = null;
   let isDraggingCropOverlay = false;
   let isPanningViewer = false;
+  let isPaintingMask = false;
+  let spaceKeyDown = false;
+  let cachedMaskRenderKey = '';
+  let cachedMaskImageData: ImageData | null = null;
 
   const closeFileInfoPopover = (): void => {
     fileInfoPopover.hidden = true;
@@ -508,6 +529,7 @@ function bootstrapStudioApp(): void {
     const srcDims = controller.getActiveSourceDimensions();
     const srcHint = srcDims ? `${srcDims.width}×${srcDims.height}` : 'px';
     const unsupported = controller.getUnsupportedToolFormatInfo();
+    const maskGuidance = controller.getToolMaskGuidanceInfo();
     const compatKey = unsupported
       ? `unsupported:${unsupported.activeFormat}:${unsupported.supportedFormats.join(',')}`
       : 'compat:ok';
@@ -517,6 +539,9 @@ function bootstrapStudioApp(): void {
       controller.upscaleScale,
       controller.accelerator,
       controller.removeBgMode,
+      controller.tool === 'magic_eraser' || controller.tool === 'watermark_remover'
+        ? `${maskGuidance.status}:${maskGuidance.enabled}:${maskGuidance.hasContent}:${active?.filename ?? ''}`
+        : '',
       controller.tool === 'crop' || controller.tool === 'resize'
         ? `${srcHint}:${active?.active_version_id ?? ''}`
         : '',
@@ -779,6 +804,88 @@ function bootstrapStudioApp(): void {
       return;
     }
 
+    if (controller.tool === 'magic_eraser') {
+      const bindQuickMaskBtn = () => {
+        document.getElementById('btn-quick-open-mask')?.addEventListener('click', () => {
+          controller.setSecondaryTab('mask');
+          if (controller.activeFile && !controller.isMaskEnabled()) {
+            controller.setMaskEnabled(true);
+          }
+        });
+      };
+
+      if (maskGuidance.status === 'required_missing') {
+        const hintMsg = !maskGuidance.enabled
+          ? 'Увімкніть тул <strong>Mask</strong> у верхній панелі та замалюйте область, яку потрібно видалити.'
+          : 'Маска увімкнена, але ще порожня — замалюйте об’єкт поверх зображення, щоб запустити Magic Eraser.';
+        toolOptionsEl.innerHTML = `
+          <div class="tool-format-warning" role="alert">
+            <svg class="tool-format-warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            <div class="tool-format-warning-body">
+              <div class="tool-format-warning-text">${hintMsg}</div>
+              <div class="option-row">
+                <button id="btn-quick-open-mask" type="button" class="btn btn-accent-soft btn-open-mask-tab">
+                  ${maskGuidance.enabled ? 'Перейти до Mask' : 'Увімкнути Mask'}
+                </button>
+              </div>
+            </div>
+          </div>
+        `;
+        bindQuickMaskBtn();
+        return;
+      }
+
+      toolOptionsEl.innerHTML = `
+        <span class="field-label">Magic Eraser</span>
+        <div class="option-row">
+          <span class="tool-mask-badge is-active">Маска активна</span>
+          <span class="muted-meta">LaMa Local Inpainting · видалення зайвого в межах маски</span>
+          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">Налаштувати Mask</button>
+        </div>
+      `;
+      bindQuickMaskBtn();
+      return;
+    }
+
+    if (controller.tool === 'watermark_remover') {
+      const bindQuickMaskBtn = () => {
+        document.getElementById('btn-quick-open-mask')?.addEventListener('click', () => {
+          controller.setSecondaryTab('mask');
+          if (controller.activeFile && !controller.isMaskEnabled()) {
+            controller.setMaskEnabled(true);
+          }
+        });
+      };
+
+      if (maskGuidance.status === 'active') {
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">Watermark</span>
+          <div class="option-row">
+            <span class="tool-mask-badge is-active">Зона: активна маска</span>
+            <span class="muted-meta">Пошук та видалення вотермарок обмежено виділеною маскою</span>
+            <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">Налаштувати Mask</button>
+          </div>
+        `;
+        bindQuickMaskBtn();
+        return;
+      }
+
+      toolOptionsEl.innerHTML = `
+        <span class="field-label">Watermark</span>
+        <div class="option-row">
+          <span class="tool-mask-badge is-auto">Автопошук</span>
+          <span class="muted-meta">Автоматично знаходить і прибирає вотермарки, або увімкніть Mask</span>
+          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">Увімкнути Mask</button>
+        </div>
+      `;
+      bindQuickMaskBtn();
+      return;
+    }
+
     // resize: mutually exclusive [Keep aspect, Custom] + inline W × H inputs
     const keepActive = controller.resizeMode === 'keep_aspect';
     const customActive = controller.resizeMode === 'custom';
@@ -1027,7 +1134,8 @@ function bootstrapStudioApp(): void {
       !controller.loupeEnabled ||
       !controller.canUseLoupe ||
       isDraggingCropOverlay ||
-      isPanningViewer
+      isPanningViewer ||
+      isPaintingMask
     ) {
       hideLoupeOverlay();
       return;
@@ -1082,6 +1190,7 @@ function bootstrapStudioApp(): void {
       lensSize,
       overlayWidth,
       overlayHeight,
+      magnification: controller.loupeMagnification,
     });
 
     loupeOverlay.style.left = `${layout.overlayLeft.toFixed(1)}px`;
@@ -1161,6 +1270,135 @@ function bootstrapStudioApp(): void {
     </div>
   `;
 
+  let lastRenderedMaskAlphaRef: Uint8Array | null | undefined = undefined;
+
+  const hideMaskCursorPreview = (): void => {
+    maskCursorPreview.hidden = true;
+  };
+
+  const updateMaskCursorPreview = (clientX: number, clientY: number): void => {
+    const active = controller.activeFile;
+    if (
+      !active ||
+      !controller.isMaskEnabled(active.filename) ||
+      spaceKeyDown ||
+      isDraggingCropOverlay ||
+      isPanningViewer ||
+      controller.maskShape === 'rect' ||
+      currentNaturalWidth <= 0 ||
+      currentNaturalHeight <= 0
+    ) {
+      hideMaskCursorPreview();
+      return;
+    }
+
+    const stageRect = previewStage.getBoundingClientRect();
+    const size = controller.maskBrushSize;
+    maskCursorPreview.hidden = false;
+    maskCursorPreview.style.left = `${(clientX - stageRect.left).toFixed(1)}px`;
+    maskCursorPreview.style.top = `${(clientY - stageRect.top).toFixed(1)}px`;
+    maskCursorPreview.style.width = `${size}px`;
+    maskCursorPreview.style.height = `${size}px`;
+    maskCursorPreview.classList.toggle('shape-square', controller.maskShape === 'square');
+  };
+
+  const syncMaskCanvasDisplay = (): void => {
+    const viewer = document.getElementById('single-viewer');
+    const maskCanvas = document.getElementById('mask-canvas') as HTMLCanvasElement | null;
+    if (!viewer || !maskCanvas) {
+      hideMaskCursorPreview();
+      return;
+    }
+
+    const active = controller.activeFile;
+    const enabled = Boolean(
+      active &&
+        controller.isMaskEnabled(active.filename) &&
+        currentNaturalWidth > 0 &&
+        currentNaturalHeight > 0
+    );
+    const paintReady = enabled && !spaceKeyDown;
+    viewer.classList.toggle('is-mask-active', paintReady);
+    viewer.classList.toggle('is-mask-rect', paintReady && controller.maskShape === 'rect');
+
+    if (!enabled || !active) {
+      maskCanvas.hidden = true;
+      hideMaskCursorPreview();
+      return;
+    }
+
+    maskCanvas.hidden = false;
+    if (isPaintingMask) {
+      return;
+    }
+
+    if (
+      maskCanvas.width !== currentNaturalWidth ||
+      maskCanvas.height !== currentNaturalHeight
+    ) {
+      maskCanvas.width = currentNaturalWidth;
+      maskCanvas.height = currentNaturalHeight;
+      cachedMaskImageData = null;
+      lastRenderedMaskAlphaRef = undefined;
+    }
+
+    const existingState = controller.getMaskState(active.filename);
+    if (
+      existingState &&
+      (existingState.width !== currentNaturalWidth || existingState.height !== currentNaturalHeight)
+    ) {
+      controller.syncMaskDimensionsForFile(active.filename);
+    }
+
+    const st = controller.getMaskState(active.filename);
+    const alphaRef = st?.hasContent && st.alphaBuffer ? st.alphaBuffer : null;
+    const renderKey = `${active.filename}:${currentNaturalWidth}x${currentNaturalHeight}`;
+    if (
+      cachedMaskRenderKey === renderKey &&
+      lastRenderedMaskAlphaRef === alphaRef &&
+      cachedMaskImageData
+    ) {
+      return;
+    }
+
+    const ctx = maskCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const pixelCount = currentNaturalWidth * currentNaturalHeight;
+    if (
+      !cachedMaskImageData ||
+      cachedMaskImageData.width !== currentNaturalWidth ||
+      cachedMaskImageData.height !== currentNaturalHeight
+    ) {
+      cachedMaskImageData = ctx.createImageData(currentNaturalWidth, currentNaturalHeight);
+    }
+
+    const data = cachedMaskImageData.data;
+    if (alphaRef && alphaRef.byteLength === pixelCount) {
+      for (let i = 0; i < pixelCount; i += 1) {
+        const a = alphaRef[i];
+        const o = i * 4;
+        if (a > 16) {
+          data[o] = 255;
+          data[o + 1] = 59;
+          data[o + 2] = 48;
+          data[o + 3] = Math.min(255, Math.round((a * 122) / 255));
+        } else {
+          data[o] = 0;
+          data[o + 1] = 0;
+          data[o + 2] = 0;
+          data[o + 3] = 0;
+        }
+      }
+    } else {
+      data.fill(0);
+    }
+
+    ctx.putImageData(cachedMaskImageData, 0, 0);
+    cachedMaskRenderKey = renderKey;
+    lastRenderedMaskAlphaRef = alphaRef;
+  };
+
   const updateCanvasGeometry = (): void => {
     const frame = canvasContent.querySelector<HTMLElement>('.viewer-frame');
     if (!frame || currentNaturalWidth <= 0 || currentNaturalHeight <= 0) {
@@ -1168,6 +1406,7 @@ function bootstrapStudioApp(): void {
       canvasMinimap.hidden = true;
       canvasViewport.classList.remove('is-pannable');
       pendingZoomAnchor = null;
+      hideMaskCursorPreview();
       return;
     }
 
@@ -1236,6 +1475,7 @@ function bootstrapStudioApp(): void {
     }
 
     updateResizeCropOverlay();
+    syncMaskCanvasDisplay();
     if (lastLoupePointer) {
       updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
     }
@@ -1264,6 +1504,7 @@ function bootstrapStudioApp(): void {
       canvasMinimap.hidden = true;
       lastLoupePointer = null;
       hideLoupeOverlay();
+      hideMaskCursorPreview();
 
       if (cascadeKey === lastCanvasRenderKey) return;
       lastCanvasRenderKey = cascadeKey;
@@ -1326,6 +1567,7 @@ function bootstrapStudioApp(): void {
       canvasMinimap.hidden = true;
       lastLoupePointer = null;
       hideLoupeOverlay();
+      hideMaskCursorPreview();
       if (lastCanvasRenderKey === 'empty') return;
       lastCanvasRenderKey = 'empty';
       canvasContent.innerHTML = `
@@ -1352,6 +1594,7 @@ function bootstrapStudioApp(): void {
       canvasMinimap.hidden = true;
       lastLoupePointer = null;
       hideLoupeOverlay();
+      hideMaskCursorPreview();
       const loadingKey = `loading|${active.filename}`;
       if (lastCanvasRenderKey === loadingKey) return;
       lastCanvasRenderKey = loadingKey;
@@ -1377,20 +1620,147 @@ function bootstrapStudioApp(): void {
       }
       lastRenderedFilename = active.filename;
       lastCanvasRenderKey = singleKey;
+      cachedMaskImageData = null;
+      cachedMaskRenderKey = '';
+      lastRenderedMaskAlphaRef = undefined;
       canvasContent.innerHTML = `
         <div class="single-viewer viewer-frame" id="single-viewer">
           <img src="${escapeHtml(viewfinder.imageUrl)}" alt="${escapeHtml(active.filename)}" draggable="false" />
+          <canvas class="mask-canvas" id="mask-canvas" hidden></canvas>
+          <div class="mask-rect-preview" id="mask-rect-preview" hidden></div>
           ${renderCropOverlayMarkup()}
         </div>
       `;
 
       const viewer = document.getElementById('single-viewer')!;
+      const maskCanvas = document.getElementById('mask-canvas') as HTMLCanvasElement;
+      const maskRectPreview = document.getElementById('mask-rect-preview') as HTMLElement;
       bindCropOverlayHandlers(viewer);
+
       let panning = false;
       let startX = 0;
       let startY = 0;
       let startLeft = 0;
       let startTop = 0;
+
+      let activeMaskFilename: string | null = null;
+      let activeStrokeAlpha: Uint8Array | null = null;
+      let activeStrokeMode: MaskBrushShape = 'circle';
+      let lastStrokeImgX = 0;
+      let lastStrokeImgY = 0;
+      let rectStartImgX = 0;
+      let rectStartImgY = 0;
+
+      const clientToImageCoords = (clientX: number, clientY: number): { x: number; y: number } | null => {
+        const frameRect = viewer.getBoundingClientRect();
+        if (frameRect.width <= 0 || frameRect.height <= 0 || currentNaturalWidth <= 0 || currentNaturalHeight <= 0) {
+          return null;
+        }
+        const nx = (clientX - frameRect.left) / frameRect.width;
+        const ny = (clientY - frameRect.top) / frameRect.height;
+        return {
+          x: Math.max(0, Math.min(currentNaturalWidth - 1, nx * currentNaturalWidth)),
+          y: Math.max(0, Math.min(currentNaturalHeight - 1, ny * currentNaturalHeight)),
+        };
+      };
+
+      const stampMaskShapeAt = (
+        cx: number,
+        cy: number,
+        radiusPx: number,
+        shape: 'circle' | 'square'
+      ): void => {
+        if (!activeStrokeAlpha || currentNaturalWidth <= 0 || currentNaturalHeight <= 0) return;
+        const ctx = maskCanvas.getContext('2d');
+        if (!ctx || !cachedMaskImageData) return;
+
+        const r = Math.max(0.5, radiusPx);
+        const rSq = r * r;
+        const x0 = Math.max(0, Math.floor(cx - r));
+        const x1 = Math.min(currentNaturalWidth - 1, Math.ceil(cx + r));
+        const y0 = Math.max(0, Math.floor(cy - r));
+        const y1 = Math.min(currentNaturalHeight - 1, Math.ceil(cy + r));
+        const imgData = cachedMaskImageData.data;
+
+        for (let py = y0; py <= y1; py += 1) {
+          const dy = py - cy;
+          const rowOff = py * currentNaturalWidth;
+          for (let px = x0; px <= x1; px += 1) {
+            const dx = px - cx;
+            if (shape === 'circle' && dx * dx + dy * dy > rSq) continue;
+            const idx = rowOff + px;
+            if (activeStrokeAlpha[idx] < 255) {
+              activeStrokeAlpha[idx] = 255;
+              const o = idx * 4;
+              imgData[o] = 255;
+              imgData[o + 1] = 59;
+              imgData[o + 2] = 48;
+              imgData[o + 3] = 122;
+            }
+          }
+        }
+        ctx.putImageData(
+          cachedMaskImageData,
+          0,
+          0,
+          x0,
+          y0,
+          Math.max(1, x1 - x0 + 1),
+          Math.max(1, y1 - y0 + 1)
+        );
+      };
+
+      const paintMaskSegment = (
+        x0: number,
+        y0: number,
+        x1: number,
+        y1: number,
+        shape: 'circle' | 'square'
+      ): void => {
+        const frameRect = viewer.getBoundingClientRect();
+        const scaleX = frameRect.width > 0 ? currentNaturalWidth / frameRect.width : 1;
+        const radiusImg = Math.max(0.5, (controller.maskBrushSize * scaleX) / 2);
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const dist = Math.hypot(dx, dy);
+        const step = Math.max(1, radiusImg * 0.35);
+        const steps = Math.max(1, Math.ceil(dist / step));
+        for (let s = 0; s <= steps; s += 1) {
+          const t = steps === 0 ? 0 : s / steps;
+          stampMaskShapeAt(x0 + dx * t, y0 + dy * t, radiusImg, shape);
+        }
+      };
+
+      const updateRectPreviewDom = (x0: number, y0: number, x1: number, y1: number): void => {
+        if (currentNaturalWidth <= 0 || currentNaturalHeight <= 0) return;
+        const minX = Math.max(0, Math.min(x0, x1));
+        const maxX = Math.min(currentNaturalWidth - 1, Math.max(x0, x1));
+        const minY = Math.max(0, Math.min(y0, y1));
+        const maxY = Math.min(currentNaturalHeight - 1, Math.max(y0, y1));
+        maskRectPreview.hidden = false;
+        maskRectPreview.style.left = `${((minX / currentNaturalWidth) * 100).toFixed(3)}%`;
+        maskRectPreview.style.top = `${((minY / currentNaturalHeight) * 100).toFixed(3)}%`;
+        maskRectPreview.style.width = `${(((maxX - minX + 1) / currentNaturalWidth) * 100).toFixed(3)}%`;
+        maskRectPreview.style.height = `${(((maxY - minY + 1) / currentNaturalHeight) * 100).toFixed(3)}%`;
+      };
+
+      const commitActiveMaskStroke = (): void => {
+        if (!isPaintingMask) return;
+        isPaintingMask = false;
+        maskRectPreview.hidden = true;
+        const fname = activeMaskFilename;
+        const buf = activeStrokeAlpha;
+        activeMaskFilename = null;
+        activeStrokeAlpha = null;
+        if (fname && buf && currentNaturalWidth > 0 && currentNaturalHeight > 0) {
+          controller.setFileMaskData(fname, {
+            width: currentNaturalWidth,
+            height: currentNaturalHeight,
+            alphaBuffer: buf,
+            enabled: true,
+          });
+        }
+      };
 
       viewer.addEventListener('selectstart', (ev) => ev.preventDefault());
       viewer.addEventListener('dragstart', (ev) => ev.preventDefault());
@@ -1398,10 +1768,58 @@ function bootstrapStudioApp(): void {
         if ((ev.target as HTMLElement).closest('.resize-crop-box.is-movable')) return;
         ev.preventDefault();
         window.getSelection()?.removeAllRanges();
+
+        const currentActive = controller.activeFile;
+        const shouldPanInstead =
+          ev.button === 1 || spaceKeyDown || !currentActive || !controller.isMaskEnabled(currentActive.filename);
+
+        if (!shouldPanInstead && ev.button === 0 && currentActive && currentNaturalWidth > 0 && currentNaturalHeight > 0) {
+          const coords = clientToImageCoords(ev.clientX, ev.clientY);
+          if (!coords) return;
+          syncMaskCanvasDisplay();
+          const ctx = maskCanvas.getContext('2d');
+          if (
+            ctx &&
+            (!cachedMaskImageData ||
+              cachedMaskImageData.width !== currentNaturalWidth ||
+              cachedMaskImageData.height !== currentNaturalHeight)
+          ) {
+            cachedMaskImageData = ctx.createImageData(currentNaturalWidth, currentNaturalHeight);
+          }
+
+          const existing = controller.getMaskState(currentActive.filename);
+          const pixelCount = currentNaturalWidth * currentNaturalHeight;
+          const nextBuf =
+            existing?.alphaBuffer && existing.alphaBuffer.byteLength === pixelCount
+              ? new Uint8Array(existing.alphaBuffer)
+              : new Uint8Array(pixelCount);
+
+          isPaintingMask = true;
+          activeMaskFilename = currentActive.filename;
+          activeStrokeAlpha = nextBuf;
+          activeStrokeMode = controller.maskShape;
+          hideLoupeOverlay();
+          viewer.setPointerCapture(ev.pointerId);
+
+          if (activeStrokeMode === 'rect') {
+            rectStartImgX = coords.x;
+            rectStartImgY = coords.y;
+            lastStrokeImgX = coords.x;
+            lastStrokeImgY = coords.y;
+            updateRectPreviewDom(rectStartImgX, rectStartImgY, coords.x, coords.y);
+          } else {
+            lastStrokeImgX = coords.x;
+            lastStrokeImgY = coords.y;
+            paintMaskSegment(coords.x, coords.y, coords.x, coords.y, activeStrokeMode);
+          }
+          return;
+        }
+
         if (!canvasViewport.classList.contains('is-pannable')) return;
         panning = true;
         isPanningViewer = true;
         hideLoupeOverlay();
+        hideMaskCursorPreview();
         startX = ev.clientX;
         startY = ev.clientY;
         startLeft = canvasViewport.scrollLeft;
@@ -1410,30 +1828,88 @@ function bootstrapStudioApp(): void {
         viewer.setPointerCapture(ev.pointerId);
       });
       viewer.addEventListener('pointermove', (ev) => {
+        if (isPaintingMask) {
+          updateMaskCursorPreview(ev.clientX, ev.clientY);
+          const coords = clientToImageCoords(ev.clientX, ev.clientY);
+          if (coords) {
+            if (activeStrokeMode === 'rect') {
+              lastStrokeImgX = coords.x;
+              lastStrokeImgY = coords.y;
+              updateRectPreviewDom(rectStartImgX, rectStartImgY, coords.x, coords.y);
+            } else {
+              paintMaskSegment(lastStrokeImgX, lastStrokeImgY, coords.x, coords.y, activeStrokeMode);
+              lastStrokeImgX = coords.x;
+              lastStrokeImgY = coords.y;
+            }
+          }
+          return;
+        }
         if (panning) {
           canvasViewport.scrollLeft = startLeft - (ev.clientX - startX);
           canvasViewport.scrollTop = startTop - (ev.clientY - startY);
           updateMinimapViewportRect();
           return;
         }
+        updateMaskCursorPreview(ev.clientX, ev.clientY);
         lastLoupePointer = { clientX: ev.clientX, clientY: ev.clientY };
         updateLoupePositionAndZoom(ev.clientX, ev.clientY);
       });
       viewer.addEventListener('pointerleave', () => {
         lastLoupePointer = null;
         hideLoupeOverlay();
+        if (!isPaintingMask) {
+          hideMaskCursorPreview();
+        }
       });
-      const stopPanning = (ev?: PointerEvent) => {
+      const stopInteraction = (ev?: PointerEvent) => {
+        if (isPaintingMask) {
+          if (activeStrokeMode === 'rect' && activeStrokeAlpha && cachedMaskImageData) {
+            const coords = ev ? clientToImageCoords(ev.clientX, ev.clientY) : null;
+            const endX = coords ? coords.x : lastStrokeImgX;
+            const endY = coords ? coords.y : lastStrokeImgY;
+            const minX = Math.max(0, Math.floor(Math.min(rectStartImgX, endX)));
+            const maxX = Math.min(currentNaturalWidth - 1, Math.ceil(Math.max(rectStartImgX, endX)));
+            const minY = Math.max(0, Math.floor(Math.min(rectStartImgY, endY)));
+            const maxY = Math.min(currentNaturalHeight - 1, Math.ceil(Math.max(rectStartImgY, endY)));
+            const imgData = cachedMaskImageData.data;
+            for (let py = minY; py <= maxY; py += 1) {
+              const rowOff = py * currentNaturalWidth;
+              for (let px = minX; px <= maxX; px += 1) {
+                const idx = rowOff + px;
+                activeStrokeAlpha[idx] = 255;
+                const o = idx * 4;
+                imgData[o] = 255;
+                imgData[o + 1] = 59;
+                imgData[o + 2] = 48;
+                imgData[o + 3] = 122;
+              }
+            }
+            const ctx = maskCanvas.getContext('2d');
+            ctx?.putImageData(
+              cachedMaskImageData,
+              0,
+              0,
+              minX,
+              minY,
+              Math.max(1, maxX - minX + 1),
+              Math.max(1, maxY - minY + 1)
+            );
+          }
+          commitActiveMaskStroke();
+        }
         panning = false;
         isPanningViewer = false;
         canvasViewport.classList.remove('is-panning');
-        if (ev && controller.loupeEnabled && controller.canUseLoupe) {
-          lastLoupePointer = { clientX: ev.clientX, clientY: ev.clientY };
-          updateLoupePositionAndZoom(ev.clientX, ev.clientY);
+        if (ev) {
+          updateMaskCursorPreview(ev.clientX, ev.clientY);
+          if (controller.loupeEnabled && controller.canUseLoupe) {
+            lastLoupePointer = { clientX: ev.clientX, clientY: ev.clientY };
+            updateLoupePositionAndZoom(ev.clientX, ev.clientY);
+          }
         }
       };
-      viewer.addEventListener('pointerup', stopPanning);
-      viewer.addEventListener('pointercancel', () => stopPanning());
+      viewer.addEventListener('pointerup', stopInteraction);
+      viewer.addEventListener('pointercancel', () => stopInteraction());
     }
 
     updateCanvasGeometry();
@@ -1611,17 +2087,26 @@ function bootstrapStudioApp(): void {
       btnApplyFormat.title = `Зберегти поточну версію у форматі .${controller.outputFormat.toUpperCase()} як нову версію`;
     }
     const unsupportedActive = controller.getUnsupportedToolFormatInfo();
+    const maskGuidanceActive = controller.getToolMaskGuidanceInfo();
     btnProcess.disabled = !controller.canProcessCurrent;
     btnProcess.title = unsupportedActive
       ? `Спочатку конвертуйте файл із .${unsupportedActive.activeFormat.toUpperCase()} у підтримуваний формат`
-      : 'Обробити поточний файл (Process)';
+      : maskGuidanceActive.status === 'required_missing'
+        ? 'Спочатку увімкніть тул Mask та замалюйте область для Magic Eraser'
+        : 'Обробити поточний файл (Process)';
     btnProcessAll.disabled = !controller.canProcessAll;
     const unsupportedSelected = controller.selectedFiles
       .map((f) => controller.getUnsupportedToolFormatInfo(controller.tool, f))
       .find((info) => info !== null);
+    const missingMaskSelected =
+      controller.tool === 'magic_eraser'
+        ? controller.selectedFiles.find((f) => !controller.isMaskActiveAndNonEmpty(f.filename)) ?? null
+        : null;
     btnProcessAll.title = unsupportedSelected
       ? `Серед вибраних файлів є несумісний формат (.${unsupportedSelected.activeFormat.toUpperCase()}). Спочатку конвертуйте його`
-      : 'Обробити всі вибрані файли (Process All)';
+      : missingMaskSelected
+        ? `Файл ${missingMaskSelected.filename} потребує активної непорожньої маски для Magic Eraser`
+        : 'Обробити всі вибрані файли (Process All)';
     btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;
@@ -1650,7 +2135,62 @@ function bootstrapStudioApp(): void {
     renderToolOptions();
     renderVersionPopup();
     renderCanvas();
+    syncSecondaryTabsUi();
+    syncMaskUi();
     syncLoupeUi();
+  };
+
+  const syncSecondaryTabsUi = (): void => {
+    secondaryTabButtons.forEach((btn) => {
+      const isAct = btn.dataset.secondaryTab === controller.activeSecondaryTab;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+    });
+    secondaryTabPanels.forEach((panel) => {
+      panel.hidden = panel.dataset.secondaryPanel !== controller.activeSecondaryTab;
+    });
+
+    const fmtClass = controller.outputFormat === 'auto' ? 'ext-auto' : `ext-${controller.outputFormat}`;
+    tabBadgeFileType.className = `sec-tab-badge ${fmtClass}`;
+    tabBadgeFileType.textContent = controller.getSecondaryTabFileTypeBadge();
+
+    const loupeBadge = controller.getSecondaryTabLoupeBadge();
+    tabBadgeLoupe.hidden = !loupeBadge;
+    if (loupeBadge) {
+      tabBadgeLoupe.textContent = loupeBadge;
+    }
+
+    const maskBadge = controller.getSecondaryTabMaskBadge();
+    tabBadgeMask.hidden = !maskBadge;
+    if (maskBadge) {
+      tabBadgeMask.textContent = maskBadge;
+    }
+  };
+
+  const syncMaskUi = (): void => {
+    const hasFile = Boolean(controller.activeFile);
+    const maskEnabled = controller.isMaskEnabled();
+    const hasContent = controller.hasMaskContent();
+    const controlsDisabled = !hasFile || controller.isBusy;
+
+    btnMaskToggle.disabled = controlsDisabled;
+    btnMaskToggle.classList.toggle('active', maskEnabled);
+    btnMaskToggle.setAttribute('aria-pressed', maskEnabled ? 'true' : 'false');
+
+    btnMaskClear.disabled = !hasFile || !hasContent || controller.isBusy;
+
+    inputMaskSize.disabled = controlsDisabled;
+    if (document.activeElement !== inputMaskSize) {
+      inputMaskSize.value = String(controller.maskBrushSize);
+    }
+    maskSizeVal.textContent = `${controller.maskBrushSize}px`;
+
+    maskShapeGroup.querySelectorAll<HTMLButtonElement>('[data-mask-shape]').forEach((btn) => {
+      const isAct = btn.dataset.maskShape === controller.maskShape;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      btn.disabled = controlsDisabled;
+    });
   };
 
   const syncLoupeUi = (): void => {
@@ -1691,6 +2231,16 @@ function bootstrapStudioApp(): void {
     selectLoupePrev.disabled = controlsDisabled;
     selectLoupeNext.disabled = controlsDisabled;
     btnLoupeToggle.disabled = controlsDisabled;
+
+    loupeMagLabel.textContent = `${controller.loupeMagnification}x`;
+    btnLoupeToggle.title = `Подвійна лупа ${controller.loupeMagnification}x`;
+    loupeMagGroup.querySelectorAll<HTMLButtonElement>('[data-loupe-mag]').forEach((btn) => {
+      const magVal = Number(btn.dataset.loupeMag);
+      const isAct = magVal === controller.loupeMagnification;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      btn.disabled = controlsDisabled;
+    });
 
     const isLoupeOn = canUse && controller.loupeEnabled;
     btnLoupeToggle.classList.toggle('active', isLoupeOn);
@@ -1819,8 +2369,24 @@ function bootstrapStudioApp(): void {
       showToast(err?.message || String(err), true);
     }
   });
+  secondaryTabButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextTab = btn.dataset.secondaryTab as SecondaryPanelTab | undefined;
+      if (nextTab) {
+        controller.setSecondaryTab(nextTab);
+      }
+    });
+  });
   btnLoupeToggle.addEventListener('click', () => {
     controller.toggleLoupe();
+  });
+  loupeMagGroup.querySelectorAll<HTMLButtonElement>('[data-loupe-mag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mag = Number(btn.dataset.loupeMag);
+      if (mag === 2 || mag === 4 || mag === 8) {
+        controller.setLoupeMagnification(mag as LoupeMagnification);
+      }
+    });
   });
   selectLoupePrev.addEventListener('change', () => {
     if (selectLoupePrev.value) {
@@ -1841,6 +2407,23 @@ function bootstrapStudioApp(): void {
     if (lastLoupePointer) {
       updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
     }
+  });
+  btnMaskToggle.addEventListener('click', () => {
+    controller.toggleMask();
+  });
+  btnMaskClear.addEventListener('click', () => {
+    controller.clearMask();
+  });
+  inputMaskSize.addEventListener('input', () => {
+    controller.setMaskBrushSize(Number(inputMaskSize.value));
+  });
+  maskShapeGroup.querySelectorAll<HTMLButtonElement>('[data-mask-shape]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const shape = btn.dataset.maskShape as MaskBrushShape | undefined;
+      if (shape) {
+        controller.setMaskShape(shape);
+      }
+    });
   });
 
   // Process, Undo & Open Folder buttons (Control Strip)
@@ -2034,6 +2617,28 @@ function bootstrapStudioApp(): void {
     if (ev.key === 'Escape') {
       closeFileInfoPopover();
       closeVersionPopup();
+      return;
+    }
+    if (ev.code === 'Space' && !spaceKeyDown) {
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      spaceKeyDown = true;
+      hideMaskCursorPreview();
+      syncMaskCanvasDisplay();
+    }
+  });
+
+  document.addEventListener('keyup', (ev) => {
+    if (ev.code === 'Space' && spaceKeyDown) {
+      spaceKeyDown = false;
+      syncMaskCanvasDisplay();
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    if (spaceKeyDown) {
+      spaceKeyDown = false;
+      syncMaskCanvasDisplay();
     }
   });
 

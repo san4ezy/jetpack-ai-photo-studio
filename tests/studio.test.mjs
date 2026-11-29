@@ -22,6 +22,8 @@ import {
   computeMinimapViewportRect,
   computeNormalizedVisibleWindow,
   CROP_ASPECT_PRESETS,
+  encodeGrayscalePng,
+  isMaskAwareTool,
   LOUPE_MAGNIFICATION,
   normalizeImageFormat,
   resolveDefaultLoupeVersions,
@@ -163,6 +165,8 @@ class MockStudioClient {
       crop: [...allFmts],
       resize: [...allFmts],
       convert: [...allFmts],
+      magic_eraser: [...allFmts],
+      watermark_remover: [...allFmts],
     };
   }
 
@@ -1515,4 +1519,224 @@ test('getUnsupportedToolFormatInfo blocks Process and Process All on incompatibl
   ctrl.dispose();
 });
 
+test('secondary control panel tabs and compact badges reflect current options', async () => {
+  const f1 = buildEntryState('photo.jpg', [
+    {
+      version_id: 'v001',
+      version_num: 1,
+      label: 'v001',
+      filename: 'photo-v001.jpg',
+      extension: 'jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 1400,
+      width: 640,
+      height: 480,
+      modified_ms: 1700000001000,
+    },
+  ], 'v001');
+  const client = new MockStudioClient([f1]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  assert.equal(ctrl.activeSecondaryTab, 'file_type');
+  assert.equal(ctrl.getSecondaryTabFileTypeBadge(), 'Auto');
+  assert.equal(ctrl.getSecondaryTabLoupeBadge(), null);
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), null);
+
+  ctrl.setSecondaryTab('loupe');
+  assert.equal(ctrl.activeSecondaryTab, 'loupe');
+  ctrl.setOutputFormat('jpg');
+  assert.equal(ctrl.getSecondaryTabFileTypeBadge(), '.JPG');
+
+  ctrl.toggleLoupe();
+  assert.equal(ctrl.loupeEnabled, true);
+  assert.equal(ctrl.getSecondaryTabLoupeBadge(), '2x');
+  ctrl.setLoupeMagnification(4);
+  assert.equal(ctrl.getSecondaryTabLoupeBadge(), '4x');
+  ctrl.setLoupeMagnification(8);
+  assert.equal(ctrl.getSecondaryTabLoupeBadge(), '8x');
+  ctrl.toggleLoupe();
+  assert.equal(ctrl.getSecondaryTabLoupeBadge(), null);
+
+  ctrl.setSecondaryTab('mask');
+  assert.equal(ctrl.activeSecondaryTab, 'mask');
+  ctrl.toggleMask();
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), 'ON');
+  ctrl.toggleMask();
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), null);
+
+  ctrl.dispose();
+});
+
+test('computeDualLoupeLayout scales proportionally for 2x, 4x, and 8x magnification', () => {
+  for (const mag of [2, 4, 8]) {
+    const layout = computeDualLoupeLayout({
+      pointerClientX: 250,
+      pointerClientY: 200,
+      frameRect: { left: 0, top: 0, width: 500, height: 400 },
+      stageRect: { left: 0, top: 0, width: 1000, height: 700 },
+      prevSize: { naturalWidth: 500, naturalHeight: 400 },
+      nextSize: { naturalWidth: 500, naturalHeight: 400 },
+      magnification: mag,
+      lensSize: 160,
+    });
+    assert.equal(layout.prev.imageWidth, 500 * mag);
+    assert.equal(layout.prev.imageHeight, 400 * mag);
+    assert.equal(layout.next.imageWidth, 500 * mag);
+    assert.equal(layout.next.imageHeight, 400 * mag);
+    // Cursor at center (0.5, 0.5) should align zoom center inside 160px lens
+    assert.equal(layout.prev.translateX, 80 - 0.5 * layout.prev.imageWidth);
+    assert.equal(layout.prev.translateY, 80 - 0.5 * layout.prev.imageHeight);
+  }
+});
+
+test('per-file mask hides/restores without loss, clears permanently, preserves across files, and resamples on version dimension change', async () => {
+  const f1 = makeFileEntry('a.png', false);
+  const f2 = makeFileEntry('b.png', false);
+  const client = new MockStudioClient([f1, f2]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Paint a 4x4 mask on a.png
+  const alphaA = new Uint8Array(4 * 4);
+  alphaA[0] = 255;
+  alphaA[5] = 255;
+  ctrl.setMaskEnabled(true, 'a.png');
+  ctrl.setFileMaskData('a.png', {
+    width: 4,
+    height: 4,
+    alphaBuffer: alphaA,
+  });
+
+  const pngBytes = ctrl.getMaskState('a.png')?.maskPngBytes;
+  assert.ok(pngBytes instanceof Uint8Array);
+  assert.deepEqual(Array.from(pngBytes.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(ctrl.isMaskActiveAndNonEmpty('a.png'), true);
+
+  // Switch to b.png (independent mask state) and back to a.png
+  ctrl.selectSingleFile('b.png');
+  assert.equal(ctrl.isMaskEnabled(), false);
+  assert.equal(ctrl.hasMaskContent(), false);
+
+  ctrl.selectSingleFile('a.png');
+  assert.equal(ctrl.isMaskEnabled(), true);
+  assert.equal(ctrl.hasMaskContent(), true);
+
+  // Toggling mask OFF hides it without losing painted data; toggling ON restores it
+  ctrl.setMaskEnabled(false, 'a.png');
+  assert.equal(ctrl.isMaskEnabled('a.png'), false);
+  assert.equal(ctrl.hasMaskContent('a.png'), true);
+  assert.equal(ctrl.isMaskActiveAndNonEmpty('a.png'), false);
+  ctrl.setMaskEnabled(true, 'a.png');
+  assert.equal(ctrl.isMaskEnabled('a.png'), true);
+  assert.equal(ctrl.isMaskActiveAndNonEmpty('a.png'), true);
+
+  // Running a tool (upscale 2x) produces new dimensions; mask stays enabled & resamples proportionally
+  ctrl.setTool('upscale');
+  ctrl.upscaleScale = 2;
+  await ctrl.processCurrent();
+  const afterState = ctrl.getMaskState('a.png');
+  assert.equal(afterState?.enabled, true);
+  assert.equal(afterState?.hasContent, true);
+  assert.equal(afterState?.width, 1280);
+  assert.equal(afterState?.height, 960);
+
+  // Explicit clearMask erases permanently
+  ctrl.clearMask('a.png');
+  assert.equal(ctrl.hasMaskContent('a.png'), false);
+  assert.equal(ctrl.isMaskActiveAndNonEmpty('a.png'), false);
+  assert.equal(ctrl.getMaskState('a.png')?.maskPngBytes ?? null, null);
+
+  // Also sanity check encodeGrayscalePng directly
+  const directPng = encodeGrayscalePng(new Uint8Array([0, 255, 255, 0]), 2, 2);
+  assert.deepEqual(Array.from(directPng.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+
+  ctrl.dispose();
+});
+
+test('magic_eraser blocks without active non-empty mask and both new tools transmit zero-copy mask PNG in studio.process', async () => {
+  assert.equal(isMaskAwareTool('magic_eraser'), true);
+  assert.equal(isMaskAwareTool('watermark_remover'), true);
+  assert.equal(isMaskAwareTool('crop'), false);
+
+  const f1 = makeFileEntry('scene1.png', false);
+  const f2 = makeFileEntry('scene2.png', false);
+  const client = new MockStudioClient([f1, f2]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Select magic_eraser without mask -> blocked & guidance indicates required_missing
+  ctrl.setTool('magic_eraser');
+  assert.equal(ctrl.canProcessCurrent, false);
+  assert.equal(ctrl.getToolMaskGuidanceInfo().status, 'required_missing');
+
+  // Enable mask with empty buffer -> still blocked
+  ctrl.setMaskEnabled(true, 'scene1.png');
+  assert.equal(ctrl.canProcessCurrent, false);
+
+  // Draw mask on scene1.png -> unblocked!
+  const mask1 = new Uint8Array([255, 0, 255, 0]);
+  ctrl.setFileMaskData('scene1.png', { width: 2, height: 2, alphaBuffer: mask1, enabled: true });
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.equal(ctrl.getToolMaskGuidanceInfo().status, 'active');
+
+  // Batch Select All: scene2 has no mask -> canProcessAll is false for magic_eraser
+  ctrl.cycleSelectionMode();
+  ctrl.cycleSelectionMode(); // Select All
+  assert.equal(ctrl.canProcessAll, false);
+
+  // Add mask for scene2 -> canProcessAll becomes true and sends each file's mask separately
+  const mask2 = new Uint8Array([0, 255, 0, 255]);
+  ctrl.setFileMaskData('scene2.png', { width: 2, height: 2, alphaBuffer: mask2, enabled: true });
+  assert.equal(ctrl.canProcessAll, true);
+
+  client.calls.length = 0;
+  await ctrl.processSelected();
+  const procCalls = client.calls.filter((c) => c.opcode === 'studio.process');
+  assert.equal(procCalls.length, 2);
+  assert.equal(procCalls[0].meta.tool, 'magic_eraser');
+  assert.equal(procCalls[0].meta.has_mask, true);
+  assert.equal(procCalls[0].meta.mask_mime, 'image/png');
+  assert.ok(procCalls[0].binary instanceof Uint8Array && procCalls[0].binary.byteLength > 0);
+  assert.equal(procCalls[1].meta.has_mask, true);
+  assert.ok(procCalls[1].binary instanceof Uint8Array && procCalls[1].binary.byteLength > 0);
+  assert.notDeepEqual(Array.from(procCalls[0].binary), Array.from(procCalls[1].binary));
+
+  // Switch to watermark_remover on scene1 (mask still active -> sends mask)
+  ctrl.setTool('watermark_remover');
+  ctrl.selectSingleFile('scene1.png');
+  client.calls.length = 0;
+  await ctrl.processCurrent();
+  let wmCall = client.calls.find((c) => c.opcode === 'studio.process');
+  assert.equal(wmCall?.meta.tool, 'watermark_remover');
+  assert.equal(wmCall?.meta.has_mask, true);
+  assert.equal(wmCall?.meta.mask_mime, 'image/png');
+  assert.ok(wmCall?.binary instanceof Uint8Array && wmCall.binary.byteLength > 0);
+
+  // Disable mask on scene1 -> watermark_remover runs in auto mode with empty binary
+  ctrl.setMaskEnabled(false, 'scene1.png');
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.equal(ctrl.getToolMaskGuidanceInfo().status, 'auto');
+  client.calls.length = 0;
+  await ctrl.processCurrent();
+  wmCall = client.calls.find((c) => c.opcode === 'studio.process');
+  assert.equal(wmCall?.meta.tool, 'watermark_remover');
+  assert.equal(wmCall?.meta.has_mask, false);
+  assert.equal(wmCall?.meta.mask_mime ?? null, null);
+  assert.equal(wmCall?.binary?.byteLength ?? 0, 0);
+
+  ctrl.dispose();
+});
 

@@ -99,10 +99,12 @@ export interface StudioOpenFolderResult {
 
 export interface StudioProcessMeta {
   filenames: string[];
-  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert";
+  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert" | "magic_eraser" | "watermark_remover";
   params?: StudioProcessParams | null;
   output_format?: "auto" | "png" | "jpg" | "webp" | "avif" | "tiff" | "gif" | "ico" | "bmp" | "heic" | "heif";
   job_id?: string | null;
+  has_mask?: boolean;
+  mask_mime?: string | null;
 }
 
 export interface StudioProcessParams {
@@ -252,7 +254,7 @@ export interface JetPackOpcodeMap {
   "studio.process": {
     meta: StudioProcessMeta;
     response: StudioProcessResult;
-    binary: false;
+    binary: true;
     stream: false;
   };
   "studio.process.progress": {
