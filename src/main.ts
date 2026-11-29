@@ -309,6 +309,7 @@ function bootstrapStudioApp(): void {
 
   let appClient: JetPackAppClient<JetPackOpcodeMap> | null = null;
   let openVersionFilename: string | null = null;
+  let lastRenderedVersionPopupFilename: string | null = null;
   let lastToolOptionsKey = '';
   let lastCanvasRenderKey = '';
   let lastRenderedFilename: string | null = null;
@@ -404,12 +405,14 @@ function bootstrapStudioApp(): void {
   const closeVersionPopup = (): void => {
     if (!openVersionFilename) return;
     openVersionFilename = null;
+    lastRenderedVersionPopupFilename = null;
     versionPopup.hidden = true;
     versionPopup.innerHTML = '';
   };
 
   const renderVersionPopup = (): void => {
     if (!openVersionFilename) {
+      lastRenderedVersionPopupFilename = null;
       versionPopup.hidden = true;
       return;
     }
@@ -418,6 +421,12 @@ function bootstrapStudioApp(): void {
       closeVersionPopup();
       return;
     }
+
+    const preserveScroll = lastRenderedVersionPopupFilename === file.filename;
+    const prevScrollTop = preserveScroll
+      ? (versionPopup.querySelector('.version-popup-list')?.scrollTop ?? 0)
+      : 0;
+    lastRenderedVersionPopupFilename = file.filename;
 
     const versions: StudioFileVersion[] = controller.getFileVersions(file);
     const preview = controller.getPreviewFor(file.filename);
@@ -470,6 +479,13 @@ function bootstrapStudioApp(): void {
       </div>
     `;
 
+    if (preserveScroll && prevScrollTop > 0) {
+      const listEl = versionPopup.querySelector('.version-popup-list');
+      if (listEl) {
+        listEl.scrollTop = prevScrollTop;
+      }
+    }
+
     document.getElementById('btn-close-version-popup')?.addEventListener('click', (ev) => {
       ev.stopPropagation();
       closeVersionPopup();
@@ -482,7 +498,6 @@ function bootstrapStudioApp(): void {
         if (!verId) return;
         try {
           await controller.takeVersionIntoWork(file.filename, verId);
-          closeVersionPopup();
         } catch (err: any) {
           showToast(err?.message || String(err), true);
         }
@@ -2365,6 +2380,9 @@ function bootstrapStudioApp(): void {
   btnApplyFormat.addEventListener('click', async () => {
     try {
       await controller.applyFormatNow();
+      if (openVersionFilename) {
+        void controller.loadVersionThumbnails(openVersionFilename, true);
+      }
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -2430,6 +2448,9 @@ function bootstrapStudioApp(): void {
   btnProcess.addEventListener('click', async () => {
     try {
       await controller.processCurrent();
+      if (openVersionFilename) {
+        void controller.loadVersionThumbnails(openVersionFilename, true);
+      }
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -2437,6 +2458,9 @@ function bootstrapStudioApp(): void {
   btnProcessAll.addEventListener('click', async () => {
     try {
       await controller.processSelected();
+      if (openVersionFilename) {
+        void controller.loadVersionThumbnails(openVersionFilename, true);
+      }
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -2444,6 +2468,9 @@ function bootstrapStudioApp(): void {
   btnUndo.addEventListener('click', async () => {
     try {
       await controller.undoLastAction();
+      if (openVersionFilename) {
+        void controller.loadVersionThumbnails(openVersionFilename, true);
+      }
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -2474,6 +2501,9 @@ function bootstrapStudioApp(): void {
     if (!active) return;
     try {
       await controller.restoreSingle(active.filename);
+      if (openVersionFilename) {
+        void controller.loadVersionThumbnails(openVersionFilename, true);
+      }
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -2593,6 +2623,9 @@ function bootstrapStudioApp(): void {
   btnRestoreAll.addEventListener('click', async () => {
     try {
       await controller.restoreAll();
+      if (openVersionFilename) {
+        void controller.loadVersionThumbnails(openVersionFilename, true);
+      }
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -2603,13 +2636,6 @@ function bootstrapStudioApp(): void {
     const target = ev.target as HTMLElement;
     if (!fileInfoPopover.hidden && !target.closest('#file-info-popover')) {
       closeFileInfoPopover();
-    }
-    if (
-      openVersionFilename &&
-      !target.closest('#version-popup') &&
-      !target.closest('[data-versions-for]')
-    ) {
-      closeVersionPopup();
     }
   });
 
