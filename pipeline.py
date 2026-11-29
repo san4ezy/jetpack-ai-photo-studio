@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -101,6 +102,8 @@ ALL_STUDIO_TOOLS: Tuple[str, ...] = (
     "convert",
     "magic_eraser",
     "watermark_remover",
+    "color_correction",
+    "presets",
 )
 
 FORMAT_MIME_TYPES: Dict[str, str] = {
@@ -2322,6 +2325,494 @@ class StudioPipeline:
         emit_progress("resizing", 55.0)
         return working_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
+    # --- Color Correction & Curated Presets (CPU) ---
+
+    COLOR_CORRECTION_BOUNDS: Dict[str, Tuple[float, float]] = {
+        "brightness": (-100.0, 100.0),
+        "contrast": (-100.0, 100.0),
+        "saturation": (-100.0, 100.0),
+        "vibrance": (-100.0, 100.0),
+        "temperature": (-100.0, 100.0),
+        "tint": (-100.0, 100.0),
+        "red": (-100.0, 100.0),
+        "green": (-100.0, 100.0),
+        "blue": (-100.0, 100.0),
+        "sharpness": (0.0, 100.0),
+    }
+
+    PRESET_SCHEMAS: Dict[str, Dict[str, Tuple[str, Any, Any]]] = {
+        "sepia": {
+            "warmth": ("number", (0.0, 100.0), 50.0),
+            "fade": ("number", (0.0, 100.0), 15.0),
+        },
+        "monochrome": {
+            "contrast": ("number", (-50.0, 50.0), 15.0),
+            "channel_filter": ("enum", ("neutral", "red", "green", "blue"), "neutral"),
+        },
+        "old_photo": {
+            "grain": ("number", (0.0, 100.0), 40.0),
+            "vignette": ("number", (0.0, 100.0), 45.0),
+            "yellowing": ("number", (0.0, 100.0), 55.0),
+        },
+        "vintage_film": {
+            "matte": ("number", (0.0, 100.0), 35.0),
+            "grain": ("number", (0.0, 100.0), 25.0),
+        },
+        "cinematic": {
+            "teal_shadows": ("number", (0.0, 100.0), 55.0),
+            "orange_highlights": ("number", (0.0, 100.0), 55.0),
+        },
+        "golden_hour": {
+            "sun_glow": ("number", (0.0, 100.0), 50.0),
+            "warmth": ("number", (0.0, 100.0), 60.0),
+        },
+        "cool_arctic": {
+            "frost_tint": ("number", (0.0, 100.0), 50.0),
+            "crispness": ("number", (0.0, 100.0), 35.0),
+        },
+        "vivid_pop": {
+            "color_boost": ("number", (0.0, 100.0), 60.0),
+            "clarity": ("number", (0.0, 100.0), 40.0),
+        },
+        "matte_pastel": {
+            "fade": ("number", (0.0, 100.0), 50.0),
+            "softness": ("number", (0.0, 100.0), 30.0),
+        },
+        "noir": {
+            "shadow_depth": ("number", (0.0, 100.0), 60.0),
+            "vignette": ("number", (0.0, 100.0), 55.0),
+        },
+        "bleach_bypass": {
+            "silver_contrast": ("number", (0.0, 100.0), 60.0),
+            "desaturation": ("number", (0.0, 100.0), 55.0),
+        },
+        "cyberpunk": {
+            "magenta_shift": ("number", (0.0, 100.0), 55.0),
+            "cyan_shadows": ("number", (0.0, 100.0), 55.0),
+        },
+        "cross_process": {
+            "color_shift": ("number", (0.0, 100.0), 50.0),
+            "contrast": ("number", (0.0, 100.0), 35.0),
+        },
+        "warm_portrait": {
+            "skin_softness": ("number", (0.0, 100.0), 35.0),
+            "warmth": ("number", (0.0, 100.0), 45.0),
+        },
+    }
+
+    @staticmethod
+    def _parse_bounded_number(name: str, raw: Any, lo: float, hi: float, default: float) -> float:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            raise PipelineError(f"Parameter '{name}' must be numeric, not boolean.")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise PipelineError(f"Parameter '{name}' must be numeric, got '{raw}'.") from exc
+        if not math.isfinite(val):
+            raise PipelineError(f"Parameter '{name}' must be finite.")
+        if val < lo or val > hi:
+            raise PipelineError(f"Parameter '{name}' ({val}) must be within [{lo}, {hi}].")
+        return val
+
+    @staticmethod
+    def _gaussian_blur_float32(arr: Any, sigma: float) -> Any:
+        if sigma <= 0.05:
+            return arr
+        try:
+            from scipy.ndimage import gaussian_filter  # type: ignore
+            import numpy as np  # type: ignore
+
+            return np.stack(
+                [gaussian_filter(arr[:, :, c], sigma=sigma, mode="nearest") for c in range(3)],
+                axis=2,
+            )
+        except Exception:
+            import numpy as np  # type: ignore
+
+            u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+            blurred_im = Image.fromarray(u8, mode="RGB").filter(ImageFilter.GaussianBlur(radius=sigma))
+            return np.asarray(blurred_im, dtype=np.float32) / 255.0
+
+    @staticmethod
+    def _deterministic_grain(height: int, width: int) -> Any:
+        import numpy as np  # type: ignore
+
+        with np.errstate(over="ignore"):
+            yy = np.arange(height, dtype=np.uint32)[:, None]
+            xx = np.arange(width, dtype=np.uint32)[None, :]
+            n = (xx * np.uint32(374761393) + yy * np.uint32(668265263)) ^ np.uint32(0x5BF03635)
+            n = (n ^ (n >> np.uint32(13))) * np.uint32(1274126177)
+            n = n ^ (n >> np.uint32(16))
+            return (n.astype(np.float32) / 4294967295.0) * 2.0 - 1.0
+
+    @staticmethod
+    def _radial_vignette_mask(height: int, width: int) -> Any:
+        import numpy as np  # type: ignore
+
+        ys = np.linspace(-1.0, 1.0, height, dtype=np.float32)[:, None]
+        xs = np.linspace(-1.0, 1.0, width, dtype=np.float32)[None, :]
+        dist2 = xs * xs + ys * ys
+        return np.clip((dist2 - 0.25) / 1.45, 0.0, 1.0)
+
+    def _tool_color_correction(
+        self,
+        image: Image.Image,
+        params: Dict[str, Any],
+        emit_progress: Callable[[str, float], None],
+    ) -> Image.Image:
+        import numpy as np  # type: ignore
+
+        parsed: Dict[str, float] = {}
+        for key, (lo, hi) in self.COLOR_CORRECTION_BOUNDS.items():
+            parsed[key] = self._parse_bounded_number(key, params.get(key), lo, hi, 0.0)
+
+        has_alpha = image.mode in ("RGBA", "LA", "PA")
+        orig_alpha = image.getchannel("A") if has_alpha else None
+
+        if all(abs(v) < 1e-6 for v in parsed.values()):
+            emit_progress("color_correction", 90.0)
+            return image.copy()
+
+        emit_progress("color_correction", 35.0)
+        rgb_img = image.convert("RGB")
+        arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
+
+        # 1. White Balance (Temperature & Tint)
+        temp = parsed["temperature"] / 100.0
+        tint = parsed["tint"] / 100.0
+        if temp != 0.0 or tint != 0.0:
+            r_wb = 1.0 + 0.22 * temp + 0.10 * tint
+            g_wb = 1.0 + 0.04 * temp - 0.18 * tint
+            b_wb = 1.0 - 0.24 * temp + 0.10 * tint
+            arr[:, :, 0] *= r_wb
+            arr[:, :, 1] *= g_wb
+            arr[:, :, 2] *= b_wb
+            arr = np.clip(arr, 0.0, 1.0)
+
+        # 2. RGB Channel Gains
+        r_gain = 1.0 + parsed["red"] / 100.0
+        g_gain = 1.0 + parsed["green"] / 100.0
+        b_gain = 1.0 + parsed["blue"] / 100.0
+        if r_gain != 1.0 or g_gain != 1.0 or b_gain != 1.0:
+            arr[:, :, 0] *= r_gain
+            arr[:, :, 1] *= g_gain
+            arr[:, :, 2] *= b_gain
+            arr = np.clip(arr, 0.0, 1.0)
+
+        # 3. Brightness & Contrast
+        bri = parsed["brightness"] / 100.0
+        con = parsed["contrast"] / 100.0
+        if bri != 0.0:
+            arr = np.clip(arr + bri * 0.35, 0.0, 1.0)
+        if con != 0.0:
+            c_factor = (1.0 + con) if con < 0.0 else (1.0 + con * 1.5)
+            arr = np.clip((arr - 0.5) * c_factor + 0.5, 0.0, 1.0)
+
+        # 4. Saturation & Vibrance
+        sat = parsed["saturation"] / 100.0
+        vib = parsed["vibrance"] / 100.0
+        if sat != 0.0:
+            lum = (0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2])[:, :, None]
+            arr = np.clip(lum + (arr - lum) * (1.0 + sat), 0.0, 1.0)
+        if vib != 0.0:
+            lum = (0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2])[:, :, None]
+            pix_sat = (arr.max(axis=2) - arr.min(axis=2))[:, :, None]
+            boost = 1.0 + vib * (1.0 - pix_sat)
+            arr = np.clip(lum + (arr - lum) * boost, 0.0, 1.0)
+
+        # 5. Unsharp Mask (Sharpness)
+        sharp = parsed["sharpness"] / 100.0
+        if sharp > 0.0:
+            emit_progress("sharpening", 72.0)
+            blurred = self._gaussian_blur_float32(arr, sigma=1.1)
+            amount = sharp * 1.6
+            arr = np.clip(arr + amount * (arr - blurred), 0.0, 1.0)
+
+        out_u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+        out_rgb = Image.fromarray(out_u8, mode="RGB")
+        if orig_alpha is not None:
+            out_rgba = out_rgb.convert("RGBA")
+            out_rgba.putalpha(orig_alpha)
+            return out_rgba
+        return out_rgb
+
+    def _tool_presets(
+        self,
+        image: Image.Image,
+        params: Dict[str, Any],
+        emit_progress: Callable[[str, float], None],
+    ) -> Image.Image:
+        import numpy as np  # type: ignore
+
+        raw_preset_id = params.get("preset_id")
+        if not isinstance(raw_preset_id, str) or not raw_preset_id.strip():
+            raise PipelineError("Preset tool requires a valid 'preset_id'.")
+        preset_id = raw_preset_id.strip().lower()
+        if preset_id not in self.PRESET_SCHEMAS:
+            raise PipelineError(
+                f"Unknown preset_id '{preset_id}'. Allowed: {sorted(self.PRESET_SCHEMAS.keys())}"
+            )
+
+        intensity = self._parse_bounded_number(
+            "preset_intensity", params.get("preset_intensity"), 0.0, 100.0, 100.0
+        )
+
+        raw_options = params.get("preset_options")
+        if raw_options is None:
+            opts_in: Dict[str, Any] = {}
+        elif isinstance(raw_options, dict):
+            opts_in = dict(raw_options)
+        else:
+            raise PipelineError("preset_options must be an object/dict.")
+
+        schema = self.PRESET_SCHEMAS[preset_id]
+        unknown_keys = [k for k in opts_in.keys() if k not in schema]
+        if unknown_keys:
+            raise PipelineError(
+                f"Unknown preset option(s) {unknown_keys} for preset '{preset_id}'."
+            )
+
+        parsed_opts: Dict[str, Any] = {}
+        for opt_key, (kind, constraint, default_val) in schema.items():
+            raw_val = opts_in.get(opt_key)
+            if kind == "number":
+                lo, hi = constraint
+                parsed_opts[opt_key] = self._parse_bounded_number(
+                    opt_key, raw_val, float(lo), float(hi), float(default_val)
+                )
+            else:
+                if raw_val is None:
+                    parsed_opts[opt_key] = default_val
+                else:
+                    sval = str(raw_val).strip().lower()
+                    if sval not in constraint:
+                        raise PipelineError(
+                            f"Invalid value '{raw_val}' for '{opt_key}'. Allowed: {constraint}"
+                        )
+                    parsed_opts[opt_key] = sval
+
+        has_alpha = image.mode in ("RGBA", "LA", "PA")
+        orig_alpha = image.getchannel("A") if has_alpha else None
+
+        if intensity <= 0.0:
+            emit_progress("applying_preset", 90.0)
+            return image.copy()
+
+        emit_progress("applying_preset", 40.0)
+        rgb_img = image.convert("RGB")
+        base = np.asarray(rgb_img, dtype=np.float32) / 255.0
+        h, w = base.shape[:2]
+        r = base[:, :, 0]
+        g = base[:, :, 1]
+        b = base[:, :, 2]
+        lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        styled = base.copy()
+
+        if preset_id == "sepia":
+            warmth = parsed_opts["warmth"] / 100.0
+            fade = parsed_opts["fade"] / 100.0
+            sr = np.clip(0.393 * r + 0.769 * g + 0.189 * b, 0.0, 1.0)
+            sg = np.clip(0.349 * r + 0.686 * g + 0.168 * b, 0.0, 1.0)
+            sb = np.clip(0.272 * r + 0.534 * g + 0.131 * b, 0.0, 1.0)
+            styled[:, :, 0] = np.clip(sr * (1.0 + 0.16 * (warmth - 0.5)) + 0.06 * warmth, 0.0, 1.0)
+            styled[:, :, 1] = np.clip(sg * (1.0 + 0.04 * (warmth - 0.5)) + 0.02 * warmth, 0.0, 1.0)
+            styled[:, :, 2] = np.clip(sb * (1.0 - 0.22 * warmth), 0.0, 1.0)
+            if fade > 0.0:
+                lift = 0.16 * fade
+                styled = np.clip(styled * (1.0 - lift) + lift * 0.92, 0.0, 1.0)
+
+        elif preset_id == "monochrome":
+            con = parsed_opts["contrast"] / 100.0
+            ch = parsed_opts["channel_filter"]
+            weights = {
+                "neutral": (0.2126, 0.7152, 0.0722),
+                "red": (0.62, 0.30, 0.08),
+                "green": (0.15, 0.75, 0.10),
+                "blue": (0.10, 0.25, 0.65),
+            }[ch]
+            mono = np.clip(weights[0] * r + weights[1] * g + weights[2] * b, 0.0, 1.0)
+            c_fac = 1.0 + con * 1.4
+            mono = np.clip((mono - 0.5) * c_fac + 0.5, 0.0, 1.0)
+            styled[:, :, 0] = mono
+            styled[:, :, 1] = mono
+            styled[:, :, 2] = mono
+
+        elif preset_id == "old_photo":
+            grain_amt = parsed_opts["grain"] / 100.0
+            vig_amt = parsed_opts["vignette"] / 100.0
+            yellow_amt = parsed_opts["yellowing"] / 100.0
+            desat = lum[:, :, None] + (base - lum[:, :, None]) * 0.25
+            aged = np.empty_like(desat)
+            aged[:, :, 0] = np.clip(desat[:, :, 0] * (1.0 + 0.18 * yellow_amt) + 0.09 * yellow_amt, 0.0, 1.0)
+            aged[:, :, 1] = np.clip(desat[:, :, 1] * (1.0 + 0.08 * yellow_amt) + 0.05 * yellow_amt, 0.0, 1.0)
+            aged[:, :, 2] = np.clip(desat[:, :, 2] * (1.0 - 0.36 * yellow_amt) + 0.01 * yellow_amt, 0.0, 1.0)
+            aged = np.clip((aged - 0.5) * 0.88 + 0.54, 0.0, 1.0)
+            if grain_amt > 0.0:
+                g_noise = self._deterministic_grain(h, w)[:, :, None] * (0.12 * grain_amt)
+                aged = np.clip(aged + g_noise, 0.0, 1.0)
+            if vig_amt > 0.0:
+                vig = self._radial_vignette_mask(h, w)[:, :, None] * (0.68 * vig_amt)
+                aged = np.clip(aged * (1.0 - vig), 0.0, 1.0)
+            styled = aged
+
+        elif preset_id == "vintage_film":
+            matte = parsed_opts["matte"] / 100.0
+            grain_amt = parsed_opts["grain"] / 100.0
+            faded = lum[:, :, None] + (base - lum[:, :, None]) * 0.82
+            faded = np.clip((faded - 0.5) * 1.12 + 0.5, 0.0, 1.0)
+            # Subtle cool-green shadow lift + warm highlight bias
+            shadow_w = np.clip(1.0 - lum, 0.0, 1.0)
+            high_w = np.clip(lum, 0.0, 1.0)
+            faded[:, :, 0] = np.clip(faded[:, :, 0] + 0.05 * high_w - 0.02 * shadow_w, 0.0, 1.0)
+            faded[:, :, 1] = np.clip(faded[:, :, 1] + 0.025 * shadow_w + 0.02 * high_w, 0.0, 1.0)
+            faded[:, :, 2] = np.clip(faded[:, :, 2] + 0.04 * shadow_w - 0.05 * high_w, 0.0, 1.0)
+            if matte > 0.0:
+                lift = 0.14 * matte
+                faded = np.clip(faded * (1.0 - lift) + lift, 0.0, 1.0)
+            if grain_amt > 0.0:
+                g_noise = self._deterministic_grain(h, w)[:, :, None] * (0.09 * grain_amt)
+                faded = np.clip(faded + g_noise, 0.0, 1.0)
+            styled = faded
+
+        elif preset_id == "cinematic":
+            teal = parsed_opts["teal_shadows"] / 100.0
+            orange = parsed_opts["orange_highlights"] / 100.0
+            c_arr = np.clip((base - 0.5) * 1.18 + 0.5, 0.0, 1.0)
+            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 1.35)
+            hi_w = np.power(np.clip(lum, 0.0, 1.0), 1.25)
+            c_arr[:, :, 0] = np.clip(c_arr[:, :, 0] - 0.16 * teal * sh_w + 0.24 * orange * hi_w, 0.0, 1.0)
+            c_arr[:, :, 1] = np.clip(c_arr[:, :, 1] + 0.08 * teal * sh_w + 0.09 * orange * hi_w, 0.0, 1.0)
+            c_arr[:, :, 2] = np.clip(c_arr[:, :, 2] + 0.22 * teal * sh_w - 0.20 * orange * hi_w, 0.0, 1.0)
+            styled = c_arr
+
+        elif preset_id == "golden_hour":
+            glow = parsed_opts["sun_glow"] / 100.0
+            warmth = parsed_opts["warmth"] / 100.0
+            g_arr = base.copy()
+            g_arr[:, :, 0] = np.clip(g_arr[:, :, 0] * (1.0 + 0.22 * warmth) + 0.05 * warmth, 0.0, 1.0)
+            g_arr[:, :, 1] = np.clip(g_arr[:, :, 1] * (1.0 + 0.08 * warmth) + 0.02 * warmth, 0.0, 1.0)
+            g_arr[:, :, 2] = np.clip(g_arr[:, :, 2] * (1.0 - 0.24 * warmth), 0.0, 1.0)
+            if glow > 0.0:
+                blurred = self._gaussian_blur_float32(g_arr, sigma=4.0)
+                bloom = np.clip((blurred - 0.35) / 0.65, 0.0, 1.0)
+                bloom[:, :, 0] *= 1.0
+                bloom[:, :, 1] *= 0.85
+                bloom[:, :, 2] *= 0.55
+                g_arr = np.clip(g_arr + bloom * (0.42 * glow), 0.0, 1.0)
+            styled = g_arr
+
+        elif preset_id == "cool_arctic":
+            frost = parsed_opts["frost_tint"] / 100.0
+            crisp = parsed_opts["crispness"] / 100.0
+            a_arr = base.copy()
+            a_arr[:, :, 0] = np.clip(a_arr[:, :, 0] * (1.0 - 0.22 * frost), 0.0, 1.0)
+            a_arr[:, :, 1] = np.clip(a_arr[:, :, 1] * (1.0 + 0.03 * frost) + 0.02 * frost, 0.0, 1.0)
+            a_arr[:, :, 2] = np.clip(a_arr[:, :, 2] * (1.0 + 0.26 * frost) + 0.06 * frost, 0.0, 1.0)
+            if crisp > 0.0:
+                blurred = self._gaussian_blur_float32(a_arr, sigma=1.1)
+                a_arr = np.clip(a_arr + (1.25 * crisp) * (a_arr - blurred), 0.0, 1.0)
+                a_arr = np.clip((a_arr - 0.5) * (1.0 + 0.16 * crisp) + 0.5, 0.0, 1.0)
+            styled = a_arr
+
+        elif preset_id == "vivid_pop":
+            boost = parsed_opts["color_boost"] / 100.0
+            clarity = parsed_opts["clarity"] / 100.0
+            lum3 = lum[:, :, None]
+            pix_sat = (base.max(axis=2) - base.min(axis=2))[:, :, None]
+            v_arr = np.clip(lum3 + (base - lum3) * (1.0 + 0.65 * boost + 0.35 * boost * (1.0 - pix_sat)), 0.0, 1.0)
+            v_arr = np.clip((v_arr - 0.5) * (1.0 + 0.18 * boost) + 0.5, 0.0, 1.0)
+            if clarity > 0.0:
+                blurred = self._gaussian_blur_float32(v_arr, sigma=2.2)
+                v_arr = np.clip(v_arr + (0.9 * clarity) * (v_arr - blurred), 0.0, 1.0)
+            styled = v_arr
+
+        elif preset_id == "matte_pastel":
+            fade = parsed_opts["fade"] / 100.0
+            softness = parsed_opts["softness"] / 100.0
+            lum3 = lum[:, :, None]
+            p_arr = lum3 + (base - lum3) * (0.76 - 0.16 * fade)
+            p_arr = np.clip((p_arr - 0.5) * (0.92 - 0.18 * fade) + 0.5 + 0.14 * fade, 0.0, 1.0)
+            if softness > 0.0:
+                blurred = self._gaussian_blur_float32(p_arr, sigma=2.4)
+                p_arr = np.clip(p_arr * (1.0 - 0.35 * softness) + blurred * (0.35 * softness), 0.0, 1.0)
+            styled = p_arr
+
+        elif preset_id == "noir":
+            sh_depth = parsed_opts["shadow_depth"] / 100.0
+            vig_amt = parsed_opts["vignette"] / 100.0
+            mono = np.clip(0.299 * r + 0.587 * g + 0.114 * b, 0.0, 1.0)
+            gamma = 1.0 + 0.75 * sh_depth
+            mono = np.power(mono, gamma)
+            mono = np.clip((mono - 0.5) * (1.25 + 0.65 * sh_depth) + 0.5, 0.0, 1.0)
+            if vig_amt > 0.0:
+                vig = self._radial_vignette_mask(h, w) * (0.78 * vig_amt)
+                mono = np.clip(mono * (1.0 - vig), 0.0, 1.0)
+            styled[:, :, 0] = mono
+            styled[:, :, 1] = mono
+            styled[:, :, 2] = mono
+
+        elif preset_id == "bleach_bypass":
+            silver = parsed_opts["silver_contrast"] / 100.0
+            desat = parsed_opts["desaturation"] / 100.0
+            lum3 = lum[:, :, None]
+            mono_hi = np.clip((lum3 - 0.5) * (1.3 + 0.8 * silver) + 0.5, 0.0, 1.0)
+            b_arr = lum3 + (base - lum3) * (1.0 - 0.8 * desat)
+            # Soft overlay blend of high-contrast silver layer
+            overlay = np.where(
+                b_arr < 0.5,
+                2.0 * b_arr * mono_hi,
+                1.0 - 2.0 * (1.0 - b_arr) * (1.0 - mono_hi),
+            )
+            mix = 0.35 + 0.55 * silver
+            styled = np.clip(b_arr * (1.0 - mix) + overlay * mix, 0.0, 1.0)
+
+        elif preset_id == "cyberpunk":
+            magenta = parsed_opts["magenta_shift"] / 100.0
+            cyan = parsed_opts["cyan_shadows"] / 100.0
+            cy_arr = np.clip((base - 0.5) * 1.24 + 0.5, 0.0, 1.0)
+            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 1.3)
+            hi_w = np.power(np.clip(lum, 0.0, 1.0), 0.85)
+            cy_arr[:, :, 0] = np.clip(cy_arr[:, :, 0] - 0.14 * cyan * sh_w + 0.30 * magenta * hi_w, 0.0, 1.0)
+            cy_arr[:, :, 1] = np.clip(cy_arr[:, :, 1] + 0.18 * cyan * sh_w - 0.18 * magenta * hi_w, 0.0, 1.0)
+            cy_arr[:, :, 2] = np.clip(cy_arr[:, :, 2] + 0.28 * cyan * sh_w + 0.24 * magenta * hi_w, 0.0, 1.0)
+            styled = cy_arr
+
+        elif preset_id == "cross_process":
+            shift = parsed_opts["color_shift"] / 100.0
+            con = parsed_opts["contrast"] / 100.0
+            cp_arr = base.copy()
+            # Cross-processed curves: R boosted highlights / crushed shadows, G lifted mids, B lifted shadows / dropped highlights
+            cp_arr[:, :, 0] = np.clip(r + shift * (0.16 * r * (1.0 - r) * 4.0 + 0.10 * (r - 0.45)), 0.0, 1.0)
+            cp_arr[:, :, 1] = np.clip(g + shift * (0.14 * np.sin(g * math.pi) - 0.04 * (1.0 - g)), 0.0, 1.0)
+            cp_arr[:, :, 2] = np.clip(b + shift * (0.18 * (1.0 - b) - 0.16 * b * b), 0.0, 1.0)
+            cp_arr = np.clip((cp_arr - 0.5) * (1.0 + 0.65 * con) + 0.5, 0.0, 1.0)
+            styled = cp_arr
+
+        elif preset_id == "warm_portrait":
+            soft = parsed_opts["skin_softness"] / 100.0
+            warmth = parsed_opts["warmth"] / 100.0
+            wp_arr = base.copy()
+            if soft > 0.0:
+                blurred = self._gaussian_blur_float32(wp_arr, sigma=2.2)
+                wp_arr = wp_arr * (1.0 - 0.42 * soft) + blurred * (0.42 * soft)
+            wp_arr[:, :, 0] = np.clip(wp_arr[:, :, 0] * (1.0 + 0.12 * warmth) + 0.03 * warmth, 0.0, 1.0)
+            wp_arr[:, :, 1] = np.clip(wp_arr[:, :, 1] * (1.0 + 0.04 * warmth) + 0.015 * warmth, 0.0, 1.0)
+            wp_arr[:, :, 2] = np.clip(wp_arr[:, :, 2] * (1.0 - 0.14 * warmth), 0.0, 1.0)
+            styled = wp_arr
+
+        t = intensity / 100.0
+        out_arr = np.clip(base * (1.0 - t) + styled * t, 0.0, 1.0)
+        emit_progress("applying_preset", 85.0)
+        out_u8 = np.clip(np.round(out_arr * 255.0), 0, 255).astype(np.uint8)
+        out_rgb = Image.fromarray(out_u8, mode="RGB")
+        if orig_alpha is not None:
+            out_rgba = out_rgb.convert("RGBA")
+            out_rgba.putalpha(orig_alpha)
+            return out_rgba
+        return out_rgb
+
     # --- Public Processing Entrypoint ---
 
     def _process_file_internal(
@@ -2396,6 +2887,10 @@ class StudioPipeline:
             result_img = self._tool_magic_eraser(image, mask_buf, opts, emit)
         elif tool_name == "watermark_remover":
             result_img = self._tool_watermark_remover(image, mask_buf, opts, emit)
+        elif tool_name == "color_correction":
+            result_img = self._tool_color_correction(image, opts, emit)
+        elif tool_name == "presets":
+            result_img = self._tool_presets(image, opts, emit)
         else:
             emit("converting", 50.0)
             result_img = image.copy()
@@ -2459,7 +2954,7 @@ class StudioPipeline:
         mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None
         results: List[StudioFileRecord] = []
 
-        if tool_name in ("resize", "crop", "convert") and total > 1:
+        if tool_name in ("resize", "crop", "convert", "color_correction", "presets") and total > 1:
             lock = threading.Lock()
             completed = 0
             max_overall = 0.0

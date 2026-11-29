@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from pipeline import PipelineError, StudioPipeline  # noqa: E402
+from pipeline import ALL_STUDIO_TOOLS, CANONICAL_FORMAT_ORDER, PipelineError, StudioPipeline  # noqa: E402
 from worker import PhotoStudioWorker, decode_request_payload  # noqa: E402
 from jetpack_sdk.framing import pack_msgpack  # noqa: E402
 
@@ -1193,6 +1193,320 @@ class TestMasksAndInpaintingTools(unittest.TestCase):
             self.assertNotEqual(masked_im.getpixel((80, 80)), (255, 255, 255))
             # Top-left stamp outside user mask was NOT modified
             self.assertEqual(masked_im.getpixel((14, 14)), (255, 255, 255))
+
+
+class TestColorCorrectionAndPresetsTools(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp_dir.name) / "ws_color"
+        self.cache = Path(self.tmp_dir.name) / "cache_color"
+        self.pipeline = StudioPipeline(
+            working_dir=self.ws,
+            model_cache_dir=self.cache,
+        )
+
+    def tearDown(self) -> None:
+        self.pipeline.close()
+        self.tmp_dir.cleanup()
+
+    def _make_textured_rgba_png(self, w: int = 40, h: int = 32) -> bytes:
+        im = Image.new("RGBA", (w, h), (100, 120, 140, 255))
+        for y in range(h):
+            for x in range(w):
+                r = (x * 6 + 30) % 256
+                g = (y * 7 + 45) % 256
+                b = ((x + y) * 4 + 60) % 256
+                a = 0 if (x < 4 and y < 4) else (128 if (x >= w - 4 and y >= h - 4) else 255)
+                im.putpixel((x, y), (r, g, b, a))
+        # High-contrast step in middle for sharpness testing
+        for y in range(min(h, 10), min(h, 22)):
+            for x in range(min(w, 15), min(w, 25)):
+                im.putpixel((x, y), (220, 40, 40, 255) if x < 20 else (30, 80, 230, 255))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_tool_supported_formats_and_cpu_pool_batch_execution(self) -> None:
+        self.assertIn("color_correction", ALL_STUDIO_TOOLS)
+        self.assertIn("presets", ALL_STUDIO_TOOLS)
+        formats = self.pipeline.get_tool_supported_formats()
+        self.assertEqual(formats["color_correction"], list(CANONICAL_FORMAT_ORDER))
+        self.assertEqual(formats["presets"], list(CANONICAL_FORMAT_ORDER))
+
+        names = ["batch_1.png", "batch_2.png", "batch_3.png"]
+        for n in names:
+            self.pipeline.save_uploaded_file(n, self._make_textured_rgba_png(24, 24))
+
+        # Spy on _gpu_semaphore to confirm CPU-only batching never acquires GPU semaphore,
+        # and spy on _cpu_pool.submit to confirm multi-file execution uses thread pool.
+        gpu_calls: list[str] = []
+        orig_gpu_sem = self.pipeline._gpu_semaphore
+
+        class _NoGpuGuard:
+            def __enter__(self_inner):
+                gpu_calls.append("enter")
+                return orig_gpu_sem.__enter__()
+
+            def __exit__(self_inner, *args):
+                return orig_gpu_sem.__exit__(*args)
+
+        self.pipeline._gpu_semaphore = _NoGpuGuard()  # type: ignore[assignment]
+        orig_submit = self.pipeline._cpu_pool.submit
+        cpu_submits: list[str] = []
+
+        def _spy_submit(fn, *args, **kwargs):
+            cpu_submits.append(getattr(fn, "__name__", "fn"))
+            return orig_submit(fn, *args, **kwargs)
+
+        self.pipeline._cpu_pool.submit = _spy_submit  # type: ignore[method-assign]
+        try:
+            recs = self.pipeline.process_batch(
+                names,
+                "color_correction",
+                {"brightness": 25, "contrast": 20},
+            )
+            self.assertEqual(len(recs), 3)
+            self.assertEqual(len(cpu_submits), 3)
+            self.assertEqual(gpu_calls, [])
+
+            cpu_submits.clear()
+            preset_recs = self.pipeline.process_batch(
+                names,
+                "presets",
+                {"preset_id": "sepia", "preset_intensity": 80, "preset_options": {"warmth": 60, "fade": 20}},
+            )
+            self.assertEqual(len(preset_recs), 3)
+            self.assertEqual(len(cpu_submits), 3)
+            self.assertEqual(gpu_calls, [])
+            self.assertTrue(all(r.active_version_id == "v002" for r in preset_recs))
+        finally:
+            self.pipeline._gpu_semaphore = orig_gpu_sem
+            self.pipeline._cpu_pool.submit = orig_submit  # type: ignore[method-assign]
+
+    def test_color_correction_neutral_effects_alpha_and_validation(self) -> None:
+        raw = self._make_textured_rgba_png(40, 32)
+        self.pipeline.save_uploaded_file("grade.png", raw)
+        with Image.open(io.BytesIO(raw)) as src_im:
+            src_bytes = src_im.tobytes()
+
+        # 1. Neutral all-0 parameters leaves RGB+A pixels untouched
+        rec_neutral = self.pipeline.process_file("grade.png", "color_correction", {})
+        self.assertEqual(rec_neutral.active_version_id, "v001")
+        out_neutral = self.ws / "output" / "grade" / rec_neutral.output_filename
+        with Image.open(out_neutral) as n_im:
+            self.assertEqual(n_im.mode, "RGBA")
+            self.assertEqual(n_im.tobytes(), src_bytes)
+
+        # 2. Brightness/Contrast/RGB gains/Saturation/Vibrance/Temp/Tint/Sharpness mutate RGB and preserve alpha
+        self.pipeline.select_version("grade.png", "original")
+        rec_graded = self.pipeline.process_file(
+            "grade.png",
+            "color_correction",
+            {
+                "brightness": 20,
+                "contrast": 30,
+                "saturation": 25,
+                "vibrance": 35,
+                "temperature": 25,
+                "tint": -15,
+                "red": 15,
+                "green": -5,
+                "blue": -20,
+                "sharpness": 60,
+            },
+        )
+        self.assertEqual(rec_graded.active_version_id, "v002")
+        out_graded = self.ws / "output" / "grade" / rec_graded.output_filename
+        with Image.open(out_graded) as g_im:
+            self.assertEqual(g_im.mode, "RGBA")
+            # Alpha preserved cleanly on transparent (0), semi-transparent (128), and opaque (255) pixels
+            self.assertEqual(g_im.getpixel((1, 1))[3], 0)
+            self.assertEqual(g_im.getpixel((38, 30))[3], 128)
+            self.assertEqual(g_im.getpixel((20, 15))[3], 255)
+            self.assertNotEqual(g_im.tobytes(), src_bytes)
+
+        # 3. Invalid bounds / types raise PipelineError
+        for bad_params in [
+            {"brightness": 101},
+            {"contrast": -120},
+            {"sharpness": -1},
+            {"sharpness": 105},
+            {"red": float("nan")},
+            {"temperature": True},
+            {"saturation": "bad"},
+        ]:
+            with self.assertRaises(PipelineError):
+                self.pipeline.process_file("grade.png", "color_correction", bad_params)
+
+    def test_all_14_presets_options_intensity_zero_stacking_and_undo(self) -> None:
+        raw = self._make_textured_rgba_png(36, 28)
+        self.pipeline.save_uploaded_file("look.png", raw)
+        with Image.open(io.BytesIO(raw)) as src_im:
+            src_bytes = src_im.tobytes()
+
+        expected_presets = {
+            "sepia",
+            "monochrome",
+            "old_photo",
+            "vintage_film",
+            "cinematic",
+            "golden_hour",
+            "cool_arctic",
+            "vivid_pop",
+            "matte_pastel",
+            "noir",
+            "bleach_bypass",
+            "cyberpunk",
+            "cross_process",
+            "warm_portrait",
+        }
+        self.assertEqual(set(self.pipeline.PRESET_SCHEMAS.keys()), expected_presets)
+
+        # 1. Execute every single preset cleanly on original and confirm alpha preserved
+        for idx, pid in enumerate(sorted(expected_presets), start=1):
+            self.pipeline.select_version("look.png", "original")
+            rec = self.pipeline.process_file(
+                "look.png",
+                "presets",
+                {"preset_id": pid, "preset_intensity": 85},
+            )
+            self.assertEqual(rec.active_version_id, f"v{idx:03d}")
+            out_path = self.ws / "output" / "look" / rec.output_filename
+            with Image.open(out_path) as pim:
+                self.assertEqual(pim.mode, "RGBA")
+                self.assertEqual(pim.getpixel((0, 0))[3], 0)
+                self.assertEqual(pim.getpixel((35, 27))[3], 128)
+                self.assertEqual(pim.getpixel((18, 14))[3], 255)
+
+        # 2. preset_intensity = 0 produces pixel-identical copy of source
+        self.pipeline.select_version("look.png", "original")
+        rec_zero = self.pipeline.process_file(
+            "look.png",
+            "presets",
+            {"preset_id": "cyberpunk", "preset_intensity": 0, "preset_options": {"magenta_shift": 100}},
+        )
+        with Image.open(self.ws / "output" / "look" / rec_zero.output_filename) as zim:
+            self.assertEqual(zim.tobytes(), src_bytes)
+
+        # 3. Preset-specific options measurably change output (monochrome red vs blue channel filter)
+        self.pipeline.select_version("look.png", "original")
+        rec_mono_red = self.pipeline.process_file(
+            "look.png",
+            "presets",
+            {"preset_id": "monochrome", "preset_intensity": 100, "preset_options": {"contrast": 0, "channel_filter": "red"}},
+        )
+        self.pipeline.select_version("look.png", "original")
+        rec_mono_blue = self.pipeline.process_file(
+            "look.png",
+            "presets",
+            {"preset_id": "monochrome", "preset_intensity": 100, "preset_options": {"contrast": 0, "channel_filter": "blue"}},
+        )
+        with Image.open(self.ws / "output" / "look" / rec_mono_red.output_filename) as m_red, Image.open(
+            self.ws / "output" / "look" / rec_mono_blue.output_filename
+        ) as m_blue:
+            # Pure red patch (17, 15) should be brighter under red filter; pure blue patch (22, 15) brighter under blue filter
+            self.assertGreater(m_red.getpixel((17, 15))[0], m_blue.getpixel((17, 15))[0])
+            self.assertGreater(m_blue.getpixel((22, 15))[0], m_red.getpixel((22, 15))[0])
+
+        # 4. Deterministic grain repeatability for old_photo
+        self.pipeline.select_version("look.png", "original")
+        rec_old_a = self.pipeline.process_file(
+            "look.png",
+            "presets",
+            {"preset_id": "old_photo", "preset_intensity": 100, "preset_options": {"grain": 90, "vignette": 50, "yellowing": 60}},
+        )
+        self.pipeline.select_version("look.png", "original")
+        rec_old_b = self.pipeline.process_file(
+            "look.png",
+            "presets",
+            {"preset_id": "old_photo", "preset_intensity": 100, "preset_options": {"grain": 90, "vignette": 50, "yellowing": 60}},
+        )
+        with Image.open(self.ws / "output" / "look" / rec_old_a.output_filename) as oa, Image.open(
+            self.ws / "output" / "look" / rec_old_b.output_filename
+        ) as ob:
+            self.assertEqual(oa.tobytes(), ob.tobytes())
+
+        # 5. Validation errors for unknown preset_id, invalid options, or out-of-range intensity
+        for bad_preset in [
+            {},
+            {"preset_id": "unknown_filter"},
+            {"preset_id": "sepia", "preset_intensity": 120},
+            {"preset_id": "sepia", "preset_intensity": -1},
+            {"preset_id": "noir", "preset_options": {"warmth": 50}},
+            {"preset_id": "monochrome", "preset_options": {"channel_filter": "purple"}},
+            {"preset_id": "monochrome", "preset_options": {"contrast": 95}},
+        ]:
+            with self.assertRaises(PipelineError):
+                self.pipeline.process_file("look.png", "presets", bad_preset)
+
+    def test_sequential_preset_stacking_undo_and_worker_rpc(self) -> None:
+        self.pipeline.save_uploaded_file("stack.png", self._make_textured_rgba_png(28, 24))
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+
+        worker.dispatch(_FakeFrame("studio.list_files", b"", correlation_id=1))
+        list_meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertIn("color_correction", list_meta["tool_supported_formats"])
+        self.assertIn("presets", list_meta["tool_supported_formats"])
+
+        # Step 1 via worker RPC: color_correction -> v001
+        cc_payload = pack_msgpack(
+            {
+                "filenames": ["stack.png"],
+                "tool": "color_correction",
+                "params": {"brightness": 15, "red": 25, "sharpness": 30},
+                "output_format": "auto",
+                "job_id": "job-cc-1",
+            }
+        )
+        worker.handle_process(1, 301, cc_payload, async_exec=False)
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+        meta1, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(meta1["processed_files"][0]["active_version_id"], "v001")
+
+        # Step 2 via worker RPC: preset 'sepia' stacked over v001 -> v002
+        p1_payload = pack_msgpack(
+            {
+                "filenames": ["stack.png"],
+                "tool": "presets",
+                "params": {
+                    "preset_id": "sepia",
+                    "preset_intensity": 90,
+                    "preset_options": {"warmth": 70, "fade": 20},
+                },
+                "output_format": "auto",
+                "job_id": "job-preset-1",
+            }
+        )
+        worker.handle_process(1, 302, p1_payload, async_exec=False)
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+        meta2, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(meta2["processed_files"][0]["active_version_id"], "v002")
+
+        # Step 3: second preset 'noir' stacked over v002 -> v003 (without returning to original)
+        p2_payload = pack_msgpack(
+            {
+                "filenames": ["stack.png"],
+                "tool": "presets",
+                "params": {
+                    "preset_id": "noir",
+                    "preset_intensity": 75,
+                    "preset_options": {"shadow_depth": 50, "vignette": 60},
+                },
+                "output_format": "auto",
+                "job_id": "job-preset-2",
+            }
+        )
+        worker.handle_process(1, 303, p2_payload, async_exec=False)
+        meta3, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(meta3["processed_files"][0]["active_version_id"], "v003")
+
+        # Undo reverts v003 -> v002 cleanly
+        undo_res = self.pipeline.undo_last_action()
+        self.assertEqual(undo_res["undone_tool"], "presets")
+        self.assertEqual(self.pipeline.list_files()[0].active_version_id, "v002")
+        self.assertFalse((self.ws / "output" / "stack" / "stack-v003.png").exists())
+        self.assertTrue((self.ws / "output" / "stack" / "stack-v002.png").exists())
 
 
 if __name__ == "__main__":
