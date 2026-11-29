@@ -30,6 +30,15 @@ import {
   resolveViewfinderImageState,
   StudioController,
 } from '/tmp/ai-photo-studio-test/studio-controller.js';
+import {
+  applyColorCorrectionToBuffer,
+  applyPresetToBuffer,
+  COLOR_SLIDER_DEFS,
+  createDefaultColorAdjustments,
+  createDefaultPresetOptions,
+  CURATED_PRESETS,
+  renderLivePreviewImageData,
+} from '/tmp/ai-photo-studio-test/color-engine.js';
 
 function encodeEnvelope(meta, binary = new Uint8Array()) {
   const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
@@ -167,6 +176,8 @@ class MockStudioClient {
       convert: [...allFmts],
       magic_eraser: [...allFmts],
       watermark_remover: [...allFmts],
+      color_correction: [...allFmts],
+      presets: [...allFmts],
     };
   }
 
@@ -1739,4 +1750,228 @@ test('magic_eraser blocks without active non-empty mask and both new tools trans
 
   ctrl.dispose();
 });
+
+test('color-engine applies all 10 color adjustments and all 14 curated presets with alpha preservation and intensity=0 identity', () => {
+  assert.equal(COLOR_SLIDER_DEFS.length, 10);
+  assert.equal(CURATED_PRESETS.length, 14);
+
+  const w = 12;
+  const h = 10;
+  const src = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const o = (y * w + x) * 4;
+      src[o] = (x * 21 + 20) % 255;
+      src[o + 1] = (y * 23 + 35) % 255;
+      src[o + 2] = ((x + y) * 14 + 50) % 255;
+      // Mix alpha values: 0 at (0,0), 128 at (1,0), 255 elsewhere
+      src[o + 3] = x === 0 && y === 0 ? 0 : x === 1 && y === 0 ? 128 : 255;
+    }
+  }
+  // Sharp vertical contrast edge in middle
+  for (let y = 3; y < 7; y += 1) {
+    for (let x = 4; x < 8; x += 1) {
+      const o = (y * w + x) * 4;
+      src[o] = x < 6 ? 220 : 25;
+      src[o + 1] = x < 6 ? 40 : 90;
+      src[o + 2] = x < 6 ? 40 : 230;
+    }
+  }
+
+  // 1. Neutral all-0 color adjustment produces byte-identical copy
+  const dst = new Uint8ClampedArray(src.length);
+  const neutral = createDefaultColorAdjustments();
+  applyColorCorrectionToBuffer(src, dst, w, h, neutral, 1);
+  assert.deepEqual(Array.from(dst), Array.from(src));
+
+  // 2. Active color adjustment mutates RGB cleanly and preserves alpha bytes
+  const graded = {
+    ...neutral,
+    brightness: 25,
+    contrast: 30,
+    saturation: 20,
+    red: 30,
+    sharpness: 65,
+  };
+  applyColorCorrectionToBuffer(src, dst, w, h, graded, 0.5);
+  assert.equal(dst[3], 0);
+  assert.equal(dst[7], 128);
+  assert.equal(dst[11], 255);
+  assert.notDeepEqual(Array.from(dst), Array.from(src));
+
+  // 3. All 14 presets execute cleanly, preserve alpha, and respect intensity=0 identity
+  for (const preset of CURATED_PRESETS) {
+    const zeroOut = new Uint8ClampedArray(src.length);
+    applyPresetToBuffer(src, zeroOut, w, h, preset.id, 0, createDefaultPresetOptions(preset.id), 1);
+    assert.deepEqual(Array.from(zeroOut), Array.from(src), `${preset.id} intensity=0 must match source`);
+
+    const activeOut = new Uint8ClampedArray(src.length);
+    applyPresetToBuffer(src, activeOut, w, h, preset.id, 90, createDefaultPresetOptions(preset.id), 1);
+    assert.equal(activeOut[3], 0, `${preset.id} alpha=0 preserved`);
+    assert.equal(activeOut[7], 128, `${preset.id} alpha=128 preserved`);
+    assert.equal(activeOut[11], 255, `${preset.id} alpha=255 preserved`);
+  }
+
+  // 4. Deterministic grain repeatability on old_photo
+  const oldA = new Uint8ClampedArray(src.length);
+  const oldB = new Uint8ClampedArray(src.length);
+  applyPresetToBuffer(src, oldA, w, h, 'old_photo', 100, { grain: 85, vignette: 50, yellowing: 60 }, 1);
+  applyPresetToBuffer(src, oldB, w, h, 'old_photo', 100, { grain: 85, vignette: 50, yellowing: 60 }, 1);
+  assert.deepEqual(Array.from(oldA), Array.from(oldB));
+
+  // 5. Monochrome channel_filter changes red vs blue brightness via renderLivePreviewImageData
+  const monoRed = new Uint8ClampedArray(src.length);
+  const monoBlue = new Uint8ClampedArray(src.length);
+  renderLivePreviewImageData(
+    { width: w, height: h, data: src },
+    { width: w, height: h, data: monoRed },
+    { mode: 'presets', presetId: 'monochrome', intensity: 100, options: { contrast: 0, channel_filter: 'red' } }
+  );
+  renderLivePreviewImageData(
+    { width: w, height: h, data: src },
+    { width: w, height: h, data: monoBlue },
+    { mode: 'presets', presetId: 'monochrome', intensity: 100, options: { contrast: 0, channel_filter: 'blue' } }
+  );
+  const redPix = (4 * w + 4) * 4;
+  const bluePix = (4 * w + 7) * 4;
+  assert.ok(monoRed[redPix] > monoBlue[redPix]);
+  assert.ok(monoBlue[bluePix] > monoRed[bluePix]);
+});
+
+test('StudioController color_correction blocks neutral Apply, allows live drag without RPC, commits once on Apply, and resets sliders', async () => {
+  const client = new MockStudioClient([
+    makeFileEntry('portrait.png', false),
+    makeFileEntry('street.png', false),
+  ]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  ctrl.setTool('color_correction');
+  assert.equal(ctrl.hasColorAdjustments(), false);
+  assert.equal(ctrl.canApplyColorCorrection, false);
+  assert.equal(ctrl.canProcessCurrent, false);
+  assert.equal(ctrl.shouldRenderLivePreview(), false);
+
+  await assert.rejects(() => ctrl.processCurrent(), /Змініть принаймні один параметр корекції кольору/);
+
+  // Simulate dragging multiple sliders rapidly: zero studio.process RPCs fired
+  client.calls.length = 0;
+  ctrl.setColorAdjustment('brightness', 18);
+  ctrl.setColorAdjustment('contrast', 24);
+  ctrl.setColorAdjustment('red', 12);
+  ctrl.setColorAdjustment('sharpness', 45);
+  assert.equal(ctrl.hasColorAdjustments(), true);
+  assert.equal(ctrl.canApplyColorCorrection, true);
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.equal(ctrl.shouldRenderLivePreview(), true);
+  assert.equal(client.calls.filter((c) => c.opcode === 'studio.process').length, 0);
+
+  // Batch Select All respects color adjustments readiness too
+  ctrl.cycleSelectionMode();
+  ctrl.cycleSelectionMode(); // Select All
+  assert.equal(ctrl.canProcessAll, true);
+  assert.equal(ctrl.shouldRenderLivePreview(), false); // disabled during 2+ cascade
+  ctrl.cycleSelectionMode(); // Reset selection
+  assert.equal(ctrl.shouldRenderLivePreview(), true);
+
+  // Explicit Reset zeroes sliders without committing version
+  ctrl.resetColorCorrection();
+  assert.equal(ctrl.hasColorAdjustments(), false);
+  assert.equal(ctrl.canApplyColorCorrection, false);
+  assert.equal(ctrl.canProcessCurrent, false);
+
+  // Adjust again and click Apply -> single version committed + sliders auto-reset to 0
+  ctrl.setColorAdjustment('temperature', 30);
+  ctrl.setColorAdjustment('vibrance', 40);
+  await ctrl.processCurrent();
+
+  const procCalls = client.calls.filter((c) => c.opcode === 'studio.process');
+  assert.equal(procCalls.length, 1);
+  assert.equal(procCalls[0].meta.tool, 'color_correction');
+  assert.equal(procCalls[0].meta.params.temperature, 30);
+  assert.equal(procCalls[0].meta.params.vibrance, 40);
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+  assert.equal(ctrl.hasColorAdjustments(), false);
+  assert.equal(ctrl.shouldRenderLivePreview(), false);
+
+  ctrl.dispose();
+});
+
+test('StudioController presets isolate specific options per preset, toggle live preview cleanly, reset preview after Apply, and stack versions sequentially', async () => {
+  const client = new MockStudioClient([makeFileEntry('scene.png', false)]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  ctrl.setTool('presets');
+  assert.equal(ctrl.selectedPresetId, null);
+  assert.equal(ctrl.canApplyPreset, false);
+  assert.equal(ctrl.canProcessCurrent, false);
+  assert.equal(ctrl.shouldRenderLivePreview(), false);
+  assert.deepEqual(ctrl.getSelectedPresetOptions(), {});
+
+  await assert.rejects(() => ctrl.processCurrent(), /Оберіть пресет/);
+
+  // 1. Select sepia -> preview auto-activates, options contain ONLY sepia keys
+  ctrl.selectPreset('sepia');
+  assert.equal(ctrl.presetPreviewActive, true);
+  assert.equal(ctrl.canApplyPreset, true);
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.equal(ctrl.shouldRenderLivePreview(), true);
+  ctrl.setPresetOption('warmth', 80);
+  assert.deepEqual(Object.keys(ctrl.getSelectedPresetOptions()).sort(), ['fade', 'warmth']);
+  assert.equal(ctrl.getSelectedPresetOptions().warmth, 80);
+
+  // 2. Switch to monochrome -> options strictly isolated (no warmth/fade leaked)
+  ctrl.selectPreset('monochrome');
+  assert.deepEqual(Object.keys(ctrl.getSelectedPresetOptions()).sort(), ['channel_filter', 'contrast']);
+  ctrl.setPresetOption('channel_filter', 'red');
+
+  // Switch back to sepia -> previously customized sepia options remain intact
+  ctrl.selectPreset('sepia');
+  assert.equal(ctrl.getSelectedPresetOptions().warmth, 80);
+  assert.deepEqual(Object.keys(ctrl.buildProcessParams().preset_options).sort(), ['fade', 'warmth']);
+
+  // 3. Apply sepia -> creates v001 and turns off presetPreviewActive to prevent double preview
+  await ctrl.processCurrent();
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+  assert.equal(ctrl.presetPreviewActive, false);
+  assert.equal(ctrl.shouldRenderLivePreview(), false);
+
+  // 4. togglePresetPreview manually turns preview back on/off; changing intensity auto-enables preview
+  ctrl.togglePresetPreview();
+  assert.equal(ctrl.presetPreviewActive, true);
+  assert.equal(ctrl.shouldRenderLivePreview(), true);
+  ctrl.togglePresetPreview();
+  assert.equal(ctrl.presetPreviewActive, false);
+
+  ctrl.setPresetIntensity(0);
+  assert.equal(ctrl.presetPreviewActive, true);
+  assert.equal(ctrl.shouldRenderLivePreview(), false); // intensity 0 renders no overlay diff
+  ctrl.setPresetIntensity(75);
+  assert.equal(ctrl.shouldRenderLivePreview(), true);
+
+  // 5. Select noir and Apply sequentially over v001 -> creates v002
+  ctrl.selectPreset('noir');
+  ctrl.setPresetOption('vignette', 70);
+  const noirParams = ctrl.buildProcessParams();
+  assert.equal(noirParams.preset_id, 'noir');
+  assert.equal(noirParams.preset_intensity, 75);
+  assert.deepEqual(Object.keys(noirParams.preset_options).sort(), ['shadow_depth', 'vignette']);
+
+  await ctrl.processCurrent();
+  assert.equal(ctrl.activeFile?.active_version_id, 'v002');
+  assert.equal(ctrl.activeFile?.versions.length, 3); // original, v001, v002
+  assert.equal(ctrl.presetPreviewActive, false);
+
+  ctrl.dispose();
+});
+
 

@@ -5,6 +5,17 @@ import {
   sliceToUint8Array,
   uint8ArrayToBlob,
 } from './codec.js';
+import {
+  clampColorAdjustment,
+  createDefaultColorAdjustments,
+  createDefaultPresetOptions,
+  getPresetDefinition,
+  hasAnyColorAdjustments,
+  normalizePresetOptions,
+  type ColorCorrectionAdjustments,
+  type ColorCorrectionKey,
+  type PresetId,
+} from './color-engine.js';
 import type {
   JetPackOpcodeMap,
   StudioDeleteVersionResult,
@@ -32,7 +43,9 @@ export type StudioTool =
   | 'crop'
   | 'resize'
   | 'magic_eraser'
-  | 'watermark_remover';
+  | 'watermark_remover'
+  | 'color_correction'
+  | 'presets';
 
 export type SecondaryPanelTab = 'file_type' | 'loupe' | 'mask';
 export type LoupeMagnification = 2 | 4 | 8;
@@ -903,6 +916,12 @@ export class StudioController {
   public resizeWidth: string = '1024';
   public resizeHeight: string = '';
 
+  public colorAdjustments: ColorCorrectionAdjustments = createDefaultColorAdjustments();
+  public selectedPresetId: PresetId | null = null;
+  public presetIntensity: number = 100;
+  public presetOptionsById: Partial<Record<PresetId, Record<string, number | string>>> = {};
+  public presetPreviewActive: boolean = false;
+
   public activeSecondaryTab: SecondaryPanelTab = 'file_type';
   public outputFormat: StudioOutputFormat = 'auto';
 
@@ -1149,12 +1168,38 @@ export class StudioController {
     return { status: 'none', enabled, hasContent };
   }
 
+  public hasColorAdjustments(): boolean {
+    return hasAnyColorAdjustments(this.colorAdjustments);
+  }
+
+  public get canApplyColorCorrection(): boolean {
+    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (this.getUnsupportedToolFormatInfo('color_correction', this.activeFile) !== null) {
+      return false;
+    }
+    return this.hasColorAdjustments();
+  }
+
+  public get canApplyPreset(): boolean {
+    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (this.getUnsupportedToolFormatInfo('presets', this.activeFile) !== null) {
+      return false;
+    }
+    return this.selectedPresetId !== null;
+  }
+
   public get canProcessCurrent(): boolean {
     if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
     if (this.getUnsupportedToolFormatInfo(this.tool, this.activeFile) !== null) {
       return false;
     }
     if (this.tool === 'magic_eraser' && !this.isMaskActiveAndNonEmpty(this.activeFile.filename)) {
+      return false;
+    }
+    if (this.tool === 'color_correction' && !this.hasColorAdjustments()) {
+      return false;
+    }
+    if (this.tool === 'presets' && !this.selectedPresetId) {
       return false;
     }
     return true;
@@ -1167,6 +1212,12 @@ export class StudioController {
       this.selectionMode !== 'selecting' ||
       this.selectedOrder.length === 0
     ) {
+      return false;
+    }
+    if (this.tool === 'color_correction' && !this.hasColorAdjustments()) {
+      return false;
+    }
+    if (this.tool === 'presets' && !this.selectedPresetId) {
       return false;
     }
     const selected = this.selectedFiles;
@@ -2118,6 +2169,115 @@ export class StudioController {
     this.notify();
   }
 
+  // --- Color Correction Tool Controls ---
+
+  public setColorAdjustment(key: ColorCorrectionKey, value: number): void {
+    const next = clampColorAdjustment(key, value);
+    if (this.colorAdjustments[key] === next) return;
+    this.colorAdjustments = {
+      ...this.colorAdjustments,
+      [key]: next,
+    };
+    this.notify();
+  }
+
+  public resetColorCorrection(): void {
+    if (!this.hasColorAdjustments()) return;
+    this.colorAdjustments = createDefaultColorAdjustments();
+    this.notify();
+  }
+
+  // --- Curated Presets Tool Controls ---
+
+  public selectPreset(presetId: PresetId): void {
+    if (!getPresetDefinition(presetId)) return;
+    this.selectedPresetId = presetId;
+    if (!this.presetOptionsById[presetId]) {
+      this.presetOptionsById = {
+        ...this.presetOptionsById,
+        [presetId]: createDefaultPresetOptions(presetId),
+      };
+    }
+    this.presetPreviewActive = true;
+    this.notify();
+  }
+
+  public setPresetIntensity(value: number): void {
+    const clamped = Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : 100;
+    const prevPreview = this.presetPreviewActive;
+    const nextPreview = this.selectedPresetId ? true : prevPreview;
+    if (this.presetIntensity === clamped && prevPreview === nextPreview) return;
+    this.presetIntensity = clamped;
+    this.presetPreviewActive = nextPreview;
+    this.notify();
+  }
+
+  public setPresetOption(key: string, value: number | string): void {
+    const targetId = this.selectedPresetId;
+    if (!targetId) return;
+    const current = this.presetOptionsById[targetId] ?? createDefaultPresetOptions(targetId);
+    const normalized = normalizePresetOptions(targetId, {
+      ...current,
+      [key]: value,
+    });
+    this.presetOptionsById = {
+      ...this.presetOptionsById,
+      [targetId]: normalized,
+    };
+    this.presetPreviewActive = true;
+    this.notify();
+  }
+
+  public resetPresetOptions(presetId: PresetId | null = this.selectedPresetId): void {
+    if (!presetId) return;
+    this.presetIntensity = 100;
+    this.presetOptionsById = {
+      ...this.presetOptionsById,
+      [presetId]: createDefaultPresetOptions(presetId),
+    };
+    if (this.selectedPresetId === presetId) {
+      this.presetPreviewActive = true;
+    }
+    this.notify();
+  }
+
+  public getSelectedPresetOptions(): Record<string, number | string> {
+    if (!this.selectedPresetId) return {};
+    return {
+      ...normalizePresetOptions(
+        this.selectedPresetId,
+        this.presetOptionsById[this.selectedPresetId]
+      ),
+    };
+  }
+
+  public setPresetPreviewActive(active: boolean): void {
+    const next = this.selectedPresetId ? Boolean(active) : false;
+    if (this.presetPreviewActive === next) return;
+    this.presetPreviewActive = next;
+    this.notify();
+  }
+
+  public togglePresetPreview(): void {
+    if (!this.selectedPresetId) return;
+    this.presetPreviewActive = !this.presetPreviewActive;
+    this.notify();
+  }
+
+  public shouldRenderLivePreview(): boolean {
+    if (!this.activeFile) return false;
+    if (this.selectionMode === 'selecting' && this.selectedFiles.length >= 2) {
+      return false;
+    }
+    if (this.tool === 'color_correction') {
+      return this.hasColorAdjustments();
+    }
+    if (this.tool === 'presets') {
+      return this.selectedPresetId !== null && this.presetPreviewActive && this.presetIntensity > 0;
+    }
+    return false;
+  }
+
   public buildProcessParams(forBatch = false): StudioProcessParams {
     switch (this.tool) {
       case 'upscale':
@@ -2208,6 +2368,29 @@ export class StudioController {
           crop_y: null,
           crop_w: null,
           crop_h: null,
+        };
+      }
+      case 'color_correction':
+        return {
+          brightness: this.colorAdjustments.brightness,
+          contrast: this.colorAdjustments.contrast,
+          saturation: this.colorAdjustments.saturation,
+          vibrance: this.colorAdjustments.vibrance,
+          temperature: this.colorAdjustments.temperature,
+          tint: this.colorAdjustments.tint,
+          red: this.colorAdjustments.red,
+          green: this.colorAdjustments.green,
+          blue: this.colorAdjustments.blue,
+          sharpness: this.colorAdjustments.sharpness,
+        };
+      case 'presets': {
+        if (!this.selectedPresetId) {
+          return {};
+        }
+        return {
+          preset_id: this.selectedPresetId,
+          preset_intensity: this.presetIntensity,
+          preset_options: this.getSelectedPresetOptions(),
         };
       }
       case 'magic_eraser':
@@ -2499,6 +2682,12 @@ export class StudioController {
     if (filenames.length === 0) return;
 
     const toolToRun: StudioProcessMeta['tool'] = toolOverride ?? this.tool;
+    if (toolToRun === 'color_correction' && !this.hasColorAdjustments()) {
+      throw new Error('Змініть принаймні один параметр корекції кольору перед застосуванням.');
+    }
+    if (toolToRun === 'presets' && !this.selectedPresetId) {
+      throw new Error('Оберіть пресет перед застосуванням.');
+    }
     const baseParams = toolOverride === 'convert' ? {} : this.buildProcessParams(forBatch);
     const jobId = `job-${Date.now()}`;
 
@@ -2594,6 +2783,11 @@ export class StudioController {
       }
       if (typeof latestTotalVersions === 'number') {
         this.totalOutputVersions = latestTotalVersions;
+      }
+      if (toolToRun === 'color_correction') {
+        this.colorAdjustments = createDefaultColorAdjustments();
+      } else if (toolToRun === 'presets') {
+        this.presetPreviewActive = false;
       }
       await this.refreshFiles(true);
       if (this.activeFilename) {

@@ -99,7 +99,7 @@ export interface StudioOpenFolderResult {
 
 export interface StudioProcessMeta {
   filenames: string[];
-  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert" | "magic_eraser" | "watermark_remover";
+  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert" | "magic_eraser" | "watermark_remover" | "color_correction" | "presets";
   params?: StudioProcessParams | null;
   output_format?: "auto" | "png" | "jpg" | "webp" | "avif" | "tiff" | "gif" | "ico" | "bmp" | "heic" | "heif";
   job_id?: string | null;
@@ -121,6 +121,19 @@ export interface StudioProcessParams {
   crop_y?: number | null;
   crop_w?: number | null;
   crop_h?: number | null;
+  brightness?: number | null;
+  contrast?: number | null;
+  saturation?: number | null;
+  vibrance?: number | null;
+  temperature?: number | null;
+  tint?: number | null;
+  red?: number | null;
+  green?: number | null;
+  blue?: number | null;
+  sharpness?: number | null;
+  preset_id?: string | null;
+  preset_intensity?: number | null;
+  preset_options?: Record<string, unknown> | null;
 }
 
 export interface StudioProcessProgress {

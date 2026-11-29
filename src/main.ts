@@ -25,6 +25,14 @@ import {
   type StudioTool,
   type ZoomFocalAnchor,
 } from './studio-controller';
+import {
+  COLOR_SLIDER_DEFS,
+  CURATED_PRESETS,
+  getPresetDefinition,
+  renderLivePreviewImageData,
+  type ColorCorrectionKey,
+  type PresetId,
+} from './color-engine';
 import { connectStudioClient } from './wire';
 
 function escapeHtml(raw: string): string {
@@ -241,6 +249,7 @@ function bootstrapStudioApp(): void {
   const tabBadgeLoupe = document.getElementById('tab-badge-loupe')!;
   const tabBadgeMask = document.getElementById('tab-badge-mask')!;
 
+  const studioToolbar = document.getElementById('studio-toolbar')!;
   const toolButtons = document.getElementById('tool-buttons')!;
   const toolOptionsEl = document.getElementById('tool-options')!;
   const fileTypeGroup = document.getElementById('file-type-group')!;
@@ -325,6 +334,12 @@ function bootstrapStudioApp(): void {
   let spaceKeyDown = false;
   let cachedMaskRenderKey = '';
   let cachedMaskImageData: ImageData | null = null;
+  let cachedLiveSourceKey = '';
+  let cachedLiveSourceData: ImageData | null = null;
+  let cachedLiveDestData: ImageData | null = null;
+  let cachedLivePreviewScale = 1;
+  let livePreviewRafId: number | null = null;
+  let lastAppliedLiveRenderSig = '';
 
   const closeFileInfoPopover = (): void => {
     fileInfoPopover.hidden = true;
@@ -539,6 +554,7 @@ function bootstrapStudioApp(): void {
       controller.upscaleScale,
       controller.accelerator,
       controller.removeBgMode,
+      controller.tool === 'presets' ? controller.selectedPresetId ?? 'none' : '',
       controller.tool === 'magic_eraser' || controller.tool === 'watermark_remover'
         ? `${maskGuidance.status}:${maskGuidance.enabled}:${maskGuidance.hasContent}:${active?.filename ?? ''}`
         : '',
@@ -546,6 +562,108 @@ function bootstrapStudioApp(): void {
         ? `${srcHint}:${active?.active_version_id ?? ''}`
         : '',
     ].join('|');
+
+    const formatSignedVal = (val: number): string => (val > 0 ? `+${val}` : String(val));
+
+    const syncColorCorrectionControls = (): void => {
+      const hasAny = controller.hasColorAdjustments();
+      COLOR_SLIDER_DEFS.forEach((def) => {
+        const val = controller.colorAdjustments[def.key];
+        const slider = toolOptionsEl.querySelector<HTMLInputElement>(
+          `[data-color-slider="${def.key}"]`
+        );
+        const readout = toolOptionsEl.querySelector<HTMLElement>(
+          `[data-color-readout="${def.key}"]`
+        );
+        const card = slider?.closest<HTMLElement>('.color-slider-card') ?? null;
+        if (slider && document.activeElement !== slider && Number(slider.value) !== val) {
+          slider.value = String(val);
+        }
+        if (readout) {
+          readout.textContent = def.min < 0 ? formatSignedVal(val) : String(val);
+        }
+        card?.classList.toggle('is-modified', Math.abs(val) > 1e-6);
+      });
+      const btnReset = document.getElementById('btn-color-reset') as HTMLButtonElement | null;
+      const btnApply = document.getElementById('btn-color-apply') as HTMLButtonElement | null;
+      if (btnReset) {
+        btnReset.disabled = !hasAny || controller.isBusy;
+      }
+      if (btnApply) {
+        btnApply.disabled = !controller.canApplyColorCorrection;
+      }
+    };
+
+    const syncPresetControls = (): void => {
+      const selectedDef = getPresetDefinition(controller.selectedPresetId);
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
+        const isAct = btn.dataset.presetId === controller.selectedPresetId;
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      });
+
+      const intensitySlider = document.getElementById(
+        'input-preset-intensity'
+      ) as HTMLInputElement | null;
+      const intensityVal = document.getElementById('preset-intensity-val');
+      if (
+        intensitySlider &&
+        document.activeElement !== intensitySlider &&
+        Number(intensitySlider.value) !== controller.presetIntensity
+      ) {
+        intensitySlider.value = String(controller.presetIntensity);
+      }
+      if (intensityVal) {
+        intensityVal.textContent = `${controller.presetIntensity}%`;
+      }
+
+      if (selectedDef) {
+        const opts = controller.getSelectedPresetOptions();
+        for (const opt of selectedDef.options) {
+          const val = opts[opt.key] ?? opt.defaultValue;
+          if (opt.kind === 'range') {
+            const slider = toolOptionsEl.querySelector<HTMLInputElement>(
+              `[data-preset-opt-range="${opt.key}"]`
+            );
+            const readout = toolOptionsEl.querySelector<HTMLElement>(
+              `[data-preset-opt-val="${opt.key}"]`
+            );
+            if (slider && document.activeElement !== slider && Number(slider.value) !== Number(val)) {
+              slider.value = String(val);
+            }
+            if (readout) {
+              readout.textContent = String(val);
+            }
+          } else {
+            toolOptionsEl
+              .querySelectorAll<HTMLButtonElement>(`[data-preset-opt-enum="${opt.key}"]`)
+              .forEach((btn) => {
+                const isAct = btn.dataset.presetOptVal === String(val);
+                btn.classList.toggle('active', isAct);
+                btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+              });
+          }
+        }
+      }
+
+      const btnPreview = document.getElementById('btn-preset-preview') as HTMLButtonElement | null;
+      const btnReset = document.getElementById('btn-preset-reset') as HTMLButtonElement | null;
+      const btnApply = document.getElementById('btn-preset-apply') as HTMLButtonElement | null;
+      if (btnPreview) {
+        btnPreview.disabled = !controller.selectedPresetId || controller.isBusy;
+        btnPreview.classList.toggle('active', Boolean(controller.selectedPresetId && controller.presetPreviewActive));
+        btnPreview.setAttribute(
+          'aria-pressed',
+          controller.selectedPresetId && controller.presetPreviewActive ? 'true' : 'false'
+        );
+      }
+      if (btnReset) {
+        btnReset.disabled = !controller.selectedPresetId || controller.isBusy;
+      }
+      if (btnApply) {
+        btnApply.disabled = !controller.canApplyPreset;
+      }
+    };
 
     const syncCropControls = (): void => {
       const wInput = document.getElementById('input-crop-w') as HTMLInputElement | null;
@@ -603,6 +721,10 @@ function bootstrapStudioApp(): void {
           syncCropControls();
         } else if (controller.tool === 'resize') {
           syncResizeControls();
+        } else if (controller.tool === 'color_correction') {
+          syncColorCorrectionControls();
+        } else if (controller.tool === 'presets') {
+          syncPresetControls();
         }
       }
       return;
@@ -883,6 +1005,265 @@ function bootstrapStudioApp(): void {
         </div>
       `;
       bindQuickMaskBtn();
+      return;
+    }
+
+    if (controller.tool === 'color_correction') {
+      const hasAny = controller.hasColorAdjustments();
+      const slidersHtml = COLOR_SLIDER_DEFS.map((def) => {
+        const val = controller.colorAdjustments[def.key];
+        const modified = Math.abs(val) > 1e-6;
+        const readout = def.min < 0 ? formatSignedVal(val) : String(val);
+        return `
+          <label class="color-slider-card ${modified ? 'is-modified' : ''}" title="${escapeHtml(def.ukLabel)} (${escapeHtml(def.label)})">
+            <span class="color-slider-top">
+              <span class="color-slider-label">${escapeHtml(def.label)}</span>
+              <span class="color-slider-val" data-color-readout="${escapeHtml(def.key)}">${escapeHtml(readout)}</span>
+            </span>
+            <input
+              class="color-slider-input"
+              type="range"
+              min="${def.min}"
+              max="${def.max}"
+              step="${def.step}"
+              value="${val}"
+              data-color-slider="${escapeHtml(def.key)}"
+              aria-label="${escapeHtml(def.label)} (${escapeHtml(def.ukLabel)})"
+            />
+          </label>
+        `;
+      }).join('');
+
+      toolOptionsEl.innerHTML = `
+        <div class="color-correction-panel">
+          <div class="color-panel-header">
+            <div class="color-panel-meta">
+              <span class="field-label">Color Correction</span>
+              <span class="muted-meta">Живе прев’ю на льоту · Apply створює нову версію</span>
+            </div>
+            <div class="color-panel-actions">
+              <button id="btn-color-reset" type="button" class="btn btn-ghost btn-toolbar-action" ${!hasAny || controller.isBusy ? 'disabled' : ''} title="Скинути всі повзунки корекції у 0">
+                Reset
+              </button>
+              <button id="btn-color-apply" type="button" class="btn btn-process-primary btn-toolbar-action" ${!controller.canApplyColorCorrection ? 'disabled' : ''} title="Зафіксувати поточну корекцію кольору як нову версію">
+                Apply
+              </button>
+            </div>
+          </div>
+          <div class="color-sliders-grid">
+            ${slidersHtml}
+          </div>
+        </div>
+      `;
+
+      toolOptionsEl.querySelectorAll<HTMLInputElement>('[data-color-slider]').forEach((inputEl) => {
+        inputEl.addEventListener('input', () => {
+          const key = inputEl.dataset.colorSlider as ColorCorrectionKey | undefined;
+          if (key) {
+            controller.setColorAdjustment(key, Number(inputEl.value));
+          }
+        });
+      });
+
+      document.getElementById('btn-color-reset')?.addEventListener('click', () => {
+        controller.resetColorCorrection();
+      });
+
+      document.getElementById('btn-color-apply')?.addEventListener('click', async () => {
+        try {
+          await controller.processCurrent();
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      return;
+    }
+
+    if (controller.tool === 'presets') {
+      const selectedDef = getPresetDefinition(controller.selectedPresetId);
+      const chipsHtml = CURATED_PRESETS.map((preset) => {
+        const isAct = controller.selectedPresetId === preset.id;
+        const [c1, c2, c3] = preset.swatchColors;
+        return `
+          <button
+            type="button"
+            class="preset-chip ${isAct ? 'active' : ''}"
+            data-preset-id="${escapeHtml(preset.id)}"
+            title="${escapeHtml(preset.name)} — ${escapeHtml(preset.description)}"
+            aria-pressed="${isAct ? 'true' : 'false'}"
+          >
+            <span class="preset-swatch" style="background:linear-gradient(135deg, ${escapeHtml(c1)} 0%, ${escapeHtml(c2)} 55%, ${escapeHtml(c3)} 100%);"></span>
+            <span>${escapeHtml(preset.name)}</span>
+          </button>
+        `;
+      }).join('');
+
+      let specificOptionsHtml = '<span class="muted-meta">Оберіть пресет вище, щоб налаштувати інтенсивність та його опції</span>';
+      if (selectedDef) {
+        const currentOpts = controller.getSelectedPresetOptions();
+        specificOptionsHtml = selectedDef.options
+          .map((opt) => {
+            const val = currentOpts[opt.key] ?? opt.defaultValue;
+            if (opt.kind === 'range') {
+              return `
+                <label class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
+                  <span class="field-label">${escapeHtml(opt.label)}</span>
+                  <input
+                    type="range"
+                    min="${opt.min}"
+                    max="${opt.max}"
+                    step="${opt.step}"
+                    value="${Number(val)}"
+                    data-preset-opt-range="${escapeHtml(opt.key)}"
+                    aria-label="${escapeHtml(opt.label)}"
+                  />
+                  <span class="badge badge-subtle preset-opt-val" data-preset-opt-val="${escapeHtml(opt.key)}">${escapeHtml(String(val))}</span>
+                </label>
+              `;
+            }
+            const choicesHtml = opt.choices
+              .map((ch) => {
+                const isCh = String(val) === ch.value;
+                return `
+                  <button
+                    type="button"
+                    class="seg-btn ${isCh ? 'active' : ''}"
+                    data-preset-opt-enum="${escapeHtml(opt.key)}"
+                    data-preset-opt-val="${escapeHtml(ch.value)}"
+                    aria-pressed="${isCh ? 'true' : 'false'}"
+                  >${escapeHtml(ch.label)}</button>
+                `;
+              })
+              .join('');
+            return `
+              <div class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
+                <span class="field-label">${escapeHtml(opt.label)}</span>
+                <div class="segmented" role="group" aria-label="${escapeHtml(opt.label)}">
+                  ${choicesHtml}
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+      }
+
+      const previewOn = Boolean(selectedDef && controller.presetPreviewActive);
+      toolOptionsEl.innerHTML = `
+        <div class="presets-panel">
+          <div class="presets-header">
+            <div class="presets-header-meta">
+              <span class="field-label">Presets</span>
+              <span class="muted-meta">${selectedDef ? `${escapeHtml(selectedDef.name)} — ${escapeHtml(selectedDef.description)}` : '14 стилів · кожен Apply створює нову версію поверх активної'}</span>
+            </div>
+            <div class="presets-header-actions">
+              <button
+                id="btn-preset-preview"
+                type="button"
+                class="btn btn-ghost btn-toolbar-action btn-preset-preview ${previewOn ? 'active' : ''}"
+                aria-pressed="${previewOn ? 'true' : 'false'}"
+                ${!selectedDef || controller.isBusy ? 'disabled' : ''}
+                title="Увімкнути/вимкнути живе прев’ю обраного пресета"
+              >
+                Preview
+              </button>
+              <button
+                id="btn-preset-reset"
+                type="button"
+                class="btn btn-ghost btn-toolbar-action"
+                ${!selectedDef || controller.isBusy ? 'disabled' : ''}
+                title="Скинути інтенсивність та опції поточного пресета до стандартних"
+              >
+                Reset
+              </button>
+              <button
+                id="btn-preset-apply"
+                type="button"
+                class="btn btn-process-primary btn-toolbar-action"
+                ${!controller.canApplyPreset ? 'disabled' : ''}
+                title="Застосувати пресет і створити нову версію"
+              >
+                Apply
+              </button>
+            </div>
+          </div>
+          <div class="presets-catalog" role="listbox" aria-label="Каталог пресетів">
+            ${chipsHtml}
+          </div>
+          <div class="preset-controls-row">
+            ${
+              selectedDef
+                ? `
+                  <label class="preset-slider-control">
+                    <span class="field-label">Intensity</span>
+                    <input
+                      id="input-preset-intensity"
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      value="${controller.presetIntensity}"
+                      aria-label="Інтенсивність пресета"
+                    />
+                    <span id="preset-intensity-val" class="badge badge-subtle preset-opt-val">${controller.presetIntensity}%</span>
+                  </label>
+                `
+                : ''
+            }
+            <div id="preset-specific-options" class="preset-specific-options">
+              ${specificOptionsHtml}
+            </div>
+          </div>
+        </div>
+      `;
+
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pid = btn.dataset.presetId as PresetId | undefined;
+          if (pid) {
+            controller.selectPreset(pid);
+          }
+        });
+      });
+
+      const intensityEl = document.getElementById('input-preset-intensity') as HTMLInputElement | null;
+      intensityEl?.addEventListener('input', () => {
+        controller.setPresetIntensity(Number(intensityEl.value));
+      });
+
+      toolOptionsEl.querySelectorAll<HTMLInputElement>('[data-preset-opt-range]').forEach((slider) => {
+        slider.addEventListener('input', () => {
+          const key = slider.dataset.presetOptRange;
+          if (key) {
+            controller.setPresetOption(key, Number(slider.value));
+          }
+        });
+      });
+
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-opt-enum]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.presetOptEnum;
+          const val = btn.dataset.presetOptVal;
+          if (key && val !== undefined) {
+            controller.setPresetOption(key, val);
+          }
+        });
+      });
+
+      document.getElementById('btn-preset-preview')?.addEventListener('click', () => {
+        controller.togglePresetPreview();
+      });
+
+      document.getElementById('btn-preset-reset')?.addEventListener('click', () => {
+        controller.resetPresetOptions();
+      });
+
+      document.getElementById('btn-preset-apply')?.addEventListener('click', async () => {
+        try {
+          await controller.processCurrent();
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
       return;
     }
 
@@ -1481,6 +1862,141 @@ function bootstrapStudioApp(): void {
     }
   };
 
+  const MAX_LIVE_PREVIEW_DIM = 1280;
+
+  const cancelPendingLivePreview = (): void => {
+    if (livePreviewRafId !== null) {
+      window.cancelAnimationFrame(livePreviewRafId);
+      livePreviewRafId = null;
+    }
+  };
+
+  const computeLiveRenderSignature = (sourceKey: string): string => {
+    if (!controller.shouldRenderLivePreview()) return '';
+    if (controller.tool === 'color_correction') {
+      return `${sourceKey}|color|${COLOR_SLIDER_DEFS.map((d) => controller.colorAdjustments[d.key]).join(',')}`;
+    }
+    if (controller.tool === 'presets' && controller.selectedPresetId) {
+      return `${sourceKey}|preset|${controller.selectedPresetId}|${controller.presetIntensity}|${JSON.stringify(
+        controller.getSelectedPresetOptions()
+      )}`;
+    }
+    return '';
+  };
+
+  const ensureLiveSourceBuffered = (baseImg: HTMLImageElement, sourceKey: string): boolean => {
+    if (cachedLiveSourceKey === sourceKey && cachedLiveSourceData && cachedLiveDestData) {
+      return true;
+    }
+    if (!baseImg.complete || baseImg.naturalWidth <= 0 || baseImg.naturalHeight <= 0) {
+      return false;
+    }
+    const natW = baseImg.naturalWidth;
+    const natH = baseImg.naturalHeight;
+    const scale = Math.min(1, MAX_LIVE_PREVIEW_DIM / Math.max(natW, natH));
+    const bufW = Math.max(1, Math.round(natW * scale));
+    const bufH = Math.max(1, Math.round(natH * scale));
+    const offscreen = document.createElement('canvas');
+    offscreen.width = bufW;
+    offscreen.height = bufH;
+    const offCtx = offscreen.getContext('2d');
+    if (!offCtx) return false;
+    offCtx.drawImage(baseImg, 0, 0, bufW, bufH);
+    const srcData = offCtx.getImageData(0, 0, bufW, bufH);
+    const dstData = offCtx.createImageData(bufW, bufH);
+    cachedLiveSourceKey = sourceKey;
+    cachedLiveSourceData = srcData;
+    cachedLiveDestData = dstData;
+    cachedLivePreviewScale = scale;
+    lastAppliedLiveRenderSig = '';
+    return true;
+  };
+
+  const syncLiveFilterPreviewNow = (): void => {
+    const viewer = document.getElementById('single-viewer');
+    const baseImg = document.getElementById('viewer-base-img') as HTMLImageElement | null;
+    const liveCanvas = document.getElementById('live-filter-canvas') as HTMLCanvasElement | null;
+    if (!viewer || !baseImg || !liveCanvas) {
+      lastAppliedLiveRenderSig = '';
+      return;
+    }
+
+    if (!controller.shouldRenderLivePreview()) {
+      liveCanvas.hidden = true;
+      viewer.classList.remove('is-live-preview-active');
+      lastAppliedLiveRenderSig = '';
+      return;
+    }
+
+    const sourceKey = baseImg.dataset.liveSrcKey || baseImg.src;
+    if (!ensureLiveSourceBuffered(baseImg, sourceKey) || !cachedLiveSourceData || !cachedLiveDestData) {
+      liveCanvas.hidden = true;
+      viewer.classList.remove('is-live-preview-active');
+      return;
+    }
+
+    const sig = computeLiveRenderSignature(sourceKey);
+    if (!sig) {
+      liveCanvas.hidden = true;
+      viewer.classList.remove('is-live-preview-active');
+      lastAppliedLiveRenderSig = '';
+      return;
+    }
+
+    const srcData = cachedLiveSourceData;
+    const dstData = cachedLiveDestData;
+    if (
+      lastAppliedLiveRenderSig !== sig ||
+      liveCanvas.width !== srcData.width ||
+      liveCanvas.height !== srcData.height
+    ) {
+      if (liveCanvas.width !== srcData.width || liveCanvas.height !== srcData.height) {
+        liveCanvas.width = srcData.width;
+        liveCanvas.height = srcData.height;
+      }
+      if (controller.tool === 'color_correction') {
+        renderLivePreviewImageData(srcData, dstData, {
+          mode: 'color_correction',
+          adjustments: controller.colorAdjustments,
+          previewScale: cachedLivePreviewScale,
+        });
+      } else if (controller.tool === 'presets' && controller.selectedPresetId) {
+        renderLivePreviewImageData(srcData, dstData, {
+          mode: 'presets',
+          presetId: controller.selectedPresetId,
+          intensity: controller.presetIntensity,
+          options: controller.getSelectedPresetOptions(),
+          previewScale: cachedLivePreviewScale,
+        });
+      }
+      const ctx = liveCanvas.getContext('2d');
+      if (ctx) {
+        ctx.putImageData(dstData, 0, 0);
+      }
+      lastAppliedLiveRenderSig = sig;
+    }
+
+    liveCanvas.hidden = false;
+    viewer.classList.add('is-live-preview-active');
+  };
+
+  const scheduleLiveFilterPreview = (): void => {
+    if (!controller.shouldRenderLivePreview()) {
+      cancelPendingLivePreview();
+      const viewer = document.getElementById('single-viewer');
+      const liveCanvas = document.getElementById('live-filter-canvas') as HTMLCanvasElement | null;
+      if (liveCanvas) liveCanvas.hidden = true;
+      viewer?.classList.remove('is-live-preview-active');
+      lastAppliedLiveRenderSig = '';
+      return;
+    }
+    if (livePreviewRafId !== null) return;
+    livePreviewRafId = window.requestAnimationFrame(() => {
+      livePreviewRafId = null;
+      syncLiveFilterPreviewNow();
+    });
+  };
+
   const renderCanvas = (): void => {
     const selected = controller.selectedFiles;
 
@@ -1503,6 +2019,8 @@ function bootstrapStudioApp(): void {
       canvasHud.hidden = true;
       canvasMinimap.hidden = true;
       lastLoupePointer = null;
+      cancelPendingLivePreview();
+      lastAppliedLiveRenderSig = '';
       hideLoupeOverlay();
       hideMaskCursorPreview();
 
@@ -1566,6 +2084,8 @@ function bootstrapStudioApp(): void {
       canvasHud.hidden = true;
       canvasMinimap.hidden = true;
       lastLoupePointer = null;
+      cancelPendingLivePreview();
+      lastAppliedLiveRenderSig = '';
       hideLoupeOverlay();
       hideMaskCursorPreview();
       if (lastCanvasRenderKey === 'empty') return;
@@ -1593,6 +2113,8 @@ function bootstrapStudioApp(): void {
       canvasHud.hidden = true;
       canvasMinimap.hidden = true;
       lastLoupePointer = null;
+      cancelPendingLivePreview();
+      lastAppliedLiveRenderSig = '';
       hideLoupeOverlay();
       hideMaskCursorPreview();
       const loadingKey = `loading|${active.filename}`;
@@ -1623,9 +2145,15 @@ function bootstrapStudioApp(): void {
       cachedMaskImageData = null;
       cachedMaskRenderKey = '';
       lastRenderedMaskAlphaRef = undefined;
+      cancelPendingLivePreview();
+      cachedLiveSourceKey = '';
+      cachedLiveSourceData = null;
+      cachedLiveDestData = null;
+      lastAppliedLiveRenderSig = '';
       canvasContent.innerHTML = `
         <div class="single-viewer viewer-frame" id="single-viewer">
-          <img src="${escapeHtml(viewfinder.imageUrl)}" alt="${escapeHtml(active.filename)}" draggable="false" />
+          <img id="viewer-base-img" src="${escapeHtml(viewfinder.imageUrl)}" data-live-src-key="${escapeHtml(singleKey)}" alt="${escapeHtml(active.filename)}" draggable="false" />
+          <canvas class="live-filter-canvas" id="live-filter-canvas" hidden></canvas>
           <canvas class="mask-canvas" id="mask-canvas" hidden></canvas>
           <div class="mask-rect-preview" id="mask-rect-preview" hidden></div>
           ${renderCropOverlayMarkup()}
@@ -1633,9 +2161,19 @@ function bootstrapStudioApp(): void {
       `;
 
       const viewer = document.getElementById('single-viewer')!;
+      const baseImg = document.getElementById('viewer-base-img') as HTMLImageElement;
       const maskCanvas = document.getElementById('mask-canvas') as HTMLCanvasElement;
       const maskRectPreview = document.getElementById('mask-rect-preview') as HTMLElement;
       bindCropOverlayHandlers(viewer);
+
+      baseImg.addEventListener('load', () => {
+        if (ensureLiveSourceBuffered(baseImg, singleKey)) {
+          scheduleLiveFilterPreview();
+        }
+      });
+      if (baseImg.complete && baseImg.naturalWidth > 0) {
+        ensureLiveSourceBuffered(baseImg, singleKey);
+      }
 
       let panning = false;
       let startX = 0;
@@ -1913,6 +2451,7 @@ function bootstrapStudioApp(): void {
     }
 
     updateCanvasGeometry();
+    scheduleLiveFilterPreview();
   };
 
   const render = (): void => {
@@ -2062,6 +2601,10 @@ function bootstrapStudioApp(): void {
     emptyDropHint.classList.toggle('compact', controller.files.length > 0);
     workspaceSummary.textContent = `${controller.files.length} файл(ів) · ${controller.processedCount} оброблено`;
 
+    studioToolbar.classList.toggle(
+      'is-expanded-options',
+      controller.tool === 'color_correction' || controller.tool === 'presets'
+    );
     toolButtons.querySelectorAll<HTMLButtonElement>('.tool-tab').forEach((btn) => {
       const isAct = btn.dataset.tool === controller.tool;
       btn.classList.toggle('active', isAct);
@@ -2088,12 +2631,19 @@ function bootstrapStudioApp(): void {
     }
     const unsupportedActive = controller.getUnsupportedToolFormatInfo();
     const maskGuidanceActive = controller.getToolMaskGuidanceInfo();
+    const neutralColorActive =
+      controller.tool === 'color_correction' && !controller.hasColorAdjustments();
+    const noPresetSelected = controller.tool === 'presets' && !controller.selectedPresetId;
     btnProcess.disabled = !controller.canProcessCurrent;
     btnProcess.title = unsupportedActive
       ? `Спочатку конвертуйте файл із .${unsupportedActive.activeFormat.toUpperCase()} у підтримуваний формат`
       : maskGuidanceActive.status === 'required_missing'
         ? 'Спочатку увімкніть тул Mask та замалюйте область для Magic Eraser'
-        : 'Обробити поточний файл (Process)';
+        : neutralColorActive
+          ? 'Змініть хоча б один повзунок корекції кольору, щоб створити нову версію'
+          : noPresetSelected
+            ? 'Спочатку оберіть пресет для застосування'
+            : 'Обробити поточний файл (Process)';
     btnProcessAll.disabled = !controller.canProcessAll;
     const unsupportedSelected = controller.selectedFiles
       .map((f) => controller.getUnsupportedToolFormatInfo(controller.tool, f))
@@ -2106,7 +2656,11 @@ function bootstrapStudioApp(): void {
       ? `Серед вибраних файлів є несумісний формат (.${unsupportedSelected.activeFormat.toUpperCase()}). Спочатку конвертуйте його`
       : missingMaskSelected
         ? `Файл ${missingMaskSelected.filename} потребує активної непорожньої маски для Magic Eraser`
-        : 'Обробити всі вибрані файли (Process All)';
+        : neutralColorActive
+          ? 'Змініть хоча б один повзунок корекції кольору для пакетного застосування'
+          : noPresetSelected
+            ? 'Спочатку оберіть пресет для пакетного застосування'
+            : 'Обробити всі вибрані файли (Process All)';
     btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;

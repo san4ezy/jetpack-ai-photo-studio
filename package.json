@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "codegen": "jetpack codegen --worker worker.py --out src/jetpack-env.d.ts",
-    "test": "npx tsc src/codec.ts src/studio-controller.ts --outDir /tmp/ai-photo-studio-test --target ES2022 --module ESNext --moduleResolution bundler --skipLibCheck && node --test tests/*.test.mjs"
+    "test": "npx tsc src/codec.ts src/color-engine.ts src/studio-controller.ts --outDir /tmp/ai-photo-studio-test --target ES2022 --module ESNext --moduleResolution bundler --skipLibCheck && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@jetpack-desktop/client": "^0.1.2-rc.2"

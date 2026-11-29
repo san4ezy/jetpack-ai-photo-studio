@@ -203,6 +203,19 @@ class StudioProcessParams(BaseModel):
     crop_y: Optional[float] = None
     crop_w: Optional[float] = None
     crop_h: Optional[float] = None
+    brightness: Optional[float] = None
+    contrast: Optional[float] = None
+    saturation: Optional[float] = None
+    vibrance: Optional[float] = None
+    temperature: Optional[float] = None
+    tint: Optional[float] = None
+    red: Optional[float] = None
+    green: Optional[float] = None
+    blue: Optional[float] = None
+    sharpness: Optional[float] = None
+    preset_id: Optional[str] = None
+    preset_intensity: Optional[float] = None
+    preset_options: Optional[Dict[str, Any]] = None
 
 
 class StudioProcessMeta(BaseModel):
@@ -217,6 +230,8 @@ class StudioProcessMeta(BaseModel):
         "convert",
         "magic_eraser",
         "watermark_remover",
+        "color_correction",
+        "presets",
     ]
     params: Optional[StudioProcessParams] = None
     output_format: Literal[
