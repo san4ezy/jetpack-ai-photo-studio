@@ -754,6 +754,275 @@ class TestPhotoStudioWorker(unittest.TestCase):
         finally:
             pipeline_err.close()
 
+    def test_convert_tool_versions_alpha_rejection_and_undo(self) -> None:
+        ws = Path(self.tmp_dir.name) / "ws_convert"
+        cache = Path(self.tmp_dir.name) / "cache_convert"
+        pipeline = StudioPipeline(working_dir=ws, model_cache_dir=cache)
+        try:
+            rgba_bytes = _make_png_bytes(32, 24, color=(10, 120, 220, 0))
+            pipeline.save_uploaded_file("sprite.png", rgba_bytes)
+
+            # 1. Explicit 'auto' is rejected without creating any output version
+            with self.assertRaises(PipelineError):
+                pipeline.process_file("sprite.png", "convert", params={}, output_format="auto")
+            self.assertFalse((ws / "output" / "sprite").exists())
+
+            # 2. Convert original RGBA PNG -> WEBP creates v001 without altering dimensions
+            rec_v1 = pipeline.process_file("sprite.png", "convert", params={}, output_format="webp")
+            self.assertEqual(rec_v1.active_version_id, "v001")
+            self.assertEqual(rec_v1.output_filename, "sprite-v001.webp")
+            self.assertEqual((rec_v1.output_width, rec_v1.output_height), (32, 24))
+            self.assertEqual(rec_v1.version_count, 2)
+            self.assertTrue((ws / "output" / "sprite" / "sprite-v001.webp").exists())
+
+            # 3. Convert active v001 (RGBA WEBP) -> JPG creates v002 and composites transparency over white
+            rec_v2 = pipeline.process_file("sprite.png", "convert", params={}, output_format="jpg")
+            self.assertEqual(rec_v2.active_version_id, "v002")
+            self.assertEqual(rec_v2.output_filename, "sprite-v002.jpg")
+            self.assertEqual((rec_v2.output_width, rec_v2.output_height), (32, 24))
+            self.assertEqual(rec_v2.version_count, 3)
+            jpg_path = ws / "output" / "sprite" / "sprite-v002.jpg"
+            self.assertTrue(jpg_path.exists())
+            with Image.open(jpg_path) as jpg_im:
+                self.assertEqual(jpg_im.format, "JPEG")
+                self.assertEqual(jpg_im.mode, "RGB")
+                # Fully transparent pixel must composite onto white background
+                r, g, b = jpg_im.getpixel((0, 0))
+                self.assertGreater(r, 240)
+                self.assertGreater(g, 240)
+                self.assertGreater(b, 240)
+
+            # 4. Worker dispatch with tool='convert' produces v003 PNG and supports undo
+            proc_payload = pack_msgpack(
+                {
+                    "filenames": ["sprite.png"],
+                    "tool": "convert",
+                    "params": {},
+                    "output_format": "png",
+                    "job_id": "job-conv-1",
+                }
+            )
+            client_conv = _FakeClient()
+            worker_conv = PhotoStudioWorker(client_conv, pipeline=pipeline)
+            worker_conv.handle_process(1, 50, proc_payload, async_exec=False)
+            self.assertEqual(client_conv.sent[-1].opcode, "studio.process.ok")
+            proc_meta, _ = _decode_envelope(client_conv.sent[-1].payload)
+            self.assertEqual(proc_meta["processed_files"][0]["active_version_id"], "v003")
+            self.assertEqual(proc_meta["processed_files"][0]["output_filename"], "sprite-v003.png")
+            self.assertTrue(proc_meta["can_undo"])
+
+            # 5. Undo reverts v003 physically and restores active_version_id='v002'
+            undo_res = pipeline.undo_last_action()
+            self.assertEqual(undo_res["undone_tool"], "convert")
+            self.assertFalse((ws / "output" / "sprite" / "sprite-v003.png").exists())
+            after_undo = pipeline.list_files()[0]
+            self.assertEqual(after_undo.active_version_id, "v002")
+            self.assertEqual(after_undo.version_count, 3)
+        finally:
+            pipeline.close()
+
+
+class TestExpandedFormatsAndCompatibility(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp_dir.name) / "ws_expanded"
+        self.cache = Path(self.tmp_dir.name) / "cache_expanded"
+
+        def mock_spandrel(img: Image.Image, model_key: str, emit: Any) -> Image.Image:
+            emit("processing", 70.0)
+            factor = 4 if model_key == "upscale_x4" else (2 if model_key == "upscale_x2" else 1)
+            return img.resize((img.width * factor, img.height * factor), Image.Resampling.NEAREST)
+
+        def mock_rembg(img: Image.Image, only_mask: bool, emit: Any) -> Image.Image:
+            emit("processing", 65.0)
+            mask = Image.new("L", img.size, 0)
+            for y in range(img.height // 4, (3 * img.height) // 4):
+                for x in range(img.width // 4, (3 * img.width) // 4):
+                    mask.putpixel((x, y), 255)
+            if only_mask:
+                return mask
+            out = img.convert("RGBA")
+            out.putalpha(mask)
+            return out
+
+        self.pipeline = StudioPipeline(
+            working_dir=self.ws,
+            model_cache_dir=self.cache,
+            spandrel_runner=mock_spandrel,
+            rembg_runner=mock_rembg,
+        )
+
+    def tearDown(self) -> None:
+        self.pipeline.close()
+        self.tmp_dir.cleanup()
+
+    def _make_format_bytes(self, fmt_ext: str, width: int = 32, height: int = 24) -> bytes:
+        buf = io.BytesIO()
+        if fmt_ext in {"jpg", "jpeg", "bmp"}:
+            im = Image.new("RGB", (width, height), (30, 140, 210))
+        elif fmt_ext == "gif":
+            # Palette image with transparency index
+            im = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            for y in range(height // 4, (3 * height) // 4):
+                for x in range(width // 4, (3 * width) // 4):
+                    im.putpixel((x, y), (220, 60, 40, 255))
+            im.save(buf, format="GIF")
+            return buf.getvalue()
+        else:
+            im = Image.new("RGBA", (width, height), (30, 140, 210, 255))
+            im.putpixel((0, 0), (0, 0, 0, 0))
+
+        pil_fmt = {
+            "png": "PNG",
+            "jpg": "JPEG",
+            "jpeg": "JPEG",
+            "webp": "WEBP",
+            "avif": "AVIF",
+            "tiff": "TIFF",
+            "tif": "TIFF",
+            "ico": "ICO",
+            "bmp": "BMP",
+            "heic": "HEIF",
+            "heif": "HEIF",
+        }[fmt_ext]
+        if pil_fmt == "ICO":
+            im.save(buf, format="ICO", sizes=[(width, height)])
+        else:
+            im.save(buf, format=pil_fmt)
+        return buf.getvalue()
+
+    def test_upload_list_convert_and_process_all_new_formats(self) -> None:
+        new_exts = ["avif", "tiff", "tif", "gif", "ico", "bmp", "heic", "heif"]
+        for ext in new_exts:
+            fname = f"asset_{ext}.{ext}"
+            raw = self._make_format_bytes(ext, 32, 24)
+            rec = self.pipeline.save_uploaded_file(fname, raw)
+            self.assertEqual((rec.width, rec.height), (32, 24))
+
+        listed = self.pipeline.list_files()
+        self.assertEqual(len(listed), len(new_exts))
+
+        # Run every studio tool across formats (and verify convert -> every target format)
+        tools_and_params = [
+            ("upscale", {"scale": 2}),
+            ("enhance", {}),
+            ("remove_bg", {"bg_mode": "transparent"}),
+            ("blur_bg", {"level": 35}),
+            ("crop", {"width": 16, "height": 12, "crop_mode": "custom"}),
+            ("resize", {"width": 20, "height": 15, "keep_aspect": False, "fit_mode": "stretch"}),
+        ]
+        for idx, ext in enumerate(new_exts):
+            fname = f"asset_{ext}.{ext}"
+            tool_name, params = tools_and_params[idx % len(tools_and_params)]
+            out_rec = self.pipeline.process_file(fname, tool_name, params, output_format="auto")
+            self.assertTrue(out_rec.is_processed, f"Failed {tool_name} on {fname}")
+            # Also verify explicit convert round-trip from original -> target format
+            target_fmt = new_exts[(idx + 1) % len(new_exts)]
+            self.pipeline.select_version(fname, "original")
+            conv_rec = self.pipeline.process_file(fname, "convert", {}, output_format=target_fmt)
+            self.assertEqual(conv_rec.output_filename, f"asset_{ext}-v002.{target_fmt if target_fmt != 'tif' else 'tiff'}")
+
+    def test_palette_cmyk_and_16bit_normalization_across_tools(self) -> None:
+        # 1. Palette GIF with transparency -> resize & blur_bg & enhance
+        gif_bytes = self._make_format_bytes("gif", 32, 24)
+        self.pipeline.save_uploaded_file("pal.gif", gif_bytes)
+        rec_blur = self.pipeline.process_file("pal.gif", "blur_bg", {"level": 40})
+        self.assertTrue(rec_blur.is_processed)
+        rec_enh = self.pipeline.process_file("pal.gif", "enhance", {})
+        self.assertEqual((rec_enh.output_width, rec_enh.output_height), (32, 24))
+
+        # 2. CMYK TIFF -> convert to GIF & ICO (normally raises in Pillow without RGB normalization)
+        cmyk_img = Image.new("CMYK", (40, 30), (0, 200, 150, 10))
+        cmyk_buf = io.BytesIO()
+        cmyk_img.save(cmyk_buf, format="TIFF")
+        self.pipeline.save_uploaded_file("print.tif", cmyk_buf.getvalue())
+        rec_gif = self.pipeline.process_file("print.tif", "convert", {}, output_format="gif")
+        self.assertEqual(rec_gif.output_filename, "print-v001.gif")
+        rec_ico = self.pipeline.process_file("print.tif", "upscale", {"scale": 2}, output_format="ico")
+        self.assertEqual(rec_ico.output_filename, "print-v002.ico")
+        self.assertEqual((rec_ico.output_width, rec_ico.output_height), (80, 60))
+
+        # 3. 16-bit grayscale (I;16) PNG mid-gray value 32768 must not clip to white
+        im16 = Image.new("I;16", (24, 24), 32768)
+        buf16 = io.BytesIO()
+        im16.save(buf16, format="PNG")
+        self.pipeline.save_uploaded_file("depth16.png", buf16.getvalue())
+        rec_16 = self.pipeline.process_file("depth16.png", "enhance", {})
+        out_path = self.ws / "output" / "depth16" / rec_16.output_filename
+        with Image.open(out_path) as out16:
+            r, g, b = out16.convert("RGB").getpixel((12, 12))
+            self.assertGreater(r, 100)
+            self.assertLess(r, 160)
+
+    def test_ico_downscales_oversized_and_bmp_composites_alpha_onto_white(self) -> None:
+        # Large transparent PNG (400x200) -> ICO must clamp proportionally <= 256x256 (256x128)
+        big_png = _make_png_bytes(400, 200, color=(15, 90, 200, 0))
+        self.pipeline.save_uploaded_file("logo.png", big_png)
+        rec_ico = self.pipeline.process_file("logo.png", "convert", {}, output_format="ico")
+        self.assertEqual(rec_ico.output_filename, "logo-v001.ico")
+        self.assertLessEqual(rec_ico.output_width or 999, 256)
+        self.assertLessEqual(rec_ico.output_height or 999, 256)
+        self.assertEqual((rec_ico.output_width, rec_ico.output_height), (256, 128))
+
+        # Transparent PNG -> BMP must composite transparent alpha onto white RGB
+        self.pipeline.select_version("logo.png", "original")
+        rec_bmp = self.pipeline.process_file("logo.png", "convert", {}, output_format="bmp")
+        bmp_path = self.ws / "output" / "logo" / rec_bmp.output_filename
+        with Image.open(bmp_path) as bmp_im:
+            self.assertEqual(bmp_im.format, "BMP")
+            self.assertEqual(bmp_im.mode, "RGB")
+            self.assertEqual(bmp_im.getpixel((0, 0)), (255, 255, 255))
+
+    def test_get_image_bytes_browser_preview_vs_raw_download(self) -> None:
+        for ext, native_mime in [("tiff", "image/tiff"), ("heic", "image/heic"), ("heif", "image/heif")]:
+            fname = f"doc_{ext}.{ext}"
+            raw = self._make_format_bytes(ext, 24, 24)
+            self.pipeline.save_uploaded_file(fname, raw)
+            self.pipeline.process_file(fname, "convert", {}, output_format=ext)
+
+            # Preview mode (for_download=False) transcodes browser-unsafe formats to PNG
+            prev = self.pipeline.get_image_bytes(fname, variant="both", for_download=False)
+            self.assertEqual(prev["original_mime"], "image/png")
+            self.assertEqual(prev["output_mime"], "image/png")
+            with Image.open(io.BytesIO(prev["original_bytes"])) as prev_orig:
+                self.assertEqual(prev_orig.format, "PNG")
+                self.assertEqual(prev_orig.size, (24, 24))
+
+            # Download mode (for_download=True) returns exact untouched bytes & native MIME
+            dl = self.pipeline.get_image_bytes(fname, variant="both", for_download=True)
+            self.assertEqual(dl["original_mime"], native_mime)
+            self.assertEqual(dl["original_bytes"], raw)
+            self.assertEqual(dl["output_mime"], native_mime)
+
+    def test_tool_supported_formats_matrix_and_override_rejection(self) -> None:
+        restricted = StudioPipeline(
+            working_dir=Path(self.tmp_dir.name) / "ws_restricted",
+            model_cache_dir=Path(self.tmp_dir.name) / "cache_restricted",
+            tool_format_overrides={"upscale": ["png", "jpg"]},
+        )
+        try:
+            client = _FakeClient()
+            worker = PhotoStudioWorker(client, pipeline=restricted)
+            restricted.save_uploaded_file("photo.webp", self._make_format_bytes("webp", 24, 24))
+
+            worker.dispatch(_FakeFrame("studio.list_files", b"", correlation_id=91))
+            list_meta, _ = _decode_envelope(client.sent[-1].payload)
+            self.assertIn("tool_supported_formats", list_meta)
+            self.assertEqual(list_meta["tool_supported_formats"]["upscale"], ["png", "jpg"])
+            self.assertIn("webp", list_meta["tool_supported_formats"]["convert"])
+
+            with self.assertRaises(PipelineError) as ctx:
+                restricted.process_file("photo.webp", "upscale", {"scale": 2})
+            self.assertIn("PNG", str(ctx.exception))
+            self.assertIn("JPG", str(ctx.exception))
+
+            # Converting first to PNG succeeds, after which upscale also succeeds
+            restricted.process_file("photo.webp", "convert", {}, output_format="png")
+            up_rec = restricted.process_file("photo.webp", "upscale", {"scale": 2})
+            self.assertEqual((up_rec.output_width, up_rec.output_height), (48, 48))
+        finally:
+            restricted.close()
+
 
 if __name__ == "__main__":
     unittest.main()

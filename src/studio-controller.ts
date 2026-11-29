@@ -25,7 +25,46 @@ import type {
 } from './jetpack-env.js';
 
 export type StudioTool = 'upscale' | 'enhance' | 'remove_bg' | 'blur_bg' | 'crop' | 'resize';
-export type StudioOutputFormat = 'auto' | 'png' | 'jpg' | 'webp';
+export type StudioOutputFormat =
+  | 'auto'
+  | 'png'
+  | 'jpg'
+  | 'webp'
+  | 'avif'
+  | 'tiff'
+  | 'gif'
+  | 'ico'
+  | 'bmp'
+  | 'heic'
+  | 'heif';
+
+export const ALL_OUTPUT_FORMATS: ReadonlyArray<Exclude<StudioOutputFormat, 'auto'>> = [
+  'png',
+  'jpg',
+  'webp',
+  'avif',
+  'tiff',
+  'gif',
+  'ico',
+  'bmp',
+  'heic',
+  'heif',
+] as const;
+
+export interface UnsupportedToolFormatInfo {
+  tool: StudioTool;
+  activeFormat: string;
+  supportedFormats: string[];
+}
+
+export function normalizeImageFormat(rawExtOrFilename: string | null | undefined): string {
+  const raw = (rawExtOrFilename ?? '').trim().toLowerCase();
+  if (!raw) return '';
+  const clean = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
+  if (clean === 'jpeg') return 'jpg';
+  if (clean === 'tif') return 'tiff';
+  return clean;
+}
 export type SelectionButtonLabel = 'Select' | 'Select All' | 'Reset';
 export type ProjectViewMode = 'list' | 'grid';
 export type CanvasZoomMode = 'auto' | 'manual';
@@ -661,6 +700,7 @@ export class StudioController {
   public workingDir: string = '';
   public accelerator: string = 'cpu';
   public onnxProviders: string[] = ['CPUExecutionProvider'];
+  public toolSupportedFormats: Record<string, string[]> = {};
   public activeFilename: string | null = null;
   public selectionMode: 'none' | 'selecting' = 'none';
   public selectedOrder: string[] = [];
@@ -735,6 +775,7 @@ export class StudioController {
       this.isUploading = false;
       this.canUndo = false;
       this.totalOutputVersions = 0;
+      this.toolSupportedFormats = {};
       this.progress = null;
     }
     this.notify();
@@ -877,17 +918,71 @@ export class StudioController {
     return 'Reset';
   }
 
-  public get canProcessCurrent(): boolean {
-    return this.isWorkerRunning && !this.isBusy && this.activeFile !== null;
+  public getUnsupportedToolFormatInfo(
+    tool: StudioTool = this.tool,
+    file: StudioFileEntry | null = this.activeFile
+  ): UnsupportedToolFormatInfo | null {
+    if (!file) return null;
+    const allowed = this.toolSupportedFormats[tool];
+    if (!Array.isArray(allowed)) return null;
+    const normalizedAllowed = Array.from(
+      new Set(allowed.map((fmt) => normalizeImageFormat(fmt)).filter(Boolean))
+    );
+    const activeFormat = this.getActiveVersionFormat(file);
+    if (activeFormat && !normalizedAllowed.includes(activeFormat)) {
+      return {
+        tool,
+        activeFormat,
+        supportedFormats: normalizedAllowed,
+      };
+    }
+    return null;
   }
 
-  public get canProcessAll(): boolean {
+  public get canProcessCurrent(): boolean {
     return (
       this.isWorkerRunning &&
       !this.isBusy &&
-      this.selectionMode === 'selecting' &&
-      this.selectedOrder.length > 0
+      this.activeFile !== null &&
+      this.getUnsupportedToolFormatInfo(this.tool, this.activeFile) === null
     );
+  }
+
+  public get canProcessAll(): boolean {
+    if (
+      !this.isWorkerRunning ||
+      this.isBusy ||
+      this.selectionMode !== 'selecting' ||
+      this.selectedOrder.length === 0
+    ) {
+      return false;
+    }
+    const selected = this.selectedFiles;
+    if (selected.length === 0) return false;
+    return selected.every((file) => this.getUnsupportedToolFormatInfo(this.tool, file) === null);
+  }
+
+  public getActiveVersionFormat(file: StudioFileEntry | null = this.activeFile): string {
+    if (!file) return '';
+    if (Array.isArray(file.versions) && file.versions.length > 0) {
+      const activeId = file.active_version_id ?? (file.is_processed ? 'output' : 'original');
+      const activeVer =
+        file.versions.find((v) => v.is_active_work) ??
+        file.versions.find((v) => v.version_id === activeId);
+      if (activeVer) {
+        return normalizeImageFormat(activeVer.extension || activeVer.filename);
+      }
+    }
+    if (file.is_processed && file.output_filename) {
+      return normalizeImageFormat(file.output_filename);
+    }
+    return normalizeImageFormat(file.extension || file.filename);
+  }
+
+  public get canApplyFormatNow(): boolean {
+    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (this.outputFormat === 'auto') return false;
+    return this.getActiveVersionFormat(this.activeFile) !== this.outputFormat;
   }
 
   public get canUndoAction(): boolean {
@@ -1271,6 +1366,7 @@ export class StudioController {
           filename,
           variant: isOrig ? 'original' : 'output',
           version_id: isOrig ? null : vid,
+          for_download: false,
         });
         const { meta, binary } = decodeEnvelope<StudioGetImageResult>(reply.payload);
         let url: string | null = null;
@@ -1751,6 +1847,7 @@ export class StudioController {
     this.workingDir = meta.working_dir;
     this.accelerator = meta.accelerator;
     this.onnxProviders = meta.onnx_providers;
+    this.toolSupportedFormats = meta.tool_supported_formats ?? {};
     this.applyFileListEntries(meta.files, binary, meta.total_output_versions, meta.can_undo);
 
     this.notify();
@@ -1773,7 +1870,10 @@ export class StudioController {
     const skipped = items.length - valid.length;
     if (valid.length === 0) {
       if (skipped > 0) {
-        this.toast('Ignored unsupported file types. Use PNG, JPG, WEBP, BMP, or TIFF.', true);
+        this.toast(
+          'Ignored unsupported file types. Use PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, or HEIF.',
+          true
+        );
       }
       return 0;
     }
@@ -1839,6 +1939,7 @@ export class StudioController {
     const reply = await this.client.request('studio.get_image', {
       filename,
       variant: 'both',
+      for_download: false,
     });
     const { meta, binary } = decodeEnvelope<StudioGetImageResult>(reply.payload);
 
@@ -1921,17 +2022,27 @@ export class StudioController {
     await this.runProcess([...this.selectedOrder], true);
   }
 
-  private async runProcess(filenames: string[], forBatch = false): Promise<void> {
+  public async applyFormatNow(): Promise<void> {
+    if (!this.canApplyFormatNow || !this.activeFilename) return;
+    await this.runProcess([this.activeFilename], false, 'convert');
+  }
+
+  private async runProcess(
+    filenames: string[],
+    forBatch = false,
+    toolOverride?: StudioProcessMeta['tool']
+  ): Promise<void> {
     if (!this.client || !this.client.isConnected()) {
       throw new Error('Worker is not connected.');
     }
     if (filenames.length === 0) return;
 
+    const toolToRun: StudioProcessMeta['tool'] = toolOverride ?? this.tool;
     const jobId = `job-${Date.now()}`;
     const payloadMeta: StudioProcessMeta = {
       filenames,
-      tool: this.tool,
-      params: this.buildProcessParams(forBatch),
+      tool: toolToRun,
+      params: toolOverride === 'convert' ? {} : this.buildProcessParams(forBatch),
       output_format: this.outputFormat,
       job_id: jobId,
     };
@@ -1973,7 +2084,9 @@ export class StudioController {
         await this.preloadSelectedPreviews();
       }
       this.toast(
-        `Processed ${meta.processed_files.length} image(s) with ${this.tool}.`
+        toolToRun === 'convert'
+          ? `Converted ${meta.processed_files.length} image(s) to ${this.outputFormat.toUpperCase()}.`
+          : `Processed ${meta.processed_files.length} image(s) with ${toolToRun}.`
       );
     } finally {
       this.isProcessing = false;
@@ -2050,6 +2163,7 @@ export class StudioController {
       filename,
       variant,
       version_id: versionId ?? null,
+      for_download: true,
     });
     const { meta, binary } = decodeEnvelope<StudioGetImageResult>(reply.payload);
     if (variant === 'output') {

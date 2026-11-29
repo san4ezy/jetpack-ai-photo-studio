@@ -22,8 +22,37 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image, ImageFilter, ImageOps
 
+_HEIF_AVAILABLE = False
+try:
+    from pillow_heif import register_heif_opener as _register_heif_opener  # type: ignore
+
+    _register_heif_opener()
+    _HEIF_AVAILABLE = True
+except Exception:
+    _HEIF_AVAILABLE = False
+
+try:
+    from PIL import features as _pil_features
+
+    _AVIF_AVAILABLE = bool(_pil_features.check("avif"))
+except Exception:
+    _AVIF_AVAILABLE = "AVIF" in getattr(Image, "SAVE", {})
+
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
-    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".avif",
+        ".tiff",
+        ".tif",
+        ".gif",
+        ".ico",
+        ".bmp",
+        ".heic",
+        ".heif",
+    }
 )
 
 OUTPUT_FORMAT_EXTENSIONS: Dict[str, str] = {
@@ -31,15 +60,60 @@ OUTPUT_FORMAT_EXTENSIONS: Dict[str, str] = {
     "jpg": "jpg",
     "jpeg": "jpg",
     "webp": "webp",
+    "avif": "avif",
+    "tiff": "tiff",
+    "tif": "tiff",
+    "gif": "gif",
+    "ico": "ico",
+    "bmp": "bmp",
+    "heic": "heic",
+    "heif": "heif",
 }
+
+CANONICAL_FORMAT_ORDER: Tuple[str, ...] = (
+    "png",
+    "jpg",
+    "webp",
+    "avif",
+    "tiff",
+    "gif",
+    "ico",
+    "bmp",
+    "heic",
+    "heif",
+)
+
+ALPHA_CAPABLE_OUTPUT_FORMATS: frozenset[str] = frozenset(
+    {"png", "webp", "avif", "tiff", "gif", "ico", "heic", "heif"}
+)
+
+BROWSER_UNSAFE_PREVIEW_EXTENSIONS: frozenset[str] = frozenset(
+    {".tiff", ".tif", ".heic", ".heif"}
+)
+
+ALL_STUDIO_TOOLS: Tuple[str, ...] = (
+    "upscale",
+    "enhance",
+    "remove_bg",
+    "blur_bg",
+    "crop",
+    "resize",
+    "convert",
+)
 
 FORMAT_MIME_TYPES: Dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
-    ".bmp": "image/bmp",
+    ".avif": "image/avif",
     ".tiff": "image/tiff",
+    ".tif": "image/tiff",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".bmp": "image/bmp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
 }
 
 SPANDREL_MODEL_SPECS: Dict[str, Dict[str, str]] = {
@@ -329,12 +403,43 @@ def parse_hex_color(raw: str) -> Tuple[int, int, int]:
 
 
 def _has_meaningful_alpha(image: Image.Image) -> bool:
-    if image.mode in ("RGBA", "LA"):
+    if image.mode in ("RGBA", "LA", "PA"):
         extrema = image.getchannel("A").getextrema()
         return extrema[0] < 255
     if image.mode == "P" and "transparency" in image.info:
-        return True
+        rgba = image.convert("RGBA")
+        extrema = rgba.getchannel("A").getextrema()
+        return extrema[0] < 255
     return False
+
+
+def normalize_format_name(ext_or_fmt: str) -> str:
+    cleaned = (ext_or_fmt or "").strip().lower().lstrip(".")
+    if cleaned == "jpeg":
+        return "jpg"
+    if cleaned == "tif":
+        return "tiff"
+    return cleaned
+
+
+def _normalize_input_image(image: Image.Image) -> Image.Image:
+    """Normalizes palette, legacy, CMYK, 1-bit, and 16-bit modes to RGB or RGBA."""
+    saved_info = dict(getattr(image, "info", {}) or {})
+    if image.mode in ("RGB", "RGBA"):
+        return image
+
+    if image.mode.startswith("I;16"):
+        l_img = image.point(lambda i: i * (1.0 / 256.0)).convert("L")
+        normalized = l_img.convert("RGB")
+    elif image.mode in ("LA", "PA") or (image.mode == "P" and "transparency" in image.info):
+        normalized = image.convert("RGBA")
+    else:
+        normalized = image.convert("RGB")
+
+    for key in ("dpi", "exif", "icc_profile"):
+        if key in saved_info and key not in normalized.info:
+            normalized.info[key] = saved_info[key]
+    return normalized
 
 
 def _mime_for_extension(ext: str) -> str:
@@ -349,10 +454,18 @@ def _pil_save_format(ext: str) -> str:
         return "PNG"
     if lowered == "webp":
         return "WEBP"
+    if lowered == "avif":
+        return "AVIF"
+    if lowered in ("tiff", "tif"):
+        return "TIFF"
+    if lowered == "gif":
+        return "GIF"
+    if lowered == "ico":
+        return "ICO"
     if lowered == "bmp":
         return "BMP"
-    if lowered == "tiff":
-        return "TIFF"
+    if lowered in ("heic", "heif"):
+        return "HEIF"
     return "PNG"
 
 
@@ -367,6 +480,7 @@ class StudioPipeline:
         spandrel_runner: Optional[Callable[[Image.Image, str, Callable[[str, float], None]], Image.Image]] = None,
         rembg_runner: Optional[Callable[[Image.Image, bool, Callable[[str, float], None]], Image.Image]] = None,
         folder_opener: Optional[Callable[[Path], None]] = None,
+        tool_format_overrides: Optional[Dict[str, Iterable[str]]] = None,
     ) -> None:
         self.working_dir = resolve_working_dir(working_dir)
         self.output_dir = self.working_dir / "output"
@@ -394,6 +508,28 @@ class StudioPipeline:
         self._spandrel_runner = spandrel_runner
         self._rembg_runner = rembg_runner
         self._folder_opener = folder_opener
+        self._tool_format_overrides: Dict[str, Tuple[str, ...]] = {}
+        if tool_format_overrides:
+            for k, vals in tool_format_overrides.items():
+                self._tool_format_overrides[k.strip().lower()] = tuple(
+                    normalize_format_name(v) for v in vals
+                )
+
+    def get_tool_supported_formats(self) -> Dict[str, List[str]]:
+        runtime_formats = [
+            fmt
+            for fmt in CANONICAL_FORMAT_ORDER
+            if (fmt not in ("heic", "heif") or _HEIF_AVAILABLE)
+            and (fmt != "avif" or _AVIF_AVAILABLE)
+        ]
+        result: Dict[str, List[str]] = {}
+        for tool_name in ALL_STUDIO_TOOLS:
+            if tool_name in self._tool_format_overrides:
+                allowed_set = set(self._tool_format_overrides[tool_name])
+                result[tool_name] = [f for f in runtime_formats if f in allowed_set]
+            else:
+                result[tool_name] = list(runtime_formats)
+        return result
 
     @property
     def can_undo(self) -> bool:
@@ -694,10 +830,9 @@ class StudioPipeline:
         )
 
     def _create_thumbnail(self, image_path: Path) -> Tuple[bytes, str]:
-        with Image.open(image_path) as im:
-            im = ImageOps.exif_transpose(im)
-            if im.mode not in ("RGB", "RGBA"):
-                im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+        with Image.open(image_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            im = _normalize_input_image(im)
             im.thumbnail(THUMBNAIL_MAX_SIZE, Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             im.save(buf, format="WEBP", quality=82, method=4)
@@ -813,13 +948,30 @@ class StudioPipeline:
                     total_versions += cnt
         return processed_files, total_versions
 
+    @staticmethod
+    def _transcode_preview_bytes(image_path: Path) -> Tuple[bytes, str]:
+        with Image.open(image_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            im = _normalize_input_image(im)
+            if im.mode == "RGBA" and not _has_meaningful_alpha(im):
+                im = im.convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG", optimize=True)
+            return buf.getvalue(), "image/png"
+
     def get_image_bytes(
         self,
         filename: str,
         variant: str = "both",
         version_id: Optional[str] = None,
+        *,
+        for_download: bool = False,
     ) -> Dict[str, Any]:
-        """Reads raw original and/or specific processed version bytes without modifying files."""
+        """Reads raw original and/or specific processed version bytes without modifying files.
+
+        When ``for_download`` is False, formats that Chromium/WebView cannot natively display
+        (TIFF, HEIC, HEIF) are transcoded in-memory to PNG with EXIF orientation applied.
+        """
         orig_path = self.validate_filename(filename, allow_missing=False)
         with self._version_lock:
             output_items = self._list_output_versions(orig_path.stem)
@@ -848,11 +1000,17 @@ class StudioPipeline:
         out_name: Optional[str] = None
 
         if variant in ("original", "both"):
-            orig_bytes = orig_path.read_bytes()
+            if not for_download and orig_path.suffix.lower() in BROWSER_UNSAFE_PREVIEW_EXTENSIONS:
+                orig_bytes, orig_mime = self._transcode_preview_bytes(orig_path)
+            else:
+                orig_bytes = orig_path.read_bytes()
         if variant in ("output", "both") and output_path is not None and output_path.is_file():
-            out_bytes = output_path.read_bytes()
-            out_mime = _mime_for_extension(output_path.suffix)
             out_name = output_path.name
+            if not for_download and output_path.suffix.lower() in BROWSER_UNSAFE_PREVIEW_EXTENSIONS:
+                out_bytes, out_mime = self._transcode_preview_bytes(output_path)
+            else:
+                out_bytes = output_path.read_bytes()
+                out_mime = _mime_for_extension(output_path.suffix)
 
         return {
             "filename": orig_path.name,
@@ -1080,26 +1238,55 @@ class StudioPipeline:
         has_alpha = _has_meaningful_alpha(result_image)
 
         if fmt in ("", "auto"):
+            src_ext = normalize_format_name(source_path.suffix)
+            orig_ext = normalize_format_name(orig_path.suffix)
+            candidate = (
+                OUTPUT_FORMAT_EXTENSIONS.get(src_ext)
+                or OUTPUT_FORMAT_EXTENSIONS.get(orig_ext)
+                or "png"
+            )
             if force_alpha_if_auto or has_alpha:
-                # Preserve webp if already webp, otherwise png for lossless alpha
-                src_ext = source_path.suffix.lower().lstrip(".")
-                return "webp" if src_ext == "webp" else "png"
-            src_ext = source_path.suffix.lower().lstrip(".")
-            if src_ext in OUTPUT_FORMAT_EXTENSIONS:
-                return OUTPUT_FORMAT_EXTENSIONS[src_ext]
-            orig_ext = orig_path.suffix.lower().lstrip(".")
-            if orig_ext in OUTPUT_FORMAT_EXTENSIONS:
-                return OUTPUT_FORMAT_EXTENSIONS[orig_ext]
-            return "png"
+                if candidate in ALPHA_CAPABLE_OUTPUT_FORMATS:
+                    if candidate in ("heic", "heif") and not _HEIF_AVAILABLE:
+                        return "png"
+                    if candidate == "avif" and not _AVIF_AVAILABLE:
+                        return "png"
+                    return candidate
+                return "png"
+            return candidate
 
         if fmt not in OUTPUT_FORMAT_EXTENSIONS:
+            allowed = ", ".join(
+                ["auto", *CANONICAL_FORMAT_ORDER]
+            )
             raise PipelineError(
-                f"Unsupported output format '{requested_format}'. Allowed: auto, png, jpg, webp."
+                f"Unsupported output format '{requested_format}'. Allowed: {allowed}."
             )
         ext = OUTPUT_FORMAT_EXTENSIONS[fmt]
-        if ext == "jpg" and has_alpha and force_alpha_if_auto:
+        if ext in ("jpg", "bmp") and has_alpha and force_alpha_if_auto:
             return "png"
+        if ext in ("heic", "heif") and not _HEIF_AVAILABLE:
+            raise PipelineError(
+                "HEIC/HEIF encoder is unavailable. Install 'pillow-heif' to export HEIC/HEIF images."
+            )
+        if ext == "avif" and not _AVIF_AVAILABLE:
+            raise PipelineError(
+                "AVIF encoder is unavailable. Upgrade Pillow (>=11.3) to export AVIF images."
+            )
         return ext
+
+    @staticmethod
+    def _composite_onto_white_rgb(image: Image.Image) -> Image.Image:
+        if image.mode in ("RGBA", "LA", "PA") or (
+            image.mode == "P" and "transparency" in image.info
+        ):
+            rgba = image.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            return bg
+        if image.mode != "RGB":
+            return image.convert("RGB")
+        return image
 
     def _save_output_image(
         self,
@@ -1122,22 +1309,58 @@ class StudioPipeline:
         img_to_save = image
         save_kwargs: Dict[str, Any] = {}
         if pil_format == "JPEG":
-            if img_to_save.mode in ("RGBA", "LA", "P"):
-                rgba = img_to_save.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                bg.paste(rgba, mask=rgba.getchannel("A"))
-                img_to_save = bg
-            elif img_to_save.mode != "RGB":
-                img_to_save = img_to_save.convert("RGB")
+            img_to_save = self._composite_onto_white_rgb(img_to_save)
             save_kwargs = {"quality": 94, "optimize": True}
+        elif pil_format == "BMP":
+            img_to_save = self._composite_onto_white_rgb(img_to_save)
         elif pil_format == "WEBP":
             if img_to_save.mode not in ("RGB", "RGBA"):
-                img_to_save = img_to_save.convert("RGBA" if _has_meaningful_alpha(img_to_save) else "RGB")
+                img_to_save = _normalize_input_image(img_to_save)
+            if img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
+                img_to_save = img_to_save.convert("RGB")
             save_kwargs = {"quality": 92, "method": 4}
         elif pil_format == "PNG":
             if img_to_save.mode not in ("RGB", "RGBA", "L", "LA"):
-                img_to_save = img_to_save.convert("RGBA")
+                img_to_save = _normalize_input_image(img_to_save)
             save_kwargs = {"optimize": True}
+        elif pil_format == "AVIF":
+            if not _AVIF_AVAILABLE:
+                raise PipelineError(
+                    "AVIF encoder is unavailable. Upgrade Pillow (>=11.3) to export AVIF images."
+                )
+            if img_to_save.mode not in ("RGB", "RGBA"):
+                img_to_save = _normalize_input_image(img_to_save)
+            if img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
+                img_to_save = img_to_save.convert("RGB")
+            save_kwargs = {"quality": 85}
+        elif pil_format == "TIFF":
+            if img_to_save.mode not in ("RGB", "RGBA", "L", "LA", "CMYK"):
+                img_to_save = _normalize_input_image(img_to_save)
+            save_kwargs = {"compression": "tiff_deflate"}
+        elif pil_format == "GIF":
+            if img_to_save.mode not in ("RGB", "RGBA", "L", "P"):
+                img_to_save = _normalize_input_image(img_to_save)
+            if img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
+                img_to_save = img_to_save.convert("RGB")
+        elif pil_format == "ICO":
+            if img_to_save.mode not in ("RGB", "RGBA"):
+                img_to_save = _normalize_input_image(img_to_save)
+            elif img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
+                img_to_save = img_to_save.convert("RGB")
+            if img_to_save.width > 256 or img_to_save.height > 256:
+                img_to_save = img_to_save.copy()
+                img_to_save.thumbnail((256, 256), Image.Resampling.LANCZOS)
+            save_kwargs = {"sizes": [(img_to_save.width, img_to_save.height)]}
+        elif pil_format == "HEIF":
+            if not _HEIF_AVAILABLE:
+                raise PipelineError(
+                    "HEIC/HEIF encoder is unavailable. Install 'pillow-heif' to export HEIC/HEIF images."
+                )
+            if img_to_save.mode not in ("RGB", "RGBA"):
+                img_to_save = _normalize_input_image(img_to_save)
+            elif img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
+                img_to_save = img_to_save.convert("RGB")
+            save_kwargs = {"quality": 90}
 
         with self._version_lock:
             vdir = self._version_dir(orig_path.stem)
@@ -1692,6 +1915,17 @@ class StudioPipeline:
         tool_name = (tool or "").strip().lower()
         emit = on_progress or (lambda _stage, _pct: None)
 
+        if tool_name not in ALL_STUDIO_TOOLS:
+            raise PipelineError(f"Unsupported tool '{tool}'.")
+
+        if tool_name == "convert":
+            fmt = (output_format or "").strip().lower()
+            if fmt not in OUTPUT_FORMAT_EXTENSIONS:
+                allowed = ", ".join(CANONICAL_FORMAT_ORDER)
+                raise PipelineError(
+                    f"Format conversion requires an explicit target format ({allowed}), not 'auto'."
+                )
+
         with self._version_lock:
             orig_path = self.validate_filename(filename, allow_missing=False)
             output_items = self._list_output_versions(orig_path.stem)
@@ -1704,11 +1938,22 @@ class StudioPipeline:
                     orig_path,
                 )
 
+        source_fmt = normalize_format_name(source_path.suffix)
+        supported_map = self.get_tool_supported_formats()
+        allowed_inputs = supported_map.get(tool_name, [])
+        if source_fmt not in allowed_inputs:
+            supported_display = ", ".join(f".{f.upper()}" for f in allowed_inputs) or "none"
+            raise PipelineError(
+                f"Tool '{tool_name}' does not support '.{source_fmt.upper()}' input files. "
+                f"Convert the file first to a supported format: {supported_display}."
+            )
+
         emit("loading_image", 5.0)
 
         with Image.open(source_path) as raw_im:
             image = ImageOps.exif_transpose(raw_im)
             image.load()
+            image = _normalize_input_image(image)
 
         force_alpha_if_auto = False
         if tool_name == "upscale":
@@ -1724,7 +1969,8 @@ class StudioPipeline:
         elif tool_name == "resize":
             result_img = self._tool_resize(image, opts, emit)
         else:
-            raise PipelineError(f"Unsupported tool '{tool}'.")
+            emit("converting", 50.0)
+            result_img = image.copy()
 
         emit("saving", 95.0)
         target, new_version_id = self._save_output_image(
@@ -1781,7 +2027,7 @@ class StudioPipeline:
         tool_name = (tool or "").strip().lower()
         results: List[StudioFileRecord] = []
 
-        if tool_name in ("resize", "crop") and total > 1:
+        if tool_name in ("resize", "crop", "convert") and total > 1:
             lock = threading.Lock()
             completed = 0
             max_overall = 0.0

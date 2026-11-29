@@ -100,6 +100,7 @@ class StudioListFilesResult(BaseModel):
     can_undo: bool
     accelerator: str
     onnx_providers: List[str]
+    tool_supported_formats: Dict[str, List[str]]
     files: List[StudioFileEntry]
 
 
@@ -117,6 +118,7 @@ class StudioGetImageMeta(BaseModel):
     filename: str
     variant: Literal["original", "output", "both"] = "both"
     version_id: Optional[str] = None
+    for_download: bool = False
 
 
 class StudioGetImageResult(BaseModel):
@@ -205,9 +207,21 @@ class StudioProcessParams(BaseModel):
 
 class StudioProcessMeta(BaseModel):
     filenames: List[str]
-    tool: Literal["upscale", "enhance", "remove_bg", "blur_bg", "crop", "resize"]
+    tool: Literal["upscale", "enhance", "remove_bg", "blur_bg", "crop", "resize", "convert"]
     params: Optional[StudioProcessParams] = None
-    output_format: Literal["auto", "png", "jpg", "webp"] = "auto"
+    output_format: Literal[
+        "auto",
+        "png",
+        "jpg",
+        "webp",
+        "avif",
+        "tiff",
+        "gif",
+        "ico",
+        "bmp",
+        "heic",
+        "heif",
+    ] = "auto"
     job_id: Optional[str] = None
 
 
@@ -433,6 +447,7 @@ class PhotoStudioWorker:
             "can_undo": self.pipeline.can_undo,
             "accelerator": self.accelerator,
             "onnx_providers": self.onnx_providers,
+            "tool_supported_formats": self.pipeline.get_tool_supported_formats(),
             "files": entries,
         }
         self._send_frame(
@@ -476,10 +491,16 @@ class PhotoStudioWorker:
         variant = str(meta.get("variant") or "both")
         raw_version_id = meta.get("version_id")
         version_id = str(raw_version_id) if raw_version_id is not None else None
+        for_download = bool(meta.get("for_download", False))
         if variant not in ("original", "output", "both"):
             raise PipelineError(f"Invalid image variant '{variant}'.")
 
-        data = self.pipeline.get_image_bytes(filename, variant=variant, version_id=version_id)
+        data = self.pipeline.get_image_bytes(
+            filename,
+            variant=variant,
+            version_id=version_id,
+            for_download=for_download,
+        )
         orig_bytes: bytes = data["original_bytes"]
         out_bytes: bytes = data["output_bytes"]
         combined = orig_bytes + out_bytes

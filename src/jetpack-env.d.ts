@@ -55,6 +55,7 @@ export interface StudioGetImageMeta {
   filename: string;
   variant?: "original" | "output" | "both";
   version_id?: string | null;
+  for_download?: boolean;
 }
 
 export interface StudioGetImageResult {
@@ -86,6 +87,7 @@ export interface StudioListFilesResult {
   can_undo: boolean;
   accelerator: string;
   onnx_providers: string[];
+  tool_supported_formats: Record<string, string[]>;
   files: StudioFileEntry[];
 }
 
@@ -97,9 +99,9 @@ export interface StudioOpenFolderResult {
 
 export interface StudioProcessMeta {
   filenames: string[];
-  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize";
+  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert";
   params?: StudioProcessParams | null;
-  output_format?: "auto" | "png" | "jpg" | "webp";
+  output_format?: "auto" | "png" | "jpg" | "webp" | "avif" | "tiff" | "gif" | "ico" | "bmp" | "heic" | "heif";
   job_id?: string | null;
 }
 

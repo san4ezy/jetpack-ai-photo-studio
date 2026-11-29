@@ -104,7 +104,7 @@
             </div>
           </header>
 
-          <input id="file-input-multi" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.bmp,.tiff,image/*" hidden />
+          <input id="file-input-multi" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.avif,.tiff,.tif,.gif,.ico,.bmp,.heic,.heif,image/*" hidden />
           <input id="file-input-folder" type="file" webkitdirectory multiple hidden />
 
           <div id="dropzone-area" class="dropzone-area" tabindex="0" role="region" aria-label="Перетягніть зображення або натисніть для вибору">
@@ -118,7 +118,7 @@
                 </svg>
               </div>
               <div class="drop-title">Перетягніть зображення сюди</div>
-              <div class="drop-subtitle">або натисніть по порожньому місцю (PNG, JPG, WEBP, BMP, TIFF)</div>
+              <div class="drop-subtitle">або натисніть по порожньому місцю (PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, HEIF)</div>
             </div>
           </div>
 
@@ -141,11 +141,26 @@
       <section class="right-panel">
         <!-- Secondary Control Panel (matches Control Panel height above Project Folder) -->
         <section class="secondary-control-strip glass-panel" aria-label="Додаткова панель керування">
-          <div id="file-type-group" class="btn-group file-type-group" role="group" aria-label="Формат вихідного файлу">
-            <button type="button" class="btn btn-file-type ext-auto active" data-output-format="auto" title="Автоматичний формат (як оригінал або .PNG для прозорості)" aria-pressed="true">AUTO</button>
-            <button type="button" class="btn btn-file-type ext-png" data-output-format="png" title="Формат збереження .PNG" aria-pressed="false">.PNG</button>
-            <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" title="Формат збереження .JPG" aria-pressed="false">.JPG</button>
-            <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" title="Формат збереження .WEBP" aria-pressed="false">.WEBP</button>
+          <div class="secondary-control-left">
+            <div id="file-type-group" class="btn-group file-type-group" role="group" aria-label="Формат вихідного файлу">
+              <button type="button" class="btn btn-file-type ext-auto active" data-output-format="auto" title="Автоматичний формат (як оригінал або .PNG для прозорості)" aria-pressed="true">AUTO</button>
+              <button type="button" class="btn btn-file-type ext-png" data-output-format="png" title="Формат збереження .PNG" aria-pressed="false">.PNG</button>
+              <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" title="Формат збереження .JPG" aria-pressed="false">.JPG</button>
+              <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" title="Формат збереження .WEBP" aria-pressed="false">.WEBP</button>
+              <button type="button" class="btn btn-file-type ext-avif" data-output-format="avif" title="Формат збереження .AVIF" aria-pressed="false">.AVIF</button>
+              <button type="button" class="btn btn-file-type ext-tiff" data-output-format="tiff" title="Формат збереження .TIFF" aria-pressed="false">.TIFF</button>
+              <button type="button" class="btn btn-file-type ext-gif" data-output-format="gif" title="Формат збереження .GIF" aria-pressed="false">.GIF</button>
+              <button type="button" class="btn btn-file-type ext-ico" data-output-format="ico" title="Формат збереження .ICO (до 256×256)" aria-pressed="false">.ICO</button>
+              <button type="button" class="btn btn-file-type ext-bmp" data-output-format="bmp" title="Формат збереження .BMP" aria-pressed="false">.BMP</button>
+              <button type="button" class="btn btn-file-type ext-heic" data-output-format="heic" title="Формат збереження .HEIC" aria-pressed="false">.HEIC</button>
+              <button type="button" class="btn btn-file-type ext-heif" data-output-format="heif" title="Формат збереження .HEIF" aria-pressed="false">.HEIF</button>
+            </div>
+            <button id="btn-apply-format" type="button" class="btn btn-accent-soft btn-apply-format" disabled title="Оберіть цільовий формат (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF), відмінний від поточного формату файлу">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <span>Apply now</span>
+            </button>
           </div>
           <div id="loupe-controls" class="loupe-controls" role="group" aria-label="Порівняльна подвійна лупа 2x">
             <select id="select-loupe-prev" class="glass-select loupe-version-select" title="Попередня версія для порівняння" aria-label="Попередня версія для лупи" disabled></select>

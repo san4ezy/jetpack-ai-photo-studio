@@ -6,8 +6,10 @@ import {
   resolveStudioAppId,
   sliceToUint8Array,
   STUDIO_APP_ID,
+  SUPPORTED_IMAGE_EXTENSIONS,
 } from '/tmp/ai-photo-studio-test/codec.js';
 import {
+  ALL_OUTPUT_FORMATS,
   clampCropRect,
   computeAnchoredZoomScroll,
   computeCenteredCropRect,
@@ -21,6 +23,7 @@ import {
   computeNormalizedVisibleWindow,
   CROP_ASPECT_PRESETS,
   LOUPE_MAGNIFICATION,
+  normalizeImageFormat,
   resolveDefaultLoupeVersions,
   resolveViewfinderImageState,
   StudioController,
@@ -151,6 +154,16 @@ class MockStudioClient {
     this.calls = [];
     this.listeners = new Map();
     this.openFolderResult = { opened: true, path: '/tmp/app_home', message: null };
+    const allFmts = ['png', 'jpg', 'webp', 'avif', 'tiff', 'gif', 'ico', 'bmp', 'heic', 'heif'];
+    this.toolSupportedFormats = {
+      upscale: [...allFmts],
+      enhance: [...allFmts],
+      remove_bg: [...allFmts],
+      blur_bg: [...allFmts],
+      crop: [...allFmts],
+      resize: [...allFmts],
+      convert: [...allFmts],
+    };
   }
 
   get files() {
@@ -215,6 +228,7 @@ class MockStudioClient {
             can_undo: this.undoStack.length > 0,
             accelerator: 'mps',
             onnx_providers: ['CoreMLExecutionProvider', 'CPUExecutionProvider'],
+            tool_supported_formats: this.toolSupportedFormats,
             files: entries,
           },
           thumbBlob
@@ -1298,4 +1312,207 @@ test('StudioController dual loupe state, lazy version loading, cascade disable, 
   await ctrl.ensureLoupeVersionsLoaded();
   ctrl.dispose();
 });
+
+test('StudioController canApplyFormatNow and applyFormatNow handle auto, matching jpeg/jpg, bmp->png, multi-select, and undo', async () => {
+  assert.equal(normalizeImageFormat('JPEG'), 'jpg');
+  assert.equal(normalizeImageFormat('.PNG'), 'png');
+  assert.equal(normalizeImageFormat('photo-v001.webp'), 'webp');
+
+  const client = new MockStudioClient([
+    makeFileEntry('photo.jpeg', false),
+    makeFileEntry('diagram.bmp', false),
+  ]);
+  const ctrl = new StudioController();
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Active file is photo.jpeg, default outputFormat is 'auto' -> disabled
+  assert.equal(ctrl.activeFile?.filename, 'photo.jpeg');
+  assert.equal(ctrl.getActiveVersionFormat(), 'jpg');
+  assert.equal(ctrl.outputFormat, 'auto');
+  assert.equal(ctrl.canApplyFormatNow, false);
+
+  // Selecting JPG on .jpeg active version -> normalized match -> disabled
+  ctrl.setOutputFormat('jpg');
+  assert.equal(ctrl.canApplyFormatNow, false);
+
+  // Selecting PNG on .jpeg active version -> enabled
+  ctrl.setOutputFormat('png');
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  // Multi-selection active: Apply now stays scoped to activeFile only and preserves active tool
+  ctrl.setTool('crop');
+  ctrl.cycleSelectionMode();
+  ctrl.cycleSelectionMode(); // Select All (photo.jpeg, diagram.bmp)
+  assert.equal(ctrl.selectedOrder.length, 2);
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  await ctrl.applyFormatNow();
+
+  const processCalls = client.calls.filter((c) => c.opcode === 'studio.process');
+  assert.equal(processCalls.length, 1);
+  assert.equal(processCalls[0].meta.tool, 'convert');
+  assert.deepEqual(processCalls[0].meta.filenames, ['photo.jpeg']);
+  assert.equal(processCalls[0].meta.output_format, 'png');
+  assert.equal(ctrl.tool, 'crop');
+
+  // After conversion, active version of photo.jpeg is v001 (.png), so PNG is now disabled while WEBP is enabled
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+  assert.equal(ctrl.activeFile?.output_filename, 'photo-v001.png');
+  assert.equal(ctrl.getActiveVersionFormat(), 'png');
+  assert.equal(ctrl.canApplyFormatNow, false);
+
+  ctrl.setOutputFormat('webp');
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  // Switching to diagram.bmp with PNG selected -> enabled (.bmp != .png)
+  ctrl.cycleSelectionMode(); // Reset selection
+  ctrl.selectSingleFile('diagram.bmp');
+  ctrl.setOutputFormat('png');
+  assert.equal(ctrl.getActiveVersionFormat(), 'bmp');
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  // Undo reverts the convert action on photo.jpeg back to original (.jpeg)
+  assert.equal(ctrl.canUndoAction, true);
+  await ctrl.undoLastAction();
+  ctrl.selectSingleFile('photo.jpeg');
+  assert.equal(ctrl.activeFile?.active_version_id, 'original');
+  assert.equal(ctrl.getActiveVersionFormat(), 'jpg');
+  ctrl.setOutputFormat('png');
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  ctrl.dispose();
+});
+
+test('expanded format extensions, normalizeImageFormat aliases, and canApplyFormatNow work across all 10 formats', async () => {
+  assert.equal(SUPPORTED_IMAGE_EXTENSIONS.length, 12);
+  assert.equal(ALL_OUTPUT_FORMATS.length, 10);
+
+  for (const ext of SUPPORTED_IMAGE_EXTENSIONS) {
+    assert.equal(isSupportedImageFilename(`sample${ext}`), true);
+    assert.equal(isSupportedImageFilename(`SAMPLE${ext.toUpperCase()}`), true);
+  }
+  assert.equal(normalizeImageFormat('TIF'), 'tiff');
+  assert.equal(normalizeImageFormat('.tif'), 'tiff');
+  assert.equal(normalizeImageFormat('JPEG'), 'jpg');
+  assert.equal(normalizeImageFormat('photo.HEIC'), 'heic');
+
+  const client = new MockStudioClient([
+    makeFileEntry('scan.tif', false),
+    makeFileEntry('hero.heic', false),
+    makeFileEntry('anim.gif', false),
+    makeFileEntry('app.ico', false),
+    makeFileEntry('modern.avif', false),
+    makeFileEntry('phone.heif', false),
+  ]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // .tif normalizes to 'tiff', so selecting tiff keeps Apply now disabled, whereas avif enables it
+  assert.equal(ctrl.getActiveVersionFormat(), 'tiff');
+  ctrl.setOutputFormat('tiff');
+  assert.equal(ctrl.canApplyFormatNow, false);
+  ctrl.setOutputFormat('avif');
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  await ctrl.applyFormatNow();
+  assert.equal(ctrl.activeFile?.output_filename, 'scan-v001.avif');
+  assert.equal(ctrl.getActiveVersionFormat(), 'avif');
+  assert.equal(ctrl.canApplyFormatNow, false);
+
+  ctrl.selectSingleFile('hero.heic');
+  ctrl.setOutputFormat('ico');
+  assert.equal(ctrl.canApplyFormatNow, true);
+
+  ctrl.dispose();
+});
+
+test('loadPreview and ensureLoupeVersionsLoaded request for_download: false while fetchVersionBlob requests for_download: true', async () => {
+  const client = new MockStudioClient([makeFileEntry('photo.heic', true)]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  const previewCall = client.calls.find((c) => c.opcode === 'studio.get_image');
+  assert.ok(previewCall);
+  assert.equal(previewCall.meta.for_download, false);
+
+  ctrl.setLoupeEnabled(true);
+  await ctrl.ensureLoupeVersionsLoaded();
+  const loupeCall = client.calls.filter((c) => c.opcode === 'studio.get_image').at(-1);
+  assert.equal(loupeCall.meta.for_download, false);
+
+  await ctrl.fetchVersionBlob('photo.heic', 'original');
+  const downloadCall = client.calls.filter((c) => c.opcode === 'studio.get_image').at(-1);
+  assert.equal(downloadCall.meta.for_download, true);
+
+  await ctrl.fetchVersionBlob('photo.heic', 'output', 'v001');
+  const downloadOutCall = client.calls.filter((c) => c.opcode === 'studio.get_image').at(-1);
+  assert.equal(downloadOutCall.meta.for_download, true);
+
+  ctrl.dispose();
+});
+
+test('getUnsupportedToolFormatInfo blocks Process and Process All on incompatible formats while keeping Apply now enabled', async () => {
+  const client = new MockStudioClient([
+    makeFileEntry('mobile.heic', false),
+    makeFileEntry('desktop.png', false),
+  ]);
+  client.toolSupportedFormats = {
+    upscale: ['png', 'jpg', 'webp'],
+    enhance: ['png', 'jpg', 'webp', 'tiff', 'bmp', 'avif', 'gif', 'ico', 'heic', 'heif'],
+    remove_bg: ['png', 'jpg', 'webp'],
+    blur_bg: ['png', 'jpg', 'webp'],
+    crop: ['png', 'jpg', 'webp', 'tiff', 'bmp', 'avif', 'gif', 'ico', 'heic', 'heif'],
+    resize: ['png', 'jpg', 'webp', 'tiff', 'bmp', 'avif', 'gif', 'ico', 'heic', 'heif'],
+    convert: ['png', 'jpg', 'webp', 'avif', 'tiff', 'gif', 'ico', 'bmp', 'heic', 'heif'],
+  };
+
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Active file is mobile.heic, active tool is 'upscale' (only png, jpg, webp) -> blocked!
+  const info = ctrl.getUnsupportedToolFormatInfo();
+  assert.deepEqual(info, {
+    tool: 'upscale',
+    activeFormat: 'heic',
+    supportedFormats: ['png', 'jpg', 'webp'],
+  });
+  assert.equal(ctrl.canProcessCurrent, false);
+
+  // Switching to a tool that supports HEIC ('crop') unblocks canProcessCurrent
+  ctrl.setTool('crop');
+  assert.equal(ctrl.getUnsupportedToolFormatInfo(), null);
+  assert.equal(ctrl.canProcessCurrent, true);
+
+  // Back to 'upscale': even in Select All (mobile.heic + desktop.png), canProcessAll is blocked
+  ctrl.setTool('upscale');
+  ctrl.cycleSelectionMode();
+  ctrl.cycleSelectionMode(); // Select All
+  assert.equal(ctrl.canProcessAll, false);
+
+  // Convert mobile.heic -> PNG via Apply now (which stays enabled!)
+  ctrl.setOutputFormat('png');
+  assert.equal(ctrl.canApplyFormatNow, true);
+  await ctrl.applyFormatNow();
+
+  // Now mobile.heic active version is v001 (.png), so both single Process and Process All unblock
+  assert.equal(ctrl.getUnsupportedToolFormatInfo(), null);
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.equal(ctrl.canProcessAll, true);
+
+  ctrl.dispose();
+});
+
 
