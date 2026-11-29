@@ -52,8 +52,13 @@ function normalizeExtClass(ext: string): string {
   if (lower === 'png') return 'png';
   if (lower === 'jpg' || lower === 'jpeg') return 'jpg';
   if (lower === 'webp') return 'webp';
+  if (lower === 'avif') return 'avif';
   if (lower === 'bmp') return 'bmp';
   if (lower === 'tiff' || lower === 'tif') return 'tiff';
+  if (lower === 'gif') return 'gif';
+  if (lower === 'ico') return 'ico';
+  if (lower === 'heic') return 'heic';
+  if (lower === 'heif') return 'heif';
   return 'other';
 }
 
@@ -157,13 +162,6 @@ const SVG_RESET_SEL = `
   </svg>
 `;
 
-const SVG_WORK = `
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <circle cx="12" cy="12" r="9" />
-    <polyline points="9 12 11 14 15 10" />
-  </svg>
-`;
-
 const SVG_DOWNLOAD = `
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -237,6 +235,7 @@ function bootstrapStudioApp(): void {
   const toolButtons = document.getElementById('tool-buttons')!;
   const toolOptionsEl = document.getElementById('tool-options')!;
   const fileTypeGroup = document.getElementById('file-type-group')!;
+  const btnApplyFormat = document.getElementById('btn-apply-format') as HTMLButtonElement;
   const selectLoupePrev = document.getElementById('select-loupe-prev') as HTMLSelectElement;
   const selectLoupeNext = document.getElementById('select-loupe-next') as HTMLSelectElement;
   const btnLoupeToggle = document.getElementById('btn-loupe-toggle') as HTMLButtonElement;
@@ -422,9 +421,9 @@ function bootstrapStudioApp(): void {
             const ext = v.filename.split('.').pop() || file.extension;
             return `
               <div class="version-card ${v.isActiveWork ? 'is-working' : ''}">
-                <div class="version-preview-box">
-                  ${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(v.label)}" />` : ''}
-                </div>
+                <button type="button" class="version-preview-box" data-ver-work="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="Взяти в роботу (${escapeHtml(v.label)})" aria-label="Взяти версію ${escapeHtml(v.label)} в роботу">
+                  ${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(v.label)}" draggable="false" />` : ''}
+                </button>
                 <div class="version-card-footer">
                   <div class="version-card-meta" title="${escapeHtml(v.filename)}">
                     <div class="version-card-label">
@@ -435,9 +434,6 @@ function bootstrapStudioApp(): void {
                     <div class="version-card-sub">${v.width}×${v.height} · ${formatBytes(v.sizeBytes)}</div>
                   </div>
                   <div class="btn-group" role="group" aria-label="Дії з версією">
-                    <button type="button" class="btn btn-accent-soft btn-icon-sm" data-ver-work="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="Взяти в роботу" aria-label="Взяти в роботу">
-                      ${SVG_WORK}
-                    </button>
                     <button type="button" class="btn btn-ghost btn-icon-sm" data-ver-download="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="Скачати версію" aria-label="Скачати версію">
                       ${SVG_DOWNLOAD}
                     </button>
@@ -511,8 +507,13 @@ function bootstrapStudioApp(): void {
     const active = controller.activeFile;
     const srcDims = controller.getActiveSourceDimensions();
     const srcHint = srcDims ? `${srcDims.width}×${srcDims.height}` : 'px';
+    const unsupported = controller.getUnsupportedToolFormatInfo();
+    const compatKey = unsupported
+      ? `unsupported:${unsupported.activeFormat}:${unsupported.supportedFormats.join(',')}`
+      : 'compat:ok';
     const nextKey = [
       controller.tool,
+      compatKey,
       controller.upscaleScale,
       controller.accelerator,
       controller.removeBgMode,
@@ -572,14 +573,44 @@ function bootstrapStudioApp(): void {
     };
 
     if (nextKey === lastToolOptionsKey && toolOptionsEl.childElementCount > 0) {
-      if (controller.tool === 'crop') {
-        syncCropControls();
-      } else if (controller.tool === 'resize') {
-        syncResizeControls();
+      if (!unsupported) {
+        if (controller.tool === 'crop') {
+          syncCropControls();
+        } else if (controller.tool === 'resize') {
+          syncResizeControls();
+        }
       }
       return;
     }
     lastToolOptionsKey = nextKey;
+
+    if (unsupported) {
+      const supportedChips =
+        unsupported.supportedFormats.length > 0
+          ? unsupported.supportedFormats
+              .map((fmt) => `<span class="tool-format-chip">.${escapeHtml(fmt.toUpperCase())}</span>`)
+              .join('')
+          : '<span class="muted-meta">Немає доступних форматів</span>';
+      toolOptionsEl.innerHTML = `
+        <div class="tool-format-warning" role="alert">
+          <svg class="tool-format-warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+            <line x1="12" y1="9" x2="12" y2="13" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+          <div class="tool-format-warning-body">
+            <div class="tool-format-warning-text">
+              Обраний інструмент не може працювати з форматом <strong>.${escapeHtml(unsupported.activeFormat.toUpperCase())}</strong>. Спочатку виконайте конвертацію в підтримуваний формат (оберіть формат угорі та натисніть <strong>Apply now</strong>).
+            </div>
+            <div class="tool-format-warning-formats">
+              <span class="tool-format-warning-label">Підтримувані формати:</span>
+              ${supportedChips}
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
 
     if (controller.tool === 'upscale') {
       toolOptionsEl.innerHTML = `
@@ -1566,8 +1597,31 @@ function bootstrapStudioApp(): void {
       btn.classList.toggle('active', isFmt);
       btn.setAttribute('aria-pressed', isFmt ? 'true' : 'false');
     });
+    btnApplyFormat.disabled = !controller.canApplyFormatNow;
+    if (!controller.activeFile) {
+      btnApplyFormat.title = 'Оберіть файл для конвертації формату';
+    } else if (controller.outputFormat === 'auto') {
+      btnApplyFormat.title =
+        'Оберіть цільовий формат (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF) замість AUTO, щоб зберегти нову версію';
+    } else if (
+      controller.getActiveVersionFormat(controller.activeFile) === controller.outputFormat
+    ) {
+      btnApplyFormat.title = `Поточна активна версія вже у форматі .${controller.outputFormat.toUpperCase()}`;
+    } else {
+      btnApplyFormat.title = `Зберегти поточну версію у форматі .${controller.outputFormat.toUpperCase()} як нову версію`;
+    }
+    const unsupportedActive = controller.getUnsupportedToolFormatInfo();
     btnProcess.disabled = !controller.canProcessCurrent;
+    btnProcess.title = unsupportedActive
+      ? `Спочатку конвертуйте файл із .${unsupportedActive.activeFormat.toUpperCase()} у підтримуваний формат`
+      : 'Обробити поточний файл (Process)';
     btnProcessAll.disabled = !controller.canProcessAll;
+    const unsupportedSelected = controller.selectedFiles
+      .map((f) => controller.getUnsupportedToolFormatInfo(controller.tool, f))
+      .find((info) => info !== null);
+    btnProcessAll.title = unsupportedSelected
+      ? `Серед вибраних файлів є несумісний формат (.${unsupportedSelected.activeFormat.toUpperCase()}). Спочатку конвертуйте його`
+      : 'Обробити всі вибрані файли (Process All)';
     btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;
@@ -1757,6 +1811,13 @@ function bootstrapStudioApp(): void {
         controller.setOutputFormat(nextFormat);
       }
     });
+  });
+  btnApplyFormat.addEventListener('click', async () => {
+    try {
+      await controller.applyFormatNow();
+    } catch (err: any) {
+      showToast(err?.message || String(err), true);
+    }
   });
   btnLoupeToggle.addEventListener('click', () => {
     controller.toggleLoupe();

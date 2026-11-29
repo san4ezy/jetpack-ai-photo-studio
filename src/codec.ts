@@ -3,8 +3,14 @@ export const SUPPORTED_IMAGE_EXTENSIONS = [
   '.jpg',
   '.jpeg',
   '.webp',
-  '.bmp',
+  '.avif',
   '.tiff',
+  '.tif',
+  '.gif',
+  '.ico',
+  '.bmp',
+  '.heic',
+  '.heif',
 ] as const;
 
 export interface DecodedEnvelope<TMeta> {

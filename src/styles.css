@@ -367,6 +367,12 @@ body::before {
   color: #7be88c;
 }
 
+.ext-badge.ext-avif {
+  background: rgba(100, 210, 255, 0.22);
+  border-color: rgba(112, 215, 255, 0.45);
+  color: #8ee3ff;
+}
+
 .ext-badge.ext-bmp {
   background: rgba(191, 90, 242, 0.22);
   border-color: rgba(208, 128, 255, 0.45);
@@ -377,6 +383,30 @@ body::before {
   background: rgba(255, 55, 95, 0.22);
   border-color: rgba(255, 99, 132, 0.45);
   color: #ff9eb5;
+}
+
+.ext-badge.ext-gif {
+  background: rgba(255, 214, 10, 0.2);
+  border-color: rgba(255, 214, 10, 0.45);
+  color: #ffe57a;
+}
+
+.ext-badge.ext-ico {
+  background: rgba(94, 92, 230, 0.24);
+  border-color: rgba(125, 122, 255, 0.48);
+  color: #b4b2ff;
+}
+
+.ext-badge.ext-heic {
+  background: rgba(255, 100, 130, 0.22);
+  border-color: rgba(255, 128, 154, 0.45);
+  color: #ffb3c4;
+}
+
+.ext-badge.ext-heif {
+  background: rgba(48, 209, 195, 0.22);
+  border-color: rgba(70, 224, 210, 0.45);
+  color: #85f2e6;
 }
 
 .ext-badge.ext-other {
@@ -557,6 +587,7 @@ body::before {
 .version-preview-box {
   width: 100%;
   height: 124px;
+  padding: 0;
   border-radius: 9px;
   overflow: hidden;
   background: repeating-conic-gradient(rgba(255,255,255,0.05) 0% 25%, rgba(0,0,0,0.22) 0% 50%) 50% / 14px 14px;
@@ -564,6 +595,20 @@ body::before {
   display: flex;
   align-items: center;
   justify-content: center;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
+}
+
+.version-preview-box:hover:not(:disabled),
+.version-preview-box:focus-visible {
+  border-color: var(--accent-blue-border);
+  box-shadow: 0 0 0 1px rgba(10, 132, 255, 0.35);
+  outline: none;
+}
+
+.version-preview-box:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 
 .version-preview-box img {
@@ -571,6 +616,7 @@ body::before {
   height: 100%;
   object-fit: contain;
   display: block;
+  pointer-events: none;
 }
 
 .version-card-footer {
@@ -681,10 +727,14 @@ body::before {
   flex-wrap: wrap;
 }
 
+.file-type-group {
+  flex-wrap: wrap;
+}
+
 .file-type-group .btn-file-type {
-  height: 30px;
-  padding: 0 11px;
-  font-size: 11px;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 10.5px;
   font-weight: 750;
   font-family: var(--font-mono);
   letter-spacing: 0.03em;
@@ -730,6 +780,107 @@ body::before {
   background: rgba(50, 215, 75, 0.2);
   border-color: rgba(50, 215, 75, 0.45);
   color: #7be88c;
+}
+
+.file-type-group .btn-file-type.ext-avif {
+  color: rgba(142, 227, 255, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-avif:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-avif.active {
+  background: rgba(100, 210, 255, 0.22);
+  border-color: rgba(112, 215, 255, 0.45);
+  color: #8ee3ff;
+}
+
+.file-type-group .btn-file-type.ext-tiff {
+  color: rgba(255, 158, 181, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-tiff:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-tiff.active {
+  background: rgba(255, 55, 95, 0.22);
+  border-color: rgba(255, 99, 132, 0.45);
+  color: #ff9eb5;
+}
+
+.file-type-group .btn-file-type.ext-gif {
+  color: rgba(255, 229, 122, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-gif:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-gif.active {
+  background: rgba(255, 214, 10, 0.2);
+  border-color: rgba(255, 214, 10, 0.45);
+  color: #ffe57a;
+}
+
+.file-type-group .btn-file-type.ext-ico {
+  color: rgba(180, 178, 255, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-ico:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-ico.active {
+  background: rgba(94, 92, 230, 0.24);
+  border-color: rgba(125, 122, 255, 0.48);
+  color: #b4b2ff;
+}
+
+.file-type-group .btn-file-type.ext-bmp {
+  color: rgba(227, 168, 255, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-bmp:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-bmp.active {
+  background: rgba(191, 90, 242, 0.22);
+  border-color: rgba(208, 128, 255, 0.45);
+  color: #e3a8ff;
+}
+
+.file-type-group .btn-file-type.ext-heic {
+  color: rgba(255, 179, 196, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-heic:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-heic.active {
+  background: rgba(255, 100, 130, 0.22);
+  border-color: rgba(255, 128, 154, 0.45);
+  color: #ffb3c4;
+}
+
+.file-type-group .btn-file-type.ext-heif {
+  color: rgba(133, 242, 230, 0.82);
+}
+
+.file-type-group .btn-file-type.ext-heif:hover:not(:disabled),
+.file-type-group .btn-file-type.ext-heif.active {
+  background: rgba(48, 209, 195, 0.22);
+  border-color: rgba(70, 224, 210, 0.45);
+  color: #85f2e6;
+}
+
+.secondary-control-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.btn-apply-format {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 650;
+  gap: 5px;
+  color: #dbeeff;
+}
+
+.btn-apply-format:hover:not(:disabled) {
+  background: rgba(10, 132, 255, 0.34);
+  border-color: rgba(100, 178, 255, 0.65);
+  color: #ffffff;
 }
 
 .loupe-controls {
@@ -853,6 +1004,65 @@ body::before {
   flex-wrap: wrap;
   flex: 1;
   min-width: 0;
+}
+
+.tool-format-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(255, 159, 10, 0.14);
+  border: 1px solid rgba(255, 179, 64, 0.42);
+  color: #ffe2ad;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.tool-format-warning-icon {
+  flex-shrink: 0;
+  color: #ffb340;
+  margin-top: 1px;
+}
+
+.tool-format-warning-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tool-format-warning-text {
+  color: #ffe9c2;
+  font-weight: 500;
+}
+
+.tool-format-warning-formats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tool-format-warning-label {
+  font-size: 10.5px;
+  color: rgba(255, 226, 173, 0.8);
+  margin-right: 2px;
+}
+
+.tool-format-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  letter-spacing: 0.03em;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #fff;
 }
 
 .option-row {
