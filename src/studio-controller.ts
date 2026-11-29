@@ -24,7 +24,39 @@ import type {
   StudioUploadResult,
 } from './jetpack-env.js';
 
-export type StudioTool = 'upscale' | 'enhance' | 'remove_bg' | 'blur_bg' | 'crop' | 'resize';
+export type StudioTool =
+  | 'upscale'
+  | 'enhance'
+  | 'remove_bg'
+  | 'blur_bg'
+  | 'crop'
+  | 'resize'
+  | 'magic_eraser'
+  | 'watermark_remover';
+
+export type SecondaryPanelTab = 'file_type' | 'loupe' | 'mask';
+export type LoupeMagnification = 2 | 4 | 8;
+export type MaskBrushShape = 'circle' | 'square' | 'rect';
+
+export function isMaskAwareTool(tool: StudioTool | StudioProcessMeta['tool']): boolean {
+  return tool === 'magic_eraser' || tool === 'watermark_remover';
+}
+
+export interface StudioFileMaskState {
+  enabled: boolean;
+  hasContent: boolean;
+  width: number;
+  height: number;
+  alphaBuffer: Uint8Array | null;
+  maskPngBytes: Uint8Array | null;
+}
+
+export interface ToolMaskGuidanceInfo {
+  status: 'required_missing' | 'active' | 'auto' | 'none';
+  enabled: boolean;
+  hasContent: boolean;
+}
+
 export type StudioOutputFormat =
   | 'auto'
   | 'png'
@@ -633,12 +665,155 @@ export interface StudioRpcClient {
   isConnected(): boolean;
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Bytes(data: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < data.byteLength; i += 1) {
+    c = PNG_CRC32_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function adler32Bytes(data: Uint8Array): number {
+  let s1 = 1;
+  let s2 = 0;
+  for (let i = 0; i < data.byteLength; i += 1) {
+    s1 = (s1 + data[i]) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  return ((s2 << 16) | s1) >>> 0;
+}
+
+function makePngChunk(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + payload.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, payload.byteLength, false);
+  for (let i = 0; i < 4; i += 1) {
+    out[4 + i] = type.charCodeAt(i);
+  }
+  out.set(payload, 8);
+  const crc = crc32Bytes(out.subarray(4, 8 + payload.byteLength));
+  view.setUint32(8 + payload.byteLength, crc, false);
+  return out;
+}
+
+export function encodeGrayscalePng(alphaBuffer: Uint8Array, width: number, height: number): Uint8Array {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const rowStride = w + 1;
+  const raw = new Uint8Array(rowStride * h);
+  for (let y = 0; y < h; y += 1) {
+    raw[y * rowStride] = 0; // filter type 0
+    const srcStart = y * w;
+    const srcEnd = Math.min(alphaBuffer.byteLength, srcStart + w);
+    if (srcEnd > srcStart) {
+      raw.set(alphaBuffer.subarray(srcStart, srcEnd), y * rowStride + 1);
+    }
+  }
+
+  // Zlib stream using uncompressed DEFLATE blocks (max 65535 bytes per block)
+  const blockCount = Math.max(1, Math.ceil(raw.byteLength / 65535));
+  const zlibData = new Uint8Array(2 + raw.byteLength + blockCount * 5 + 4);
+  zlibData[0] = 0x78;
+  zlibData[1] = 0x01;
+  let zOff = 2;
+  let rawOff = 0;
+  while (rawOff < raw.byteLength || blockCount === 0) {
+    const chunkLen = Math.min(65535, raw.byteLength - rawOff);
+    const isFinal = rawOff + chunkLen >= raw.byteLength ? 1 : 0;
+    zlibData[zOff++] = isFinal;
+    zlibData[zOff++] = chunkLen & 0xff;
+    zlibData[zOff++] = (chunkLen >>> 8) & 0xff;
+    const nlen = (~chunkLen) & 0xffff;
+    zlibData[zOff++] = nlen & 0xff;
+    zlibData[zOff++] = (nlen >>> 8) & 0xff;
+    if (chunkLen > 0) {
+      zlibData.set(raw.subarray(rawOff, rawOff + chunkLen), zOff);
+      zOff += chunkLen;
+      rawOff += chunkLen;
+    }
+    if (rawOff >= raw.byteLength) break;
+  }
+  const adler = adler32Bytes(raw);
+  const zView = new DataView(zlibData.buffer);
+  zView.setUint32(zOff, adler, false);
+
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, w, false);
+  ihdrView.setUint32(4, h, false);
+  ihdr[8] = 8; // bit depth 8
+  ihdr[9] = 0; // grayscale
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdrChunk = makePngChunk('IHDR', ihdr);
+  const idatChunk = makePngChunk('IDAT', zlibData.subarray(0, zOff + 4));
+  const iendChunk = makePngChunk('IEND', new Uint8Array(0));
+
+  const png = new Uint8Array(
+    sig.byteLength + ihdrChunk.byteLength + idatChunk.byteLength + iendChunk.byteLength
+  );
+  let off = 0;
+  png.set(sig, off);
+  off += sig.byteLength;
+  png.set(ihdrChunk, off);
+  off += ihdrChunk.byteLength;
+  png.set(idatChunk, off);
+  off += idatChunk.byteLength;
+  png.set(iendChunk, off);
+  return png;
+}
+
+export function resampleAlphaMask(
+  src: Uint8Array,
+  srcWidth: number,
+  srcHeight: number,
+  dstWidth: number,
+  dstHeight: number
+): Uint8Array {
+  const sw = Math.max(1, Math.round(srcWidth));
+  const sh = Math.max(1, Math.round(srcHeight));
+  const dw = Math.max(1, Math.round(dstWidth));
+  const dh = Math.max(1, Math.round(dstHeight));
+  const dst = new Uint8Array(dw * dh);
+  if (sw === dw && sh === dh && src.byteLength >= sw * sh) {
+    dst.set(src.subarray(0, sw * sh));
+    return dst;
+  }
+  for (let y = 0; y < dh; y += 1) {
+    const sy = Math.min(sh - 1, Math.floor((y * sh) / dh));
+    const srcRow = sy * sw;
+    const dstRow = y * dw;
+    for (let x = 0; x < dw; x += 1) {
+      const sx = Math.min(sw - 1, Math.floor((x * sw) / dw));
+      const idx = srcRow + sx;
+      dst[dstRow + x] = idx < src.byteLength ? src[idx] : 0;
+    }
+  }
+  return dst;
+}
+
 export interface StudioControllerHooks {
   onChange?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
   createObjectUrl?: (bytes: Uint8Array, mimeType: string) => string;
   revokeObjectUrl?: (url: string) => void;
   copyToClipboard?: (text: string) => Promise<boolean> | boolean;
+  encodeMaskPng?: (alphaBuffer: Uint8Array, width: number, height: number) => Uint8Array;
 }
 
 function defaultCreateObjectUrl(bytes: Uint8Array, mimeType: string): string {
@@ -695,6 +870,11 @@ export class StudioController {
   private readonly createObjectUrl: (bytes: Uint8Array, mimeType: string) => string;
   private readonly revokeObjectUrl: (url: string) => void;
   private readonly copyToClipboardHook: (text: string) => Promise<boolean> | boolean;
+  private readonly encodeMaskPngHook: (
+    alphaBuffer: Uint8Array,
+    width: number,
+    height: number
+  ) => Uint8Array;
 
   public files: StudioFileView[] = [];
   public workingDir: string = '';
@@ -723,6 +903,7 @@ export class StudioController {
   public resizeWidth: string = '1024';
   public resizeHeight: string = '';
 
+  public activeSecondaryTab: SecondaryPanelTab = 'file_type';
   public outputFormat: StudioOutputFormat = 'auto';
 
   public isWorkerRunning: boolean = false;
@@ -734,9 +915,13 @@ export class StudioController {
   public canvasZoomMode: CanvasZoomMode = 'auto';
   public canvasZoom: number = 1;
   public loupeEnabled: boolean = false;
+  public loupeMagnification: LoupeMagnification = 2;
   public loupePrevVersionId: string | null = null;
   public loupeNextVersionId: string | null = null;
+  public maskBrushSize: number = 28;
+  public maskShape: MaskBrushShape = 'circle';
 
+  private fileMasks = new Map<string, StudioFileMaskState>();
   private activePreview: StudioPreviewUrls | null = null;
   private previewCache = new Map<string, StudioPreviewUrls>();
   private versionThumbCache = new Map<string, Map<string, string>>();
@@ -751,6 +936,7 @@ export class StudioController {
     this.createObjectUrl = hooks.createObjectUrl ?? defaultCreateObjectUrl;
     this.revokeObjectUrl = hooks.revokeObjectUrl ?? defaultRevokeObjectUrl;
     this.copyToClipboardHook = hooks.copyToClipboard ?? defaultCopyToClipboard;
+    this.encodeMaskPngHook = hooks.encodeMaskPng ?? encodeGrayscalePng;
   }
 
   public setClient(client: StudioRpcClient | null): void {
@@ -939,13 +1125,39 @@ export class StudioController {
     return null;
   }
 
+  public getToolMaskGuidanceInfo(
+    tool: StudioTool = this.tool,
+    file: StudioFileEntry | null = this.activeFile
+  ): ToolMaskGuidanceInfo {
+    const fname = file?.filename ?? null;
+    const enabled = this.isMaskEnabled(fname);
+    const hasContent = this.hasMaskContent(fname);
+    if (tool === 'magic_eraser') {
+      return {
+        status: enabled && hasContent ? 'active' : 'required_missing',
+        enabled,
+        hasContent,
+      };
+    }
+    if (tool === 'watermark_remover') {
+      return {
+        status: enabled && hasContent ? 'active' : 'auto',
+        enabled,
+        hasContent,
+      };
+    }
+    return { status: 'none', enabled, hasContent };
+  }
+
   public get canProcessCurrent(): boolean {
-    return (
-      this.isWorkerRunning &&
-      !this.isBusy &&
-      this.activeFile !== null &&
-      this.getUnsupportedToolFormatInfo(this.tool, this.activeFile) === null
-    );
+    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (this.getUnsupportedToolFormatInfo(this.tool, this.activeFile) !== null) {
+      return false;
+    }
+    if (this.tool === 'magic_eraser' && !this.isMaskActiveAndNonEmpty(this.activeFile.filename)) {
+      return false;
+    }
+    return true;
   }
 
   public get canProcessAll(): boolean {
@@ -959,7 +1171,13 @@ export class StudioController {
     }
     const selected = this.selectedFiles;
     if (selected.length === 0) return false;
-    return selected.every((file) => this.getUnsupportedToolFormatInfo(this.tool, file) === null);
+    return selected.every((file) => {
+      if (this.getUnsupportedToolFormatInfo(this.tool, file) !== null) return false;
+      if (this.tool === 'magic_eraser' && !this.isMaskActiveAndNonEmpty(file.filename)) {
+        return false;
+      }
+      return true;
+    });
   }
 
   public getActiveVersionFormat(file: StudioFileEntry | null = this.activeFile): string {
@@ -1275,6 +1493,237 @@ export class StudioController {
     if (this.outputFormat === format) return;
     this.outputFormat = format;
     this.notify();
+  }
+
+  public setSecondaryTab(tab: SecondaryPanelTab): void {
+    if (this.activeSecondaryTab === tab) return;
+    this.activeSecondaryTab = tab;
+    this.notify();
+  }
+
+  public getSecondaryTabFileTypeBadge(): string {
+    return this.outputFormat === 'auto' ? 'Auto' : `.${this.outputFormat.toUpperCase()}`;
+  }
+
+  public getSecondaryTabLoupeBadge(): string | null {
+    if (!this.loupeEnabled || !this.canUseLoupe) return null;
+    return `${this.loupeMagnification}x`;
+  }
+
+  public getSecondaryTabMaskBadge(): string | null {
+    return this.isMaskEnabled() ? 'ON' : null;
+  }
+
+  public setLoupeMagnification(mag: LoupeMagnification): void {
+    if (mag !== 2 && mag !== 4 && mag !== 8) return;
+    if (this.loupeMagnification === mag) return;
+    this.loupeMagnification = mag;
+    this.notify();
+  }
+
+  // --- Per-File Mask Management ---
+
+  public getActiveSourceDimensionsForFile(filename: string | null): { width: number; height: number } | null {
+    if (!filename) return null;
+    const file = this.files.find((f) => f.filename === filename);
+    if (!file) return null;
+    const width = Math.max(
+      1,
+      file.is_processed && file.output_width ? file.output_width : file.width
+    );
+    const height = Math.max(
+      1,
+      file.is_processed && file.output_height ? file.output_height : file.height
+    );
+    return { width, height };
+  }
+
+  public getMaskState(filename: string | null = this.activeFilename): StudioFileMaskState | null {
+    if (!filename) return null;
+    return this.fileMasks.get(filename) ?? null;
+  }
+
+  public isMaskEnabled(filename: string | null = this.activeFilename): boolean {
+    if (!filename) return false;
+    return this.fileMasks.get(filename)?.enabled ?? false;
+  }
+
+  public hasMaskContent(filename: string | null = this.activeFilename): boolean {
+    if (!filename) return false;
+    return this.fileMasks.get(filename)?.hasContent ?? false;
+  }
+
+  public isMaskActiveAndNonEmpty(filename: string | null = this.activeFilename): boolean {
+    if (!filename) return false;
+    const st = this.fileMasks.get(filename);
+    if (!st || !st.enabled || !st.hasContent) return false;
+    if (st.maskPngBytes && st.maskPngBytes.byteLength > 0) return true;
+    if (st.alphaBuffer) {
+      for (let i = 0; i < st.alphaBuffer.byteLength; i += 1) {
+        if (st.alphaBuffer[i] > 16) return true;
+      }
+    }
+    return false;
+  }
+
+  public setMaskEnabled(enabled: boolean, filename: string | null = this.activeFilename): void {
+    if (!filename) return;
+    const existing = this.fileMasks.get(filename);
+    if (existing) {
+      if (existing.enabled === enabled) return;
+      existing.enabled = enabled;
+    } else {
+      const dims = this.getActiveSourceDimensionsForFile(filename) ?? { width: 0, height: 0 };
+      this.fileMasks.set(filename, {
+        enabled,
+        hasContent: false,
+        width: dims.width,
+        height: dims.height,
+        alphaBuffer: null,
+        maskPngBytes: null,
+      });
+    }
+    this.notify();
+  }
+
+  public toggleMask(filename: string | null = this.activeFilename): void {
+    this.setMaskEnabled(!this.isMaskEnabled(filename), filename);
+  }
+
+  public setMaskBrushSize(size: number): void {
+    const clamped = Math.max(6, Math.min(160, Math.round(size)));
+    if (this.maskBrushSize === clamped) return;
+    this.maskBrushSize = clamped;
+    this.notify();
+  }
+
+  public setMaskShape(shape: MaskBrushShape): void {
+    if (this.maskShape === shape) return;
+    this.maskShape = shape;
+    this.notify();
+  }
+
+  public setFileMaskData(
+    filename: string,
+    data: {
+      width: number;
+      height: number;
+      alphaBuffer?: Uint8Array | null;
+      maskPngBytes?: Uint8Array | null;
+      hasContent?: boolean;
+      enabled?: boolean;
+    }
+  ): void {
+    const existing = this.fileMasks.get(filename);
+    const width = Math.max(1, Math.round(data.width));
+    const height = Math.max(1, Math.round(data.height));
+    const alphaBuffer = data.alphaBuffer !== undefined ? data.alphaBuffer : existing?.alphaBuffer ?? null;
+    let hasContent = data.hasContent;
+    if (hasContent === undefined) {
+      if (alphaBuffer) {
+        hasContent = false;
+        for (let i = 0; i < alphaBuffer.byteLength; i += 1) {
+          if (alphaBuffer[i] > 16) {
+            hasContent = true;
+            break;
+          }
+        }
+      } else {
+        hasContent = Boolean(data.maskPngBytes && data.maskPngBytes.byteLength > 0);
+      }
+    }
+    let maskPngBytes =
+      data.maskPngBytes !== undefined ? data.maskPngBytes : existing?.maskPngBytes ?? null;
+    if (hasContent && (!maskPngBytes || maskPngBytes.byteLength === 0) && alphaBuffer) {
+      maskPngBytes = this.encodeMaskPngHook(alphaBuffer, width, height);
+    }
+    if (!hasContent) {
+      maskPngBytes = null;
+    }
+    this.fileMasks.set(filename, {
+      enabled: data.enabled !== undefined ? data.enabled : existing?.enabled ?? false,
+      hasContent,
+      width,
+      height,
+      alphaBuffer: hasContent ? alphaBuffer : null,
+      maskPngBytes,
+    });
+    this.notify();
+  }
+
+  public clearMask(filename: string | null = this.activeFilename): void {
+    if (!filename) return;
+    const existing = this.fileMasks.get(filename);
+    if (!existing) return;
+    if (!existing.hasContent && !existing.alphaBuffer && !existing.maskPngBytes) return;
+    const dims = this.getActiveSourceDimensionsForFile(filename);
+    this.fileMasks.set(filename, {
+      enabled: existing.enabled,
+      hasContent: false,
+      width: dims?.width ?? existing.width,
+      height: dims?.height ?? existing.height,
+      alphaBuffer: null,
+      maskPngBytes: null,
+    });
+    this.notify();
+  }
+
+  public syncMaskDimensionsForFile(filename: string): void {
+    const st = this.fileMasks.get(filename);
+    if (!st) return;
+    const dims = this.getActiveSourceDimensionsForFile(filename);
+    if (!dims) return;
+    if (st.width === dims.width && st.height === dims.height) return;
+
+    if (st.hasContent && st.alphaBuffer && st.width > 0 && st.height > 0) {
+      const resampled = resampleAlphaMask(
+        st.alphaBuffer,
+        st.width,
+        st.height,
+        dims.width,
+        dims.height
+      );
+      let anyNonZero = false;
+      for (let i = 0; i < resampled.byteLength; i += 1) {
+        if (resampled[i] > 16) {
+          anyNonZero = true;
+          break;
+        }
+      }
+      st.width = dims.width;
+      st.height = dims.height;
+      st.hasContent = anyNonZero;
+      st.alphaBuffer = anyNonZero ? resampled : null;
+      st.maskPngBytes = anyNonZero
+        ? this.encodeMaskPngHook(resampled, dims.width, dims.height)
+        : null;
+    } else {
+      st.width = dims.width;
+      st.height = dims.height;
+    }
+  }
+
+  private getMaskPayloadForFile(
+    filename: string,
+    toolToRun: StudioProcessMeta['tool']
+  ): Uint8Array | undefined {
+    if (toolToRun === 'convert' || !isMaskAwareTool(toolToRun)) {
+      return undefined;
+    }
+    if (!this.isMaskActiveAndNonEmpty(filename)) {
+      return undefined;
+    }
+    const st = this.fileMasks.get(filename);
+    if (!st) return undefined;
+    if (st.maskPngBytes && st.maskPngBytes.byteLength > 0) {
+      return st.maskPngBytes;
+    }
+    if (st.alphaBuffer && st.width > 0 && st.height > 0) {
+      const encoded = this.encodeMaskPngHook(st.alphaBuffer, st.width, st.height);
+      st.maskPngBytes = encoded;
+      return encoded;
+    }
+    return undefined;
   }
 
   public syncLoupeVersionsForActiveFile(forceDefault = false): void {
@@ -1761,6 +2210,9 @@ export class StudioController {
           crop_h: null,
         };
       }
+      case 'magic_eraser':
+      case 'watermark_remover':
+        return {};
     }
   }
 
@@ -1793,6 +2245,14 @@ export class StudioController {
       if (!validSet.has(cachedName)) {
         this.clearVersionImageCache(cachedName);
       }
+    }
+    for (const maskedName of Array.from(this.fileMasks.keys())) {
+      if (!validSet.has(maskedName)) {
+        this.fileMasks.delete(maskedName);
+      }
+    }
+    for (const f of this.files) {
+      this.syncMaskDimensionsForFile(f.filename);
     }
 
     if (typeof totalOutputVersions === 'number') {
@@ -1836,6 +2296,7 @@ export class StudioController {
     } else {
       this.files = [...this.files, updated];
     }
+    this.syncMaskDimensionsForFile(entry.filename);
     return updated;
   }
 
@@ -2038,14 +2499,13 @@ export class StudioController {
     if (filenames.length === 0) return;
 
     const toolToRun: StudioProcessMeta['tool'] = toolOverride ?? this.tool;
+    const baseParams = toolOverride === 'convert' ? {} : this.buildProcessParams(forBatch);
     const jobId = `job-${Date.now()}`;
-    const payloadMeta: StudioProcessMeta = {
-      filenames,
-      tool: toolToRun,
-      params: toolOverride === 'convert' ? {} : this.buildProcessParams(forBatch),
-      output_format: this.outputFormat,
-      job_id: jobId,
-    };
+
+    const maskPayloads = filenames.map((fname) => this.getMaskPayloadForFile(fname, toolToRun));
+    const hasAnyMask = maskPayloads.some((m) => Boolean(m && m.byteLength > 0));
+    const runPerFileWithMasks =
+      filenames.length > 1 && toolToRun !== 'convert' && isMaskAwareTool(toolToRun) && hasAnyMask;
 
     this.isProcessing = true;
     this.progress = {
@@ -2059,17 +2519,81 @@ export class StudioController {
     this.notify();
 
     try {
-      const reply = await this.client.request('studio.process', payloadMeta);
-      const { meta } = decodeEnvelope<StudioProcessResult>(reply.payload);
-      for (const f of meta.processed_files) {
+      const processedFiles: StudioFileEntry[] = [];
+      let latestCanUndo: boolean | undefined;
+      let latestTotalVersions: number | undefined;
+
+      if (runPerFileWithMasks) {
+        for (let i = 0; i < filenames.length; i += 1) {
+          const fname = filenames[i];
+          const maskBytes = maskPayloads[i];
+          const hasMask = Boolean(maskBytes && maskBytes.byteLength > 0);
+          const itemJobId = `${jobId}-${i}`;
+          this.progress = {
+            job_id: itemJobId,
+            filename: fname,
+            index: i,
+            total: filenames.length,
+            percent: Math.round((i / filenames.length) * 100),
+            stage: 'starting',
+          };
+          this.notify();
+
+          const itemMeta: StudioProcessMeta = {
+            filenames: [fname],
+            tool: toolToRun,
+            params: baseParams,
+            output_format: this.outputFormat,
+            job_id: itemJobId,
+            has_mask: hasMask,
+            mask_mime: hasMask ? 'image/png' : null,
+          };
+          const reply = await this.client.request(
+            'studio.process',
+            itemMeta,
+            hasMask && maskBytes ? maskBytes : new Uint8Array(0)
+          );
+          const { meta } = decodeEnvelope<StudioProcessResult>(reply.payload);
+          processedFiles.push(...meta.processed_files);
+          if (typeof meta.can_undo === 'boolean') latestCanUndo = meta.can_undo;
+          if (typeof meta.total_output_versions === 'number') {
+            latestTotalVersions = meta.total_output_versions;
+          }
+        }
+      } else {
+        const singleMask = filenames.length === 1 ? maskPayloads[0] : undefined;
+        const hasMask = Boolean(singleMask && singleMask.byteLength > 0);
+        const payloadMeta: StudioProcessMeta = {
+          filenames,
+          tool: toolToRun,
+          params: baseParams,
+          output_format: this.outputFormat,
+          job_id: jobId,
+          has_mask: hasMask,
+          mask_mime: hasMask ? 'image/png' : null,
+        };
+        const reply = await this.client.request(
+          'studio.process',
+          payloadMeta,
+          hasMask && singleMask ? singleMask : new Uint8Array(0)
+        );
+        const { meta } = decodeEnvelope<StudioProcessResult>(reply.payload);
+        processedFiles.push(...meta.processed_files);
+        if (typeof meta.can_undo === 'boolean') latestCanUndo = meta.can_undo;
+        if (typeof meta.total_output_versions === 'number') {
+          latestTotalVersions = meta.total_output_versions;
+        }
+      }
+
+      for (const f of processedFiles) {
         this.invalidatePreview(f.filename);
         this.clearVersionThumbCache(f.filename);
       }
-      if (typeof meta.can_undo === 'boolean') {
-        this.canUndo = meta.can_undo;
+      if (typeof latestCanUndo === 'boolean') {
+        this.canUndo = latestCanUndo;
       }
-      if (typeof meta.total_output_versions === 'number') {
-        this.totalOutputVersions = meta.total_output_versions;
+      if (typeof latestTotalVersions === 'number') {
+        this.totalOutputVersions = latestTotalVersions;
       }
       await this.refreshFiles(true);
       if (this.activeFilename) {
@@ -2085,8 +2609,8 @@ export class StudioController {
       }
       this.toast(
         toolToRun === 'convert'
-          ? `Converted ${meta.processed_files.length} image(s) to ${this.outputFormat.toUpperCase()}.`
-          : `Processed ${meta.processed_files.length} image(s) with ${toolToRun}.`
+          ? `Converted ${processedFiles.length} image(s) to ${this.outputFormat.toUpperCase()}.`
+          : `Processed ${processedFiles.length} image(s) with ${toolToRun}.`
       );
     } finally {
       this.isProcessing = false;

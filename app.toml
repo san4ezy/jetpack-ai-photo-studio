@@ -27,6 +27,8 @@ requirements = [
   "torchvision",
   "rembg[cpu]",
   "onnxruntime",
+  "scipy",
+  "scikit-image",
 ]
 isolated = true
 

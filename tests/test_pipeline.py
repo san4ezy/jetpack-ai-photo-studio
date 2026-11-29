@@ -1024,5 +1024,176 @@ class TestExpandedFormatsAndCompatibility(unittest.TestCase):
             restricted.close()
 
 
+class TestMasksAndInpaintingTools(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.ws = Path(self.tmp_dir.name) / "ws_masks"
+        self.cache = Path(self.tmp_dir.name) / "cache_masks"
+        self.inpaint_calls: list[tuple[tuple[int, int], int]] = []
+
+        def mock_inpaint(image_rgb: Image.Image, mask_l: Image.Image, emit: Any) -> Image.Image:
+            emit("inpainting", 72.0)
+            nonzero = sum(1 for v in mask_l.tobytes() if v > 16)
+            self.inpaint_calls.append((image_rgb.size, nonzero))
+            # Fill masked region cleanly with warm neutral sky color
+            filled = Image.new("RGB", image_rgb.size, (180, 190, 200))
+            out = image_rgb.copy()
+            out.paste(filled, (0, 0), mask_l)
+            return out
+
+        self.pipeline = StudioPipeline(
+            working_dir=self.ws,
+            model_cache_dir=self.cache,
+            inpaint_runner=mock_inpaint,
+        )
+
+    def tearDown(self) -> None:
+        self.pipeline.close()
+        self.tmp_dir.cleanup()
+
+    def _make_mask_png(
+        self,
+        width: int,
+        height: int,
+        rects: list[tuple[int, int, int, int]],
+    ) -> bytes:
+        mask = Image.new("L", (width, height), 0)
+        for x0, y0, x1, y1 in rects:
+            for y in range(max(0, y0), min(height, y1)):
+                for x in range(max(0, x0), min(width, x1)):
+                    mask.putpixel((x, y), 255)
+        buf = io.BytesIO()
+        mask.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_magic_eraser_requires_mask_preserves_outside_and_alpha_and_supports_undo(self) -> None:
+        w, h = 48, 48
+        im = Image.new("RGBA", (w, h), (30, 90, 210, 255))
+        # Preserve transparent pixel outside mask
+        im.putpixel((1, 1), (0, 0, 0, 0))
+        # Paint unwanted green box inside center (18..30)
+        for y in range(18, 30):
+            for x in range(18, 30):
+                im.putpixel((x, y), (40, 220, 70, 255))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        self.pipeline.save_uploaded_file("scene.png", buf.getvalue())
+
+        # 1. Missing mask fails
+        with self.assertRaises(PipelineError) as ctx_missing:
+            self.pipeline.process_file("scene.png", "magic_eraser", {})
+        self.assertIn("mask", str(ctx_missing.exception).lower())
+
+        # 2. All-zero empty mask fails
+        empty_mask = self._make_mask_png(w, h, [])
+        with self.assertRaises(PipelineError) as ctx_empty:
+            self.pipeline.process_file("scene.png", "magic_eraser", {}, mask_bytes=empty_mask)
+        self.assertIn("mask", str(ctx_empty.exception).lower())
+        self.assertEqual(len(self.inpaint_calls), 0)
+
+        # 3. Non-empty mask runs inpaint, creates v001, keeps outside pixel-identical and alpha intact
+        valid_mask = self._make_mask_png(w, h, [(18, 18, 30, 30)])
+        rec = self.pipeline.process_file("scene.png", "magic_eraser", {}, mask_bytes=valid_mask)
+        self.assertEqual(rec.active_version_id, "v001")
+        self.assertEqual(rec.output_filename, "scene-v001.png")
+        self.assertEqual(len(self.inpaint_calls), 1)
+
+        out_path = self.ws / "output" / "scene" / "scene-v001.png"
+        with Image.open(out_path) as out_im:
+            self.assertEqual(out_im.mode, "RGBA")
+            self.assertEqual(out_im.getpixel((1, 1)), (0, 0, 0, 0))
+            self.assertEqual(out_im.getpixel((5, 5)), (30, 90, 210, 255))
+            self.assertEqual(out_im.getpixel((24, 24)), (180, 190, 200, 255))
+
+        # 4. Undo reverts v001
+        undo_res = self.pipeline.undo_last_action()
+        self.assertEqual(undo_res["undone_tool"], "magic_eraser")
+        self.assertFalse(out_path.exists())
+        after_undo = self.pipeline.list_files()[0]
+        self.assertEqual(after_undo.active_version_id, "original")
+
+    def test_worker_studio_process_decodes_binary_mask_and_lists_new_tools(self) -> None:
+        self.pipeline.save_uploaded_file("sample.png", _make_png_bytes(40, 40, (25, 80, 170, 255)))
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+
+        worker.dispatch(_FakeFrame("studio.list_files", b"", correlation_id=11))
+        list_meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertIn("magic_eraser", list_meta["tool_supported_formats"])
+        self.assertIn("watermark_remover", list_meta["tool_supported_formats"])
+
+        mask_png = self._make_mask_png(40, 40, [(10, 10, 22, 22)])
+        meta_bytes = pack_msgpack(
+            {
+                "filenames": ["sample.png"],
+                "tool": "magic_eraser",
+                "params": {},
+                "output_format": "auto",
+                "job_id": "job-mask-1",
+                "has_mask": True,
+                "mask_mime": "image/png",
+            }
+        )
+        hybrid_payload = meta_bytes + mask_png
+
+        worker.handle_process(1, 200, hybrid_payload, async_exec=False)
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+        proc_meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(proc_meta["processed_files"][0]["active_version_id"], "v001")
+        self.assertEqual(len(self.inpaint_calls), 1)
+        out_path = self.ws / "output" / "sample" / proc_meta["processed_files"][0]["output_filename"]
+        with Image.open(out_path) as out_im:
+            self.assertEqual(out_im.getpixel((15, 15))[:3], (180, 190, 200))
+            self.assertEqual(out_im.getpixel((2, 2))[:3], (25, 80, 170))
+
+    def test_watermark_remover_auto_detection_and_mask_restriction(self) -> None:
+        w, h = 100, 100
+        # Build natural-looking background with two bright watermark stamps:
+        # one in bottom-right (68..92, 68..92) and one in top-left (6..24, 6..24)
+        base = Image.new("RGB", (w, h), (35, 70, 120))
+        for y in range(h):
+            for x in range(w):
+                base.putpixel((x, y), (35 + (x // 4), 70 + (y // 4), 120))
+        for y in range(70, 90, 2):
+            for x in range(68, 94):
+                base.putpixel((x, y), (255, 255, 255))
+        for y in range(8, 22, 2):
+            for x in range(8, 26):
+                base.putpixel((x, y), (255, 255, 255))
+
+        buf = io.BytesIO()
+        base.save(buf, format="PNG")
+        self.pipeline.save_uploaded_file("watermarked.png", buf.getvalue())
+
+        # 1. Auto mode (no mask): detects and inpaints watermark areas while clean center stays intact
+        rec_auto = self.pipeline.process_file("watermarked.png", "watermark_remover", {})
+        self.assertEqual(rec_auto.active_version_id, "v001")
+        self.assertGreaterEqual(len(self.inpaint_calls), 1)
+        auto_path = self.ws / "output" / "watermarked" / rec_auto.output_filename
+        with Image.open(auto_path) as auto_im:
+            # Clean center untouched
+            self.assertEqual(auto_im.getpixel((50, 50)), base.getpixel((50, 50)))
+            # Corner watermark pixels replaced
+            self.assertNotEqual(auto_im.getpixel((80, 80)), (255, 255, 255))
+
+        # 2. Restrict strictly to bottom-right mask on original: top-left bright stamp MUST stay untouched!
+        self.pipeline.select_version("watermarked.png", "original")
+        self.inpaint_calls.clear()
+        br_mask = self._make_mask_png(w, h, [(62, 62, 98, 98)])
+        rec_masked = self.pipeline.process_file(
+            "watermarked.png",
+            "watermark_remover",
+            {},
+            mask_bytes=br_mask,
+        )
+        self.assertEqual(rec_masked.active_version_id, "v002")
+        masked_path = self.ws / "output" / "watermarked" / rec_masked.output_filename
+        with Image.open(masked_path) as masked_im:
+            # Bottom-right stamp was removed
+            self.assertNotEqual(masked_im.getpixel((80, 80)), (255, 255, 255))
+            # Top-left stamp outside user mask was NOT modified
+            self.assertEqual(masked_im.getpixel((14, 14)), (255, 255, 255))
+
+
 if __name__ == "__main__":
     unittest.main()
