@@ -35,6 +35,8 @@ from pipeline import (
     StudioPipeline,
     get_onnx_providers,
     get_torch_device,
+    localize_message,
+    normalize_worker_language,
 )
 
 
@@ -430,7 +432,21 @@ def pack_records_with_thumbnails(records: List[StudioFileRecord]) -> Tuple[List[
 class PhotoStudioWorker:
     def __init__(self, client: Any, pipeline: Optional[StudioPipeline] = None) -> None:
         self.client = client
-        self.pipeline = pipeline or StudioPipeline()
+        raw_lang = getattr(client, "language", None)
+        resolved_lang = normalize_worker_language(
+            raw_lang if isinstance(raw_lang, str) else os.environ.get("JETPACK_LANG")
+        )
+        if pipeline is not None:
+            self.pipeline = pipeline
+        else:
+            resolved_home = None
+            try:
+                raw_home = getattr(client, "app_home", None)
+                resolved_home = raw_home() if callable(raw_home) else raw_home
+            except RuntimeError:
+                resolved_home = None
+            self.pipeline = StudioPipeline(working_dir=resolved_home, language=resolved_lang)
+        self.language = self.pipeline.language
         self.accelerator = get_torch_device()
         self.onnx_providers = get_onnx_providers()
         self._send_lock = threading.Lock()
@@ -520,7 +536,9 @@ class PhotoStudioWorker:
         version_id = str(raw_version_id) if raw_version_id is not None else None
         for_download = bool(meta.get("for_download", False))
         if variant not in ("original", "output", "both"):
-            raise PipelineError(f"Invalid image variant '{variant}'.")
+            raise PipelineError(
+                localize_message(self.language, "invalid_image_variant", variant=variant)
+            )
 
         data = self.pipeline.get_image_bytes(
             filename,
@@ -771,7 +789,7 @@ class PhotoStudioWorker:
         elif filename:
             restored = 1 if self.pipeline.restore_file(str(filename)) else 0
         else:
-            raise PipelineError("Specify 'filename' or set 'restore_all=true'.")
+            raise PipelineError(localize_message(self.language, "restore_missing_target"))
 
         processed_count, total_output_versions = self.pipeline.get_output_summary()
         self._send_frame(
@@ -882,7 +900,11 @@ class PhotoStudioWorker:
                 )
                 return False
 
-            self.send_error(channel_id, correlation_id, f"Unsupported opcode '{opcode_name}'")
+            self.send_error(
+                channel_id,
+                correlation_id,
+                localize_message(self.language, "unsupported_opcode", opcode=opcode_name),
+            )
             return True
         except Exception as exc:
             self.send_error(channel_id, correlation_id, str(exc))
@@ -895,10 +917,14 @@ def main() -> None:
         return
 
     with JetPackClient() as client:
-        worker = PhotoStudioWorker(client)
+        pipeline = StudioPipeline(
+            working_dir=client.app_home,
+            language=client.language,
+        )
+        worker = PhotoStudioWorker(client, pipeline=pipeline)
         print(
             f"[dev.codingbro.ai-photo-studio] Connected to JetPack daemon IPC "
-            f"(working_dir={worker.pipeline.working_dir}, accelerator={worker.accelerator})",
+            f"(working_dir={worker.pipeline.working_dir}, accelerator={worker.accelerator}, language={worker.language})",
             flush=True,
         )
         try:

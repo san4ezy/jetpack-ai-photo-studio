@@ -4,8 +4,8 @@
   "description": "Autonomous local AI Photo Studio: upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline.",
   "category": "Media",
   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9z\"/></svg>",
-  "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.1.0",
-  "manifest_sha256": "sha256:f8f8b4391c23c01d2ca16056f01b47fc592e67a2331c1a8362c0bd6550f6659d",
+  "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.2.0",
+  "manifest_sha256": "sha256:9314558ff548c1c095cd7666e8b4ea833f7e410484cc9db0e53a5bc3752b9e33",
   "min_vram_mb": 0,
   "supported_platforms": [
     "darwin/arm64",
@@ -22,8 +22,52 @@
   ],
   "launch_url": "https://jetpack-ai-photo-studio.vercel.app",
   "poster_url": "https://jetpack-ai-photo-studio.vercel.app/poster.webp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "min_ram_gb": 2.0,
   "requires_volumes": false,
-  "coming_soon": false
+  "coming_soon": false,
+  "install_size_bytes": 1337461,
+  "install_size_approximate": true,
+  "models": [
+    {
+      "id": "big_lama",
+      "name": "LaMa Inpainting (big-lama)",
+      "size_bytes": 205803670,
+      "approximate": false,
+      "source": "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "isnet_general_use",
+      "name": "ISNet General Use (rembg)",
+      "size_bytes": 178648008,
+      "approximate": true,
+      "source": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "realesrgan_x2plus",
+      "name": "RealESRGAN x2plus",
+      "size_bytes": 67061725,
+      "approximate": false,
+      "source": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "realesrgan_x4plus",
+      "name": "RealESRGAN x4plus",
+      "size_bytes": 67040989,
+      "approximate": false,
+      "source": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "skindiff_enhance_1x",
+      "name": "1x ITF SkinDiffDetail Lite",
+      "size_bytes": 20099337,
+      "approximate": false,
+      "source": "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/1x-ITF-SkinDiffDetail-Lite-v1.pth",
+      "trigger": "on_feature"
+    }
+  ]
 }

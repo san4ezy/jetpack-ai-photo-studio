@@ -27,9 +27,9 @@ description: Add a typed request/response or streaming binary opcode across work
          ...
      ```
 
-3. **Regenerate TypeScript Contracts**:
+3. **Regenerate TypeScript Contracts (`src/jetpack-env.d.ts`)**:
    ```bash
-   jetpack codegen --worker worker.py --out src/jetpack-env.d.ts
+   npm run codegen
    ```
 
 4. **Call from `@jetpack-desktop/client`**:
@@ -40,4 +40,4 @@ description: Add a typed request/response or streaming binary opcode across work
    const client = new JetPackAppClient<JetPackOpcodeMap>();
    const res = await client.request('image.resize', { quality: 90 }, imageBytes);
    ```
-   Run `npx tsc --noEmit` to confirm compile-time opcode, metadata, and binary payload parity.
+   Run `npm run typecheck` (`tsc --noEmit`) to confirm compile-time opcode, metadata, and binary payload parity.

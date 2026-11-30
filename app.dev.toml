@@ -1,0 +1,9 @@
+# DevEnv overlay merged over app.toml during local development.
+# Automatically excluded from CAS tarballs and production OCI bundles.
+
+[package]
+id = "com.dev.ai-photo-studio"
+name = "JetPack: AI Photo Studio (Dev)"
+
+[execution.env]
+JETPACK_ENV = "dev"

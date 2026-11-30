@@ -179,14 +179,14 @@ export const CROP_ASPECT_PRESETS: ReadonlyArray<CropAspectPreset> = [
     label: '1:1',
     width: 1080,
     height: 1080,
-    description: '1:1 · Квадрат (Instagram Post)',
+    description: '1:1 · Square (Instagram Post)',
   },
   {
     id: '4:5',
     label: '4:5',
     width: 1080,
     height: 1350,
-    description: '4:5 · Портрет (Instagram Feed)',
+    description: '4:5 · Portrait (Instagram Feed)',
   },
   {
     id: '9:16',
@@ -200,21 +200,21 @@ export const CROP_ASPECT_PRESETS: ReadonlyArray<CropAspectPreset> = [
     label: '16:9',
     width: 1920,
     height: 1080,
-    description: '16:9 · Широкий формат / YouTube',
+    description: '16:9 · Widescreen / YouTube',
   },
   {
     id: '4:3',
     label: '4:3',
     width: 1440,
     height: 1080,
-    description: '4:3 · Стандарт',
+    description: '4:3 · Standard',
   },
   {
     id: '3:2',
     label: '3:2',
     width: 1500,
     height: 1000,
-    description: '3:2 · Класичне фото',
+    description: '3:2 · Classic photo',
   },
 ];
 
@@ -820,9 +820,75 @@ export function resampleAlphaMask(
   return dst;
 }
 
+export type StudioControllerMessageKey =
+  | 'version.original'
+  | 'version.processed'
+  | 'error.workerNotConnected'
+  | 'error.colorAdjustRequired'
+  | 'error.presetSelectRequired'
+  | 'error.noProcessedOutput'
+  | 'error.originalBytesUnavailable'
+  | 'error.cannotDeleteOriginal'
+  | 'toast.unsupportedUpload'
+  | 'toast.uploadedSkipped'
+  | 'toast.uploadedAll'
+  | 'toast.converted'
+  | 'toast.processed'
+  | 'toast.restoredSingle'
+  | 'toast.restoredAll'
+  | 'toast.versionDeleted'
+  | 'toast.undone'
+  | 'toast.folderOpened'
+  | 'toast.folderCopied'
+  | 'toast.folderPath';
+
+export type StudioControllerTranslator = (
+  key: StudioControllerMessageKey,
+  params?: Record<string, string | number | boolean>
+) => string;
+
+const DEFAULT_STUDIO_MESSAGES: Record<StudioControllerMessageKey, string> = {
+  'version.original': 'Original',
+  'version.processed': 'Processed',
+  'error.workerNotConnected': 'Worker is not connected.',
+  'error.colorAdjustRequired': 'Adjust at least one color correction slider before applying.',
+  'error.presetSelectRequired': 'Select a preset before applying.',
+  'error.noProcessedOutput': "No processed output available for '{filename}'.",
+  'error.originalBytesUnavailable': "Original image bytes unavailable for '{filename}'.",
+  'error.cannotDeleteOriginal': 'The base original version cannot be deleted.',
+  'toast.unsupportedUpload':
+    'Ignored unsupported file types. Use PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, or HEIF.',
+  'toast.uploadedSkipped': 'Uploaded {uploaded} image(s); skipped {skipped} non-image file(s).',
+  'toast.uploadedAll': 'Uploaded {uploaded} image(s) to workspace.',
+  'toast.converted': 'Converted {count} image(s) to {format}.',
+  'toast.processed': 'Processed {count} image(s) with {tool}.',
+  'toast.restoredSingle': "Restored '{filename}' to original.",
+  'toast.restoredAll': 'Restored {count} image(s) to original.',
+  'toast.versionDeleted': "Deleted version {version} of '{filename}'.",
+  'toast.undone': 'Undid action ({tool}): removed {count} file(s).',
+  'toast.folderOpened': 'Opened project folder: {path}',
+  'toast.folderCopied':
+    'Copied path to clipboard: {path} — press Cmd+Shift+G in Finder and paste (Cmd+V).',
+  'toast.folderPath': 'Project folder: {path}',
+};
+
+function defaultStudioTranslator(
+  key: StudioControllerMessageKey,
+  params?: Record<string, string | number | boolean>
+): string {
+  const template = DEFAULT_STUDIO_MESSAGES[key] ?? key;
+  if (!params) return template;
+  return template.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => {
+    if (!Object.prototype.hasOwnProperty.call(params, name)) return match;
+    const val = params[name];
+    return val === undefined || val === null ? match : String(val);
+  });
+}
+
 export interface StudioControllerHooks {
   onChange?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
+  t?: StudioControllerTranslator;
   createObjectUrl?: (bytes: Uint8Array, mimeType: string) => string;
   revokeObjectUrl?: (url: string) => void;
   copyToClipboard?: (text: string) => Promise<boolean> | boolean;
@@ -880,6 +946,7 @@ export class StudioController {
   private client: StudioRpcClient | null = null;
   private unsubscribeProgress: (() => void) | null = null;
   private readonly hooks: StudioControllerHooks;
+  private readonly translator: StudioControllerTranslator;
   private readonly createObjectUrl: (bytes: Uint8Array, mimeType: string) => string;
   private readonly revokeObjectUrl: (url: string) => void;
   private readonly copyToClipboardHook: (text: string) => Promise<boolean> | boolean;
@@ -926,6 +993,7 @@ export class StudioController {
   public outputFormat: StudioOutputFormat = 'auto';
 
   public isWorkerRunning: boolean = false;
+  public workerStopReason: string | null = null;
   public isUploading: boolean = false;
   public isProcessing: boolean = false;
   public canUndo: boolean = false;
@@ -952,10 +1020,18 @@ export class StudioController {
 
   constructor(hooks: StudioControllerHooks = {}) {
     this.hooks = hooks;
+    this.translator = hooks.t ?? defaultStudioTranslator;
     this.createObjectUrl = hooks.createObjectUrl ?? defaultCreateObjectUrl;
     this.revokeObjectUrl = hooks.revokeObjectUrl ?? defaultRevokeObjectUrl;
     this.copyToClipboardHook = hooks.copyToClipboard ?? defaultCopyToClipboard;
     this.encodeMaskPngHook = hooks.encodeMaskPng ?? encodeGrayscalePng;
+  }
+
+  private tr(
+    key: StudioControllerMessageKey,
+    params?: Record<string, string | number | boolean>
+  ): string {
+    return this.translator(key, params);
   }
 
   public setClient(client: StudioRpcClient | null): void {
@@ -965,6 +1041,7 @@ export class StudioController {
     }
     this.client = client;
     this.isWorkerRunning = Boolean(client && client.isConnected());
+    this.workerStopReason = null;
     if (client) {
       this.unsubscribeProgress = client.onStream('studio.process.progress', (payload) => {
         try {
@@ -981,6 +1058,17 @@ export class StudioController {
       this.canUndo = false;
       this.totalOutputVersions = 0;
       this.toolSupportedFormats = {};
+      this.progress = null;
+    }
+    this.notify();
+  }
+
+  public setWorkerRunning(running: boolean, reason: string | null = null): void {
+    this.isWorkerRunning = Boolean(running);
+    this.workerStopReason = running ? null : reason;
+    if (!running) {
+      this.isProcessing = false;
+      this.isUploading = false;
       this.progress = null;
     }
     this.notify();
@@ -1473,7 +1561,11 @@ export class StudioController {
       return file.versions.map((v) => ({
         id: v.version_id,
         variant: v.is_original ? 'original' : 'output',
-        label: v.label,
+        label: v.is_original
+          ? this.tr('version.original')
+          : v.version_id === 'output'
+            ? this.tr('version.processed')
+            : v.label,
         filename: v.filename,
         width: v.width,
         height: v.height,
@@ -1492,7 +1584,7 @@ export class StudioController {
       {
         id: 'original',
         variant: 'original',
-        label: 'Оригінал',
+        label: this.tr('version.original'),
         filename: file.filename,
         width: file.width,
         height: file.height,
@@ -1511,7 +1603,7 @@ export class StudioController {
       versions.push({
         id: outId,
         variant: 'output',
-        label: outId === 'output' ? 'Оброблений' : outId,
+        label: outId === 'output' ? this.tr('version.processed') : outId,
         filename: file.output_filename,
         width: file.output_width ?? file.width,
         height: file.output_height ?? file.height,
@@ -2508,16 +2600,13 @@ export class StudioController {
     items: Array<{ name: string; bytes: Uint8Array }>
   ): Promise<number> {
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     const valid = items.filter((item) => isSupportedImageFilename(item.name));
     const skipped = items.length - valid.length;
     if (valid.length === 0) {
       if (skipped > 0) {
-        this.toast(
-          'Ignored unsupported file types. Use PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, or HEIF.',
-          true
-        );
+        this.toast(this.tr('toast.unsupportedUpload'), true);
       }
       return 0;
     }
@@ -2557,9 +2646,14 @@ export class StudioController {
       }
 
       if (skipped > 0) {
-        this.toast(`Uploaded ${uploadedCount} image(s); skipped ${skipped} non-image file(s).`);
+        this.toast(
+          this.tr('toast.uploadedSkipped', {
+            uploaded: uploadedCount,
+            skipped,
+          })
+        );
       } else {
-        this.toast(`Uploaded ${uploadedCount} image(s) to workspace.`);
+        this.toast(this.tr('toast.uploadedAll', { uploaded: uploadedCount }));
       }
       return uploadedCount;
     } finally {
@@ -2677,16 +2771,16 @@ export class StudioController {
     toolOverride?: StudioProcessMeta['tool']
   ): Promise<void> {
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     if (filenames.length === 0) return;
 
     const toolToRun: StudioProcessMeta['tool'] = toolOverride ?? this.tool;
     if (toolToRun === 'color_correction' && !this.hasColorAdjustments()) {
-      throw new Error('Змініть принаймні один параметр корекції кольору перед застосуванням.');
+      throw new Error(this.tr('error.colorAdjustRequired'));
     }
     if (toolToRun === 'presets' && !this.selectedPresetId) {
-      throw new Error('Оберіть пресет перед застосуванням.');
+      throw new Error(this.tr('error.presetSelectRequired'));
     }
     const baseParams = toolOverride === 'convert' ? {} : this.buildProcessParams(forBatch);
     const jobId = `job-${Date.now()}`;
@@ -2803,8 +2897,14 @@ export class StudioController {
       }
       this.toast(
         toolToRun === 'convert'
-          ? `Converted ${processedFiles.length} image(s) to ${this.outputFormat.toUpperCase()}.`
-          : `Processed ${processedFiles.length} image(s) with ${toolToRun}.`
+          ? this.tr('toast.converted', {
+              count: processedFiles.length,
+              format: this.outputFormat.toUpperCase(),
+            })
+          : this.tr('toast.processed', {
+              count: processedFiles.length,
+              tool: toolToRun,
+            })
       );
     } finally {
       this.isProcessing = false;
@@ -2837,7 +2937,7 @@ export class StudioController {
       this.clearPreviewCache();
     }
     if (meta.restored_count > 0) {
-      this.toast(`Restored '${filename}' to original.`);
+      this.toast(this.tr('toast.restoredSingle', { filename }));
     }
   }
 
@@ -2860,7 +2960,7 @@ export class StudioController {
     if (this.activeFilename) {
       await this.loadPreview(this.activeFilename, true);
     }
-    this.toast(`Restored ${meta.restored_count} image(s) to original.`);
+    this.toast(this.tr('toast.restoredAll', { count: meta.restored_count }));
   }
 
   public async fetchOutputFileBlob(
@@ -2875,7 +2975,7 @@ export class StudioController {
     versionId?: string
   ): Promise<{ filename: string; blob: Blob }> {
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     const reply = await this.client.request('studio.get_image', {
       filename,
@@ -2886,7 +2986,7 @@ export class StudioController {
     const { meta, binary } = decodeEnvelope<StudioGetImageResult>(reply.payload);
     if (variant === 'output') {
       if (!meta.is_processed || meta.output_length <= 0 || !meta.output_mime) {
-        throw new Error(`No processed output available for '${filename}'.`);
+        throw new Error(this.tr('error.noProcessedOutput', { filename }));
       }
       const slice = sliceToUint8Array(binary, meta.output_offset, meta.output_length);
       return {
@@ -2895,7 +2995,7 @@ export class StudioController {
       };
     }
     if (meta.original_length <= 0) {
-      throw new Error(`Original image bytes unavailable for '${filename}'.`);
+      throw new Error(this.tr('error.originalBytesUnavailable', { filename }));
     }
     const slice = sliceToUint8Array(binary, meta.original_offset, meta.original_length);
     return {
@@ -2906,7 +3006,7 @@ export class StudioController {
 
   public async takeVersionIntoWork(filename: string, versionId: string): Promise<void> {
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     const file = this.files.find((f) => f.filename === filename);
     if (!file) return;
@@ -2940,10 +3040,10 @@ export class StudioController {
 
   public async deleteVersion(filename: string, versionId: string): Promise<void> {
     if (versionId === 'original') {
-      throw new Error('Базовий оригінал не можна видалити.');
+      throw new Error(this.tr('error.cannotDeleteOriginal'));
     }
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     const reply = await this.client.request('studio.delete_version', {
       filename,
@@ -2964,7 +3064,12 @@ export class StudioController {
         await this.ensureLoupeVersionsLoaded();
       }
     }
-    this.toast(`Версію ${meta.deleted_version_id} файлу '${filename}' видалено.`);
+    this.toast(
+      this.tr('toast.versionDeleted', {
+        version: meta.deleted_version_id,
+        filename,
+      })
+    );
   }
 
   public async undoLastAction(): Promise<void> {
@@ -2992,7 +3097,12 @@ export class StudioController {
       } else {
         this.clearPreviewCache();
       }
-      this.toast(`Скасовано дію (${meta.undone_tool}): видалено ${meta.removed.length} файл(ів).`);
+      this.toast(
+        this.tr('toast.undone', {
+          tool: meta.undone_tool,
+          count: meta.removed.length,
+        })
+      );
     } finally {
       this.isProcessing = false;
       this.progress = null;
@@ -3002,7 +3112,7 @@ export class StudioController {
 
   public async fetchAllOutputZip(): Promise<{ filename: string; blob: Blob; fileCount: number }> {
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     const reply = await this.client.request('studio.download_zip', null);
     const { meta, binary } = decodeEnvelope<StudioDownloadZipResult>(reply.payload);
@@ -3015,21 +3125,19 @@ export class StudioController {
 
   public async openProjectFolder(): Promise<StudioOpenFolderResult> {
     if (!this.client || !this.client.isConnected()) {
-      throw new Error('Worker is not connected.');
+      throw new Error(this.tr('error.workerNotConnected'));
     }
     const reply = await this.client.request('studio.open_folder', null);
     const { meta } = decodeEnvelope<StudioOpenFolderResult>(reply.payload);
     const targetPath = meta.path || this.workingDir;
     if (meta.opened) {
-      this.toast(`Папку проєкту відкрито: ${targetPath}`);
+      this.toast(this.tr('toast.folderOpened', { path: targetPath }));
     } else {
       const copied = targetPath ? await this.copyToClipboardHook(targetPath) : false;
       if (copied) {
-        this.toast(
-          `Шлях скопійовано в буфер обміну: ${targetPath} — у Finder натисніть Cmd+Shift+G та вставте (Cmd+V).`
-        );
+        this.toast(this.tr('toast.folderCopied', { path: targetPath }));
       } else {
-        this.toast(`Папка проєкту: ${targetPath}`);
+        this.toast(this.tr('toast.folderPath', { path: targetPath }));
       }
     }
     return meta;
