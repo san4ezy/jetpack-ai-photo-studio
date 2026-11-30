@@ -1509,5 +1509,121 @@ class TestColorCorrectionAndPresetsTools(unittest.TestCase):
         self.assertTrue((self.ws / "output" / "stack" / "stack-v002.png").exists())
 
 
+class TestAppHomeAndLocalization(unittest.TestCase):
+    def test_app_home_precedence_ignores_legacy_vol_project_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_home = Path(tmp) / "isolated_app_home"
+            vol_dir = Path(tmp) / "legacy_vol_dir"
+            model_cache = Path(tmp) / "model_cache"
+            vol_dir.mkdir(parents=True, exist_ok=True)
+
+            prev_app_home = os.environ.get("JETPACK_APP_HOME")
+            prev_vol = os.environ.get("JETPACK_VOL_PROJECT_DIR")
+            prev_cache = os.environ.get("JETPACK_MODEL_CACHE_DIR")
+            os.environ["JETPACK_APP_HOME"] = str(app_home)
+            os.environ["JETPACK_VOL_PROJECT_DIR"] = str(vol_dir)
+            os.environ["JETPACK_MODEL_CACHE_DIR"] = str(model_cache)
+            try:
+                class _AppHomeClient(_FakeClient):
+                    language = "uk-UA"
+
+                    @property
+                    def app_home(self) -> Path:
+                        return app_home
+
+                client = _AppHomeClient()
+                worker = PhotoStudioWorker(client)
+                try:
+                    self.assertEqual(worker.pipeline.working_dir, app_home.resolve())
+                    self.assertNotEqual(worker.pipeline.working_dir, vol_dir.resolve())
+                    self.assertEqual(worker.language, "uk")
+                    self.assertTrue((app_home / "output").is_dir())
+                    self.assertEqual(worker.pipeline.model_cache_dir, model_cache)
+                finally:
+                    worker.pipeline.close()
+            finally:
+                for key, val in (
+                    ("JETPACK_APP_HOME", prev_app_home),
+                    ("JETPACK_VOL_PROJECT_DIR", prev_vol),
+                    ("JETPACK_MODEL_CACHE_DIR", prev_cache),
+                ):
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+
+    def test_en_and_uk_error_localization_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            en_pipe = StudioPipeline(
+                working_dir=Path(tmp) / "ws_en",
+                model_cache_dir=Path(tmp) / "cache_en",
+                language="en-US",
+            )
+            uk_pipe = StudioPipeline(
+                working_dir=Path(tmp) / "ws_uk",
+                model_cache_dir=Path(tmp) / "cache_uk",
+                language="uk_UA",
+            )
+            fallback_pipe = StudioPipeline(
+                working_dir=Path(tmp) / "ws_fb",
+                model_cache_dir=Path(tmp) / "cache_fb",
+                language="fr-CA",
+            )
+            try:
+                self.assertEqual(en_pipe.language, "en")
+                self.assertEqual(uk_pipe.language, "uk")
+                self.assertEqual(fallback_pipe.language, "en")
+
+                with self.assertRaises(PipelineError) as ctx_en:
+                    en_pipe.undo_last_action()
+                self.assertEqual(str(ctx_en.exception), "Nothing to undo.")
+
+                with self.assertRaises(PipelineError) as ctx_uk:
+                    uk_pipe.undo_last_action()
+                self.assertEqual(str(ctx_uk.exception), "Немає дій для скасування.")
+
+                with self.assertRaises(PipelineError) as ctx_fb:
+                    fallback_pipe.undo_last_action()
+                self.assertEqual(str(ctx_fb.exception), "Nothing to undo.")
+
+                # Worker-level error localization
+                uk_client = _FakeClient()
+                uk_worker = PhotoStudioWorker(uk_client, pipeline=uk_pipe)
+                uk_worker.dispatch(
+                    _FakeFrame(
+                        "studio.restore",
+                        pack_msgpack({"restore_all": False}),
+                        correlation_id=901,
+                    )
+                )
+                self.assertEqual(uk_client.sent[-1].opcode, "system.error")
+                err_payload = json.loads(uk_client.sent[-1].payload.decode("utf-8"))
+                self.assertIn("restore_all=true", err_payload["error"])
+                self.assertIn("Вкажіть", err_payload["error"])
+
+                # Unsupported opcode localized cleanly
+                uk_worker.dispatch(_FakeFrame("studio.unknown", b"", correlation_id=902))
+                err_unknown = json.loads(uk_client.sent[-1].payload.decode("utf-8"))
+                self.assertIn("Непідтримувана операція", err_unknown["error"])
+
+                # Progress stage tokens remain machine-readable
+                uk_pipe.save_uploaded_file("sample.png", _make_png_bytes(16, 16))
+                stages: List[str] = []
+                uk_pipe.process_file(
+                    "sample.png",
+                    "resize",
+                    {"width": 8, "height": 8},
+                    on_progress=lambda stage, _pct: stages.append(stage),
+                )
+                self.assertIn("loading_image", stages)
+                self.assertIn("resizing", stages)
+                self.assertIn("saving", stages)
+                self.assertIn("complete", stages)
+            finally:
+                fallback_pipe.close()
+                uk_pipe.close()
+                en_pipe.close()
+
+
 if __name__ == "__main__":
     unittest.main()

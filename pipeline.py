@@ -153,6 +153,140 @@ class PipelineError(ValueError):
     """Domain error raised for invalid paths, formats, or processing options."""
 
 
+WORKER_MESSAGES: Dict[str, Dict[str, str]] = {
+    "en": {
+        "invalid_hex_color": "Invalid hex color '{raw}'. Expected '#RRGGBB'.",
+        "filename_must_be_string": "Filename must be a string.",
+        "filename_empty": "Filename must not be empty.",
+        "filename_path_separators": "Invalid filename '{filename}': path separators are forbidden.",
+        "filename_hidden_or_reserved": "Invalid filename '{filename}': hidden or reserved name.",
+        "filename_invalid": "Invalid filename '{filename}'.",
+        "unsupported_image_format": "Unsupported image format '{suffix}'. Allowed: {allowed}",
+        "symlinks_forbidden": "Symlinks are forbidden: '{cleaned}'.",
+        "path_traversal_file": "Path traversal rejected for '{filename}'.",
+        "image_not_found": "Image '{cleaned}' not found in workspace.",
+        "version_id_must_be_string": "version_id must be a string.",
+        "invalid_version_id": "Invalid version_id '{version_id}'.",
+        "invalid_file_stem": "Invalid file stem '{stem}'.",
+        "path_traversal_stem": "Path traversal rejected for stem '{stem}'.",
+        "uploaded_file_empty": "Uploaded file '{filename}' is empty.",
+        "invalid_image_file": "File '{filename}' is not a valid image: {exc}",
+        "version_not_found": "Version '{version_id}' not found for '{filename}'.",
+        "original_cannot_be_deleted": "Original version cannot be deleted.",
+        "nothing_to_undo": "Nothing to undo.",
+        "no_processed_files_zip": "No processed files available in output/.",
+        "unsupported_output_format": "Unsupported output format '{requested_format}'. Allowed: {allowed}.",
+        "heic_unavailable": "HEIC/HEIF encoder is unavailable. Install 'pillow-heif' to export HEIC/HEIF images.",
+        "avif_unavailable": "AVIF encoder is unavailable. Upgrade Pillow (>=11.3) to export AVIF images.",
+        "mask_payload_empty": "Mask payload is empty.",
+        "invalid_mask_image": "Invalid mask image: {exc}",
+        "magic_eraser_requires_mask": "Magic Eraser requires an active non-empty mask.",
+        "unsupported_upscale_scale": "Unsupported upscale scale '{scale}'. Expected 2 or 4.",
+        "invalid_bg_mode": "Invalid bg_mode '{bg_mode}'. Expected 'transparent' or 'color'.",
+        "invalid_blur_level": "Invalid blur level '{raw_level}'.",
+        "crop_vals_incomplete": "crop_x, crop_y, crop_w, and crop_h must all be provided together.",
+        "crop_coords_not_numbers": "Crop coordinates must be valid numbers.",
+        "crop_coords_out_of_range": "Crop coordinates must lie inside [0, 1] with positive size.",
+        "crop_region_empty": "Crop region must have positive width and height.",
+        "invalid_crop_mode": "crop_mode must be 'keep_aspect', 'ratio', or 'custom'.",
+        "width_positive": "Width must be a positive integer.",
+        "height_positive": "Height must be a positive integer.",
+        "invalid_fit_mode": "fit_mode must be 'contain', 'cover', or 'stretch'.",
+        "resize_needs_dimension": "Provide at least one positive dimension (width or height) for resize.",
+        "param_not_bool": "Parameter '{name}' must be numeric, not boolean.",
+        "param_not_numeric": "Parameter '{name}' must be numeric, got '{raw}'.",
+        "param_not_finite": "Parameter '{name}' must be finite.",
+        "param_out_of_range": "Parameter '{name}' ({val}) must be within [{lo}, {hi}].",
+        "preset_requires_id": "Preset tool requires a valid 'preset_id'.",
+        "unknown_preset_id": "Unknown preset_id '{preset_id}'. Allowed: {allowed}",
+        "preset_options_dict": "preset_options must be an object/dict.",
+        "unknown_preset_options": "Unknown preset option(s) {unknown_keys} for preset '{preset_id}'.",
+        "invalid_preset_option_val": "Invalid value '{raw_val}' for '{opt_key}'. Allowed: {constraint}",
+        "unsupported_tool": "Unsupported tool '{tool}'.",
+        "convert_requires_format": "Format conversion requires an explicit target format ({allowed}), not 'auto'.",
+        "tool_unsupported_input": "Tool '{tool}' does not support '.{source_fmt}' input files. Convert the file first to a supported format: {supported}.",
+        "no_files_to_process": "No files specified for processing.",
+        "invalid_image_variant": "Invalid image variant '{variant}'.",
+        "restore_missing_target": "Specify 'filename' or set 'restore_all=true'.",
+        "unsupported_opcode": "Unsupported opcode '{opcode}'",
+        "original_label": "Original",
+    },
+    "uk": {
+        "invalid_hex_color": "Некоректний hex-колір '{raw}'. Очікується '#RRGGBB'.",
+        "filename_must_be_string": "Ім'я файлу має бути рядком.",
+        "filename_empty": "Ім'я файлу не може бути порожнім.",
+        "filename_path_separators": "Некоректне ім'я файлу '{filename}': розділювачі шляхів заборонені.",
+        "filename_hidden_or_reserved": "Некоректне ім'я файлу '{filename}': приховане або зарезервоване ім'я.",
+        "filename_invalid": "Некоректне ім'я файлу '{filename}'.",
+        "unsupported_image_format": "Непідтримуваний формат зображення '{suffix}'. Дозволені: {allowed}",
+        "symlinks_forbidden": "Симлінки заборонені: '{cleaned}'.",
+        "path_traversal_file": "Вихід за межі робочої папки відхилено для '{filename}'.",
+        "image_not_found": "Зображення '{cleaned}' не знайдено у робочій папці.",
+        "version_id_must_be_string": "version_id має бути рядком.",
+        "invalid_version_id": "Некоректний version_id '{version_id}'.",
+        "invalid_file_stem": "Некоректна основа імені файлу '{stem}'.",
+        "path_traversal_stem": "Вихід за межі робочої папки відхилено для '{stem}'.",
+        "uploaded_file_empty": "Завантажений файл '{filename}' порожній.",
+        "invalid_image_file": "Файл '{filename}' не є коректним зображенням: {exc}",
+        "version_not_found": "Версію '{version_id}' не знайдено для '{filename}'.",
+        "original_cannot_be_deleted": "Базовий оригінал не можна видалити.",
+        "nothing_to_undo": "Немає дій для скасування.",
+        "no_processed_files_zip": "У папці output/ немає оброблених файлів.",
+        "unsupported_output_format": "Непідтримуваний вихідний формат '{requested_format}'. Дозволені: {allowed}.",
+        "heic_unavailable": "Кодек HEIC/HEIF недоступний. Встановіть 'pillow-heif' для експорту HEIC/HEIF.",
+        "avif_unavailable": "Кодек AVIF недоступний. Оновіть Pillow (>=11.3) для експорту AVIF.",
+        "mask_payload_empty": "Дані маски порожні.",
+        "invalid_mask_image": "Некоректне зображення маски: {exc}",
+        "magic_eraser_requires_mask": "Magic Eraser потребує активної непорожньої маски.",
+        "unsupported_upscale_scale": "Непідтримуваний масштаб збільшення '{scale}'. Очікується 2 або 4.",
+        "invalid_bg_mode": "Некоректний режим фону '{bg_mode}'. Очікується 'transparent' або 'color'.",
+        "invalid_blur_level": "Некоректний рівень розмиття '{raw_level}'.",
+        "crop_vals_incomplete": "crop_x, crop_y, crop_w і crop_h мають передаватися разом.",
+        "crop_coords_not_numbers": "Координати кадрування мають бути числами.",
+        "crop_coords_out_of_range": "Координати кадрування мають бути в межах [0, 1] із додатним розміром.",
+        "crop_region_empty": "Область кадрування повинна мати додатну ширину і висоту.",
+        "invalid_crop_mode": "crop_mode має бути 'keep_aspect', 'ratio' або 'custom'.",
+        "width_positive": "Ширина має бути додатним цілим числом.",
+        "height_positive": "Висота має бути додатним цілим числом.",
+        "invalid_fit_mode": "fit_mode має бути 'contain', 'cover' або 'stretch'.",
+        "resize_needs_dimension": "Вкажіть принаймні один додатний розмір (ширину або висоту) для зміни розміру.",
+        "param_not_bool": "Параметр '{name}' має бути числом, не булевим значенням.",
+        "param_not_numeric": "Параметр '{name}' має бути числом, отримано '{raw}'.",
+        "param_not_finite": "Параметр '{name}' має бути скінченним числом.",
+        "param_out_of_range": "Параметр '{name}' ({val}) має бути в межах [{lo}, {hi}].",
+        "preset_requires_id": "Інструмент пресетів потребує коректного 'preset_id'.",
+        "unknown_preset_id": "Невідомий preset_id '{preset_id}'. Дозволені: {allowed}",
+        "preset_options_dict": "preset_options має бути об'єктом/словником.",
+        "unknown_preset_options": "Невідомі опції {unknown_keys} для пресета '{preset_id}'.",
+        "invalid_preset_option_val": "Некоректне значення '{raw_val}' для '{opt_key}'. Дозволені: {constraint}",
+        "unsupported_tool": "Непідтримуваний інструмент '{tool}'.",
+        "convert_requires_format": "Конвертація формату потребує явного цільового формату ({allowed}), а не 'auto'.",
+        "tool_unsupported_input": "Інструмент '{tool}' не підтримує вхідні файли '.{source_fmt}'. Спершу конвертуйте файл у підтримуваний формат: {supported}.",
+        "no_files_to_process": "Не вказано жодного файлу для обробки.",
+        "invalid_image_variant": "Некоректний варіант зображення '{variant}'.",
+        "restore_missing_target": "Вкажіть 'filename' або встановіть 'restore_all=true'.",
+        "unsupported_opcode": "Непідтримувана операція '{opcode}'",
+        "original_label": "Оригінал",
+    },
+}
+
+
+def normalize_worker_language(raw: Optional[str]) -> str:
+    """Normalizes a BCP-47/POSIX language tag to a supported worker catalog ('en' fallback)."""
+    cleaned = (raw or "").strip().lower().replace("_", "-")
+    if not cleaned:
+        return "en"
+    primary = cleaned.split("-", 1)[0].strip()
+    return primary if primary in WORKER_MESSAGES else "en"
+
+
+def localize_message(lang: str, key: str, **params: Any) -> str:
+    """Formats a localized worker message with automatic English fallback."""
+    norm = normalize_worker_language(lang)
+    template = WORKER_MESSAGES.get(norm, {}).get(key) or WORKER_MESSAGES["en"][key]
+    return template.format(**params)
+
+
 @dataclass(frozen=True)
 class StudioVersionRecord:
     version_id: str
@@ -271,13 +405,12 @@ class StudioFileRecord:
 
 
 def resolve_working_dir(working_dir: Optional[str | Path] = None) -> Path:
-    """Resolves the working directory (JETPACK_APP_HOME by default)."""
+    """Resolves the isolated per-app storage directory (JETPACK_APP_HOME by default)."""
     if working_dir is not None:
         base = Path(working_dir)
     else:
         raw = (
-            os.environ.get("JETPACK_VOL_PROJECT_DIR")
-            or os.environ.get("JETPACK_APP_HOME")
+            os.environ.get("JETPACK_APP_HOME")
             or os.environ.get("APP_HOME")
             or ""
         ).strip()
@@ -402,10 +535,10 @@ def get_onnx_providers() -> List[str]:
     return ["CPUExecutionProvider"]
 
 
-def parse_hex_color(raw: str) -> Tuple[int, int, int]:
+def parse_hex_color(raw: str, lang: str = "en") -> Tuple[int, int, int]:
     match = HEX_COLOR_RE.match((raw or "").strip())
     if not match:
-        raise PipelineError(f"Invalid hex color '{raw}'. Expected '#RRGGBB'.")
+        raise PipelineError(localize_message(lang, "invalid_hex_color", raw=raw))
     digits = match.group(1)
     if len(digits) == 3:
         digits = "".join(ch * 2 for ch in digits)
@@ -498,7 +631,9 @@ class StudioPipeline:
         ] = None,
         folder_opener: Optional[Callable[[Path], None]] = None,
         tool_format_overrides: Optional[Dict[str, Iterable[str]]] = None,
+        language: Optional[str] = None,
     ) -> None:
+        self.language = normalize_worker_language(language or os.environ.get("JETPACK_LANG"))
         self.working_dir = resolve_working_dir(working_dir)
         self.output_dir = self.working_dir / "output"
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -533,6 +668,9 @@ class StudioPipeline:
                 self._tool_format_overrides[k.strip().lower()] = tuple(
                     normalize_format_name(v) for v in vals
                 )
+
+    def _msg(self, key: str, **params: Any) -> str:
+        return localize_message(self.language, key, **params)
 
     def get_tool_supported_formats(self) -> Dict[str, List[str]]:
         runtime_formats = [
@@ -569,32 +707,36 @@ class StudioPipeline:
     def validate_filename(self, filename: str, *, allow_missing: bool = False) -> Path:
         """Validates a single image filename inside working_dir and blocks traversal."""
         if not isinstance(filename, str):
-            raise PipelineError("Filename must be a string.")
+            raise PipelineError(self._msg("filename_must_be_string"))
         cleaned = filename.strip()
         if not cleaned or "\x00" in cleaned:
-            raise PipelineError("Filename must not be empty.")
+            raise PipelineError(self._msg("filename_empty"))
         if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
-            raise PipelineError(f"Invalid filename '{filename}': path separators are forbidden.")
+            raise PipelineError(self._msg("filename_path_separators", filename=filename))
         if cleaned.startswith(".") or cleaned == "output":
-            raise PipelineError(f"Invalid filename '{filename}': hidden or reserved name.")
+            raise PipelineError(self._msg("filename_hidden_or_reserved", filename=filename))
 
         candidate = self.working_dir / cleaned
         if candidate.name != cleaned:
-            raise PipelineError(f"Invalid filename '{filename}'.")
+            raise PipelineError(self._msg("filename_invalid", filename=filename))
         if candidate.suffix.lower() not in SUPPORTED_EXTENSIONS:
             raise PipelineError(
-                f"Unsupported image format '{candidate.suffix}'. Allowed: {sorted(SUPPORTED_EXTENSIONS)}"
+                self._msg(
+                    "unsupported_image_format",
+                    suffix=candidate.suffix,
+                    allowed=sorted(SUPPORTED_EXTENSIONS),
+                )
             )
         if candidate.is_symlink():
-            raise PipelineError(f"Symlinks are forbidden: '{cleaned}'.")
+            raise PipelineError(self._msg("symlinks_forbidden", cleaned=cleaned))
 
         resolved_parent = candidate.parent.resolve()
         if resolved_parent != self.working_dir:
-            raise PipelineError(f"Path traversal rejected for '{filename}'.")
+            raise PipelineError(self._msg("path_traversal_file", filename=filename))
 
         if not allow_missing:
             if not candidate.exists() or not candidate.is_file():
-                raise PipelineError(f"Image '{cleaned}' not found in workspace.")
+                raise PipelineError(self._msg("image_not_found", cleaned=cleaned))
         return candidate
 
     @staticmethod
@@ -602,26 +744,26 @@ class StudioPipeline:
         return f"v{version_num:03d}"
 
     @staticmethod
-    def _normalize_version_id(version_id: str) -> str:
+    def _normalize_version_id(version_id: str, lang: str = "en") -> str:
         if not isinstance(version_id, str):
-            raise PipelineError("version_id must be a string.")
+            raise PipelineError(localize_message(lang, "version_id_must_be_string"))
         cleaned = version_id.strip()
         if cleaned.lower() == "original":
             return "original"
         match = VERSION_ID_RE.match(cleaned)
         if not match:
-            raise PipelineError(f"Invalid version_id '{version_id}'.")
+            raise PipelineError(localize_message(lang, "invalid_version_id", version_id=version_id))
         num = int(match.group(1))
         if num <= 0:
-            raise PipelineError(f"Invalid version_id '{version_id}'.")
+            raise PipelineError(localize_message(lang, "invalid_version_id", version_id=version_id))
         return f"v{num:03d}"
 
     def _version_dir(self, stem: str) -> Path:
         if not stem or stem.startswith(".") or "/" in stem or "\\" in stem or ".." in stem:
-            raise PipelineError(f"Invalid file stem '{stem}'.")
+            raise PipelineError(self._msg("invalid_file_stem", stem=stem))
         candidate = self.output_dir / stem
         if candidate.parent.resolve() != self.output_dir.resolve():
-            raise PipelineError(f"Path traversal rejected for stem '{stem}'.")
+            raise PipelineError(self._msg("path_traversal_stem", stem=stem))
         return candidate
 
     def _meta_path(self, stem: str) -> Path:
@@ -665,7 +807,7 @@ class StudioPipeline:
                 data = json.loads(meta_file.read_text(encoding="utf-8"))
                 raw_active = data.get("active_version_id") if isinstance(data, dict) else None
                 if isinstance(raw_active, str):
-                    norm = self._normalize_version_id(raw_active)
+                    norm = self._normalize_version_id(raw_active, lang=self.language)
                     if norm == "original" or norm in valid_ids:
                         return norm
             except Exception:
@@ -766,7 +908,7 @@ class StudioPipeline:
             StudioVersionRecord(
                 version_id="original",
                 version_num=0,
-                label="Оригінал",
+                label=self._msg("original_label"),
                 filename=orig_path.name,
                 extension=orig_path.suffix.lower().lstrip("."),
                 mime_type=_mime_for_extension(orig_path.suffix),
@@ -919,14 +1061,14 @@ class StudioPipeline:
 
         raw_buf = bytes(raw_bytes)
         if not raw_buf:
-            raise PipelineError(f"Uploaded file '{filename}' is empty.")
+            raise PipelineError(self._msg("uploaded_file_empty", filename=filename))
 
         # Validate that payload is a decodable image using Pillow before writing
         try:
             with Image.open(io.BytesIO(raw_buf)) as im:
                 im.verify()
         except Exception as exc:
-            raise PipelineError(f"File '{filename}' is not a valid image: {exc}") from exc
+            raise PipelineError(self._msg("invalid_image_file", filename=filename, exc=exc)) from exc
 
         tmp_path = self.working_dir / f".upload_{uuid.uuid4().hex}{target.suffix.lower()}"
         try:
@@ -997,11 +1139,13 @@ class StudioPipeline:
             output_path: Optional[Path] = None
             output_vid: Optional[str] = None
             if version_id is not None and version_id.strip() != "":
-                norm_vid = self._normalize_version_id(version_id)
+                norm_vid = self._normalize_version_id(version_id, lang=self.language)
                 if norm_vid != "original":
                     match = next(((vid, p) for _, vid, p in output_items if vid == norm_vid), None)
                     if match is None:
-                        raise PipelineError(f"Version '{norm_vid}' not found for '{orig_path.name}'.")
+                        raise PipelineError(
+                            self._msg("version_not_found", version_id=norm_vid, filename=orig_path.name)
+                        )
                     output_vid, output_path = match
             else:
                 active_id = self._read_active_version_id(orig_path.stem, output_items)
@@ -1045,13 +1189,15 @@ class StudioPipeline:
     def select_version(self, filename: str, version_id: str) -> StudioFileRecord:
         """Persists the active working version ('original' or 'vNNN') without deleting history."""
         orig_path = self.validate_filename(filename, allow_missing=False)
-        norm_vid = self._normalize_version_id(version_id)
+        norm_vid = self._normalize_version_id(version_id, lang=self.language)
         with self._version_lock:
             output_items = self._list_output_versions(orig_path.stem)
             if norm_vid != "original":
                 valid_ids = {vid for _, vid, _ in output_items}
                 if norm_vid not in valid_ids:
-                    raise PipelineError(f"Version '{norm_vid}' not found for '{orig_path.name}'.")
+                    raise PipelineError(
+                        self._msg("version_not_found", version_id=norm_vid, filename=orig_path.name)
+                    )
             self._write_active_version_id(orig_path.stem, norm_vid)
         return self._build_file_record(orig_path)
 
@@ -1082,9 +1228,9 @@ class StudioPipeline:
     def delete_version(self, filename: str, version_id: str) -> StudioFileRecord:
         """Deletes a specific intermediate version file and safely updates active fallback."""
         orig_path = self.validate_filename(filename, allow_missing=False)
-        norm_vid = self._normalize_version_id(version_id)
+        norm_vid = self._normalize_version_id(version_id, lang=self.language)
         if norm_vid == "original":
-            raise PipelineError("Original version cannot be deleted.")
+            raise PipelineError(self._msg("original_cannot_be_deleted"))
 
         with self._version_lock:
             output_items = self._list_output_versions(orig_path.stem)
@@ -1094,7 +1240,9 @@ class StudioPipeline:
                 None,
             )
             if target_entry is None:
-                raise PipelineError(f"Version '{norm_vid}' not found for '{orig_path.name}'.")
+                raise PipelineError(
+                    self._msg("version_not_found", version_id=norm_vid, filename=orig_path.name)
+                )
 
             deleted_num, _vid, target_path = target_entry
             target_path.unlink(missing_ok=True)
@@ -1114,7 +1262,7 @@ class StudioPipeline:
         """Reverts the latest processing action, deleting created file(s) from disk."""
         with self._undo_lock:
             if not self._undo_stack:
-                raise PipelineError("Nothing to undo.")
+                raise PipelineError(self._msg("nothing_to_undo"))
             action = self._undo_stack.pop()
 
         removed: List[Dict[str, str]] = []
@@ -1185,7 +1333,7 @@ class StudioPipeline:
         """Packages all processed version files in output/<stem>/ into an in-memory ZIP archive."""
         with self._version_lock:
             if not self.output_dir.is_dir():
-                raise PipelineError("No processed files available in output/.")
+                raise PipelineError(self._msg("no_processed_files_zip"))
             entries: List[Tuple[str, Path]] = []
             for subdir in sorted(self.output_dir.iterdir(), key=lambda p: p.name.lower()):
                 if subdir.name.startswith(".") or subdir.is_symlink() or not subdir.is_dir():
@@ -1194,7 +1342,7 @@ class StudioPipeline:
                     entries.append((f"{subdir.name}/{item.name}", item))
 
         if not entries:
-            raise PipelineError("No processed files available in output/.")
+            raise PipelineError(self._msg("no_processed_files_zip"))
 
         def _build_zip() -> bytes:
             buf = io.BytesIO()
@@ -1279,19 +1427,19 @@ class StudioPipeline:
                 ["auto", *CANONICAL_FORMAT_ORDER]
             )
             raise PipelineError(
-                f"Unsupported output format '{requested_format}'. Allowed: {allowed}."
+                self._msg(
+                    "unsupported_output_format",
+                    requested_format=requested_format,
+                    allowed=allowed,
+                )
             )
         ext = OUTPUT_FORMAT_EXTENSIONS[fmt]
         if ext in ("jpg", "bmp") and has_alpha and force_alpha_if_auto:
             return "png"
         if ext in ("heic", "heif") and not _HEIF_AVAILABLE:
-            raise PipelineError(
-                "HEIC/HEIF encoder is unavailable. Install 'pillow-heif' to export HEIC/HEIF images."
-            )
+            raise PipelineError(self._msg("heic_unavailable"))
         if ext == "avif" and not _AVIF_AVAILABLE:
-            raise PipelineError(
-                "AVIF encoder is unavailable. Upgrade Pillow (>=11.3) to export AVIF images."
-            )
+            raise PipelineError(self._msg("avif_unavailable"))
         return ext
 
     @staticmethod
@@ -1344,9 +1492,7 @@ class StudioPipeline:
             save_kwargs = {"optimize": True}
         elif pil_format == "AVIF":
             if not _AVIF_AVAILABLE:
-                raise PipelineError(
-                    "AVIF encoder is unavailable. Upgrade Pillow (>=11.3) to export AVIF images."
-                )
+                raise PipelineError(self._msg("avif_unavailable"))
             if img_to_save.mode not in ("RGB", "RGBA"):
                 img_to_save = _normalize_input_image(img_to_save)
             if img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
@@ -1372,9 +1518,7 @@ class StudioPipeline:
             save_kwargs = {"sizes": [(img_to_save.width, img_to_save.height)]}
         elif pil_format == "HEIF":
             if not _HEIF_AVAILABLE:
-                raise PipelineError(
-                    "HEIC/HEIF encoder is unavailable. Install 'pillow-heif' to export HEIC/HEIF images."
-                )
+                raise PipelineError(self._msg("heic_unavailable"))
             if img_to_save.mode not in ("RGB", "RGBA"):
                 img_to_save = _normalize_input_image(img_to_save)
             elif img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
@@ -1419,7 +1563,7 @@ class StudioPipeline:
         tmp_dest = spandrel_dir / f".tmp_{uuid.uuid4().hex}_{spec['filename']}"
         req = urllib.request.Request(
             spec["url"],
-            headers={"User-Agent": "JetPack-AI-Photo-Studio/0.1.0"},
+            headers={"User-Agent": "JetPack-AI-Photo-Studio/0.2.0"},
         )
         try:
             ssl_ctx = _build_ssl_context()
@@ -1659,7 +1803,7 @@ class StudioPipeline:
         tmp_dest = lama_dir / f".tmp_{uuid.uuid4().hex}_{spec['filename']}"
         req = urllib.request.Request(
             spec["url"],
-            headers={"User-Agent": "JetPack-AI-Photo-Studio/0.1.0"},
+            headers={"User-Agent": "JetPack-AI-Photo-Studio/0.2.0"},
         )
         try:
             ssl_ctx = _build_ssl_context()
@@ -1723,13 +1867,14 @@ class StudioPipeline:
     def _decode_mask_bytes(
         mask_bytes: bytes | bytearray | memoryview,
         target_size: Tuple[int, int],
+        lang: str = "en",
     ) -> Image.Image:
         """Decodes PNG/image mask bytes into a normalized binary 'L' mask matching target_size."""
         import numpy as np  # type: ignore
 
         raw = bytes(mask_bytes)
         if not raw:
-            raise PipelineError("Mask payload is empty.")
+            raise PipelineError(localize_message(lang, "mask_payload_empty"))
         try:
             with Image.open(io.BytesIO(raw)) as raw_mask:
                 raw_mask.load()
@@ -1745,7 +1890,7 @@ class StudioPipeline:
                 else:
                     mask_l = raw_mask.convert("L")
         except Exception as exc:
-            raise PipelineError(f"Invalid mask image: {exc}") from exc
+            raise PipelineError(localize_message(lang, "invalid_mask_image", exc=exc)) from exc
 
         if mask_l.size != target_size:
             mask_l = mask_l.resize(target_size, Image.Resampling.BILINEAR)
@@ -2017,10 +2162,10 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
     ) -> Image.Image:
         if not mask_bytes:
-            raise PipelineError("Magic Eraser requires an active non-empty mask.")
-        mask_img = self._decode_mask_bytes(mask_bytes, image.size)
+            raise PipelineError(self._msg("magic_eraser_requires_mask"))
+        mask_img = self._decode_mask_bytes(mask_bytes, image.size, lang=self.language)
         if mask_img.getextrema()[1] == 0:
-            raise PipelineError("Magic Eraser requires an active non-empty mask.")
+            raise PipelineError(self._msg("magic_eraser_requires_mask"))
         with self._gpu_semaphore:
             return self._run_inpaint(image, mask_img, emit_progress)
 
@@ -2033,7 +2178,7 @@ class StudioPipeline:
     ) -> Image.Image:
         user_mask: Optional[Image.Image] = None
         if mask_bytes:
-            decoded = self._decode_mask_bytes(mask_bytes, image.size)
+            decoded = self._decode_mask_bytes(mask_bytes, image.size, lang=self.language)
             if decoded.getextrema()[1] > 0:
                 user_mask = decoded
 
@@ -2059,7 +2204,7 @@ class StudioPipeline:
     ) -> Image.Image:
         scale = int(params.get("scale", 2))
         if scale not in (2, 4):
-            raise PipelineError(f"Unsupported upscale scale '{scale}'. Expected 2 or 4.")
+            raise PipelineError(self._msg("unsupported_upscale_scale", scale=scale))
         model_key = "upscale_x4" if scale == 4 else "upscale_x2"
         with self._gpu_semaphore:
             return self._run_spandrel_tiled(image, model_key, emit_progress)
@@ -2093,7 +2238,7 @@ class StudioPipeline:
     ) -> Tuple[Image.Image, bool]:
         bg_mode = str(params.get("bg_mode", "transparent")).strip().lower()
         if bg_mode not in ("transparent", "color"):
-            raise PipelineError(f"Invalid bg_mode '{bg_mode}'. Expected 'transparent' or 'color'.")
+            raise PipelineError(self._msg("invalid_bg_mode", bg_mode=bg_mode))
 
         with self._gpu_semaphore:
             fg_rgba = self._run_rembg(image, only_mask=False, emit_progress=emit_progress)
@@ -2104,7 +2249,7 @@ class StudioPipeline:
         if bg_mode == "transparent":
             return fg_rgba, True
 
-        rgb = parse_hex_color(str(params.get("bg_color", "#0a84ff")))
+        rgb = parse_hex_color(str(params.get("bg_color", "#0a84ff")), lang=self.language)
         backdrop = Image.new("RGBA", fg_rgba.size, (*rgb, 255))
         composited = Image.alpha_composite(backdrop, fg_rgba)
         return composited.convert("RGB"), False
@@ -2119,7 +2264,7 @@ class StudioPipeline:
         try:
             level = int(round(float(raw_level)))
         except (TypeError, ValueError) as exc:
-            raise PipelineError(f"Invalid blur level '{raw_level}'.") from exc
+            raise PipelineError(self._msg("invalid_blur_level", raw_level=raw_level)) from exc
         level = max(1, min(100, level))
 
         with self._gpu_semaphore:
@@ -2164,23 +2309,23 @@ class StudioPipeline:
         )
         if any(v is not None for v in crop_vals):
             if any(v is None for v in crop_vals):
-                raise PipelineError("crop_x, crop_y, crop_w, and crop_h must all be provided together.")
+                raise PipelineError(self._msg("crop_vals_incomplete"))
             try:
                 cx = float(crop_vals[0])
                 cy = float(crop_vals[1])
                 cw = float(crop_vals[2])
                 ch = float(crop_vals[3])
             except (TypeError, ValueError) as exc:
-                raise PipelineError("Crop coordinates must be valid numbers.") from exc
+                raise PipelineError(self._msg("crop_coords_not_numbers")) from exc
 
             if cx < -1e-6 or cy < -1e-6 or cw <= 0.0 or ch <= 0.0 or cx >= 1.0 or cy >= 1.0:
-                raise PipelineError("Crop coordinates must lie inside [0, 1] with positive size.")
+                raise PipelineError(self._msg("crop_coords_out_of_range"))
             cx = max(0.0, min(1.0, cx))
             cy = max(0.0, min(1.0, cy))
             cw = max(0.0, min(1.0 - cx, cw))
             ch = max(0.0, min(1.0 - cy, ch))
             if cw <= 0.0 or ch <= 0.0:
-                raise PipelineError("Crop region must have positive width and height.")
+                raise PipelineError(self._msg("crop_region_empty"))
 
             crop_w_px = max(1, min(src_w, int(round(cw * src_w))))
             crop_h_px = max(1, min(src_h, int(round(ch * src_h))))
@@ -2194,16 +2339,16 @@ class StudioPipeline:
         raw_mode = params.get("crop_mode")
         crop_mode = str(raw_mode).strip().lower() if raw_mode not in (None, "") else ""
         if crop_mode and crop_mode not in ("keep_aspect", "ratio", "custom"):
-            raise PipelineError("crop_mode must be 'keep_aspect', 'ratio', or 'custom'.")
+            raise PipelineError(self._msg("invalid_crop_mode"))
 
         raw_w = params.get("width")
         raw_h = params.get("height")
         target_w = int(raw_w) if raw_w not in (None, "", 0) else None
         target_h = int(raw_h) if raw_h not in (None, "", 0) else None
         if target_w is not None and target_w <= 0:
-            raise PipelineError("Width must be a positive integer.")
+            raise PipelineError(self._msg("width_positive"))
         if target_h is not None and target_h <= 0:
-            raise PipelineError("Height must be a positive integer.")
+            raise PipelineError(self._msg("height_positive"))
 
         if crop_mode == "ratio":
             rw = target_w or src_w
@@ -2242,7 +2387,7 @@ class StudioPipeline:
         fit_mode = str(raw_fit_mode).strip().lower() if raw_fit_mode not in (None, "") else ""
 
         if fit_mode and fit_mode not in ("contain", "cover", "stretch"):
-            raise PipelineError("fit_mode must be 'contain', 'cover', or 'stretch'.")
+            raise PipelineError(self._msg("invalid_fit_mode"))
 
         crop_vals = (
             params.get("crop_x"),
@@ -2253,23 +2398,23 @@ class StudioPipeline:
         working_image = image
         if any(v is not None for v in crop_vals):
             if any(v is None for v in crop_vals):
-                raise PipelineError("crop_x, crop_y, crop_w, and crop_h must all be provided together.")
+                raise PipelineError(self._msg("crop_vals_incomplete"))
             try:
                 cx = float(crop_vals[0])
                 cy = float(crop_vals[1])
                 cw = float(crop_vals[2])
                 ch = float(crop_vals[3])
             except (TypeError, ValueError) as exc:
-                raise PipelineError("Crop coordinates must be valid numbers.") from exc
+                raise PipelineError(self._msg("crop_coords_not_numbers")) from exc
 
             if cx < -1e-6 or cy < -1e-6 or cw <= 0.0 or ch <= 0.0 or cx >= 1.0 or cy >= 1.0:
-                raise PipelineError("Crop coordinates must lie inside [0, 1] with positive size.")
+                raise PipelineError(self._msg("crop_coords_out_of_range"))
             cx = max(0.0, min(1.0, cx))
             cy = max(0.0, min(1.0, cy))
             cw = max(0.0, min(1.0 - cx, cw))
             ch = max(0.0, min(1.0 - cy, ch))
             if cw <= 0.0 or ch <= 0.0:
-                raise PipelineError("Crop region must have positive width and height.")
+                raise PipelineError(self._msg("crop_region_empty"))
 
             left = max(0, min(src_w - 1, int(round(cx * src_w))))
             top = max(0, min(src_h - 1, int(round(cy * src_h))))
@@ -2283,11 +2428,11 @@ class StudioPipeline:
         target_h = int(raw_h) if raw_h not in (None, "", 0) else None
 
         if target_w is not None and target_w <= 0:
-            raise PipelineError("Width must be a positive integer.")
+            raise PipelineError(self._msg("width_positive"))
         if target_h is not None and target_h <= 0:
-            raise PipelineError("Height must be a positive integer.")
+            raise PipelineError(self._msg("height_positive"))
         if target_w is None and target_h is None:
-            raise PipelineError("Provide at least one positive dimension (width or height) for resize.")
+            raise PipelineError(self._msg("resize_needs_dimension"))
 
         if fit_mode == "cover":
             if target_w is not None and target_h is not None:
@@ -2401,19 +2546,21 @@ class StudioPipeline:
     }
 
     @staticmethod
-    def _parse_bounded_number(name: str, raw: Any, lo: float, hi: float, default: float) -> float:
+    def _parse_bounded_number(
+        name: str, raw: Any, lo: float, hi: float, default: float, lang: str = "en"
+    ) -> float:
         if raw is None:
             return default
         if isinstance(raw, bool):
-            raise PipelineError(f"Parameter '{name}' must be numeric, not boolean.")
+            raise PipelineError(localize_message(lang, "param_not_bool", name=name))
         try:
             val = float(raw)
         except (TypeError, ValueError) as exc:
-            raise PipelineError(f"Parameter '{name}' must be numeric, got '{raw}'.") from exc
+            raise PipelineError(localize_message(lang, "param_not_numeric", name=name, raw=raw)) from exc
         if not math.isfinite(val):
-            raise PipelineError(f"Parameter '{name}' must be finite.")
+            raise PipelineError(localize_message(lang, "param_not_finite", name=name))
         if val < lo or val > hi:
-            raise PipelineError(f"Parameter '{name}' ({val}) must be within [{lo}, {hi}].")
+            raise PipelineError(localize_message(lang, "param_out_of_range", name=name, val=val, lo=lo, hi=hi))
         return val
 
     @staticmethod
@@ -2466,7 +2613,7 @@ class StudioPipeline:
 
         parsed: Dict[str, float] = {}
         for key, (lo, hi) in self.COLOR_CORRECTION_BOUNDS.items():
-            parsed[key] = self._parse_bounded_number(key, params.get(key), lo, hi, 0.0)
+            parsed[key] = self._parse_bounded_number(key, params.get(key), lo, hi, 0.0, lang=self.language)
 
         has_alpha = image.mode in ("RGBA", "LA", "PA")
         orig_alpha = image.getchannel("A") if has_alpha else None
@@ -2548,15 +2695,19 @@ class StudioPipeline:
 
         raw_preset_id = params.get("preset_id")
         if not isinstance(raw_preset_id, str) or not raw_preset_id.strip():
-            raise PipelineError("Preset tool requires a valid 'preset_id'.")
+            raise PipelineError(self._msg("preset_requires_id"))
         preset_id = raw_preset_id.strip().lower()
         if preset_id not in self.PRESET_SCHEMAS:
             raise PipelineError(
-                f"Unknown preset_id '{preset_id}'. Allowed: {sorted(self.PRESET_SCHEMAS.keys())}"
+                self._msg(
+                    "unknown_preset_id",
+                    preset_id=preset_id,
+                    allowed=sorted(self.PRESET_SCHEMAS.keys()),
+                )
             )
 
         intensity = self._parse_bounded_number(
-            "preset_intensity", params.get("preset_intensity"), 0.0, 100.0, 100.0
+            "preset_intensity", params.get("preset_intensity"), 0.0, 100.0, 100.0, lang=self.language
         )
 
         raw_options = params.get("preset_options")
@@ -2565,13 +2716,17 @@ class StudioPipeline:
         elif isinstance(raw_options, dict):
             opts_in = dict(raw_options)
         else:
-            raise PipelineError("preset_options must be an object/dict.")
+            raise PipelineError(self._msg("preset_options_dict"))
 
         schema = self.PRESET_SCHEMAS[preset_id]
         unknown_keys = [k for k in opts_in.keys() if k not in schema]
         if unknown_keys:
             raise PipelineError(
-                f"Unknown preset option(s) {unknown_keys} for preset '{preset_id}'."
+                self._msg(
+                    "unknown_preset_options",
+                    unknown_keys=unknown_keys,
+                    preset_id=preset_id,
+                )
             )
 
         parsed_opts: Dict[str, Any] = {}
@@ -2580,7 +2735,7 @@ class StudioPipeline:
             if kind == "number":
                 lo, hi = constraint
                 parsed_opts[opt_key] = self._parse_bounded_number(
-                    opt_key, raw_val, float(lo), float(hi), float(default_val)
+                    opt_key, raw_val, float(lo), float(hi), float(default_val), lang=self.language
                 )
             else:
                 if raw_val is None:
@@ -2589,7 +2744,12 @@ class StudioPipeline:
                     sval = str(raw_val).strip().lower()
                     if sval not in constraint:
                         raise PipelineError(
-                            f"Invalid value '{raw_val}' for '{opt_key}'. Allowed: {constraint}"
+                            self._msg(
+                                "invalid_preset_option_val",
+                                raw_val=raw_val,
+                                opt_key=opt_key,
+                                constraint=constraint,
+                            )
                         )
                     parsed_opts[opt_key] = sval
 
@@ -2831,15 +2991,13 @@ class StudioPipeline:
         mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None
 
         if tool_name not in ALL_STUDIO_TOOLS:
-            raise PipelineError(f"Unsupported tool '{tool}'.")
+            raise PipelineError(self._msg("unsupported_tool", tool=tool))
 
         if tool_name == "convert":
             fmt = (output_format or "").strip().lower()
             if fmt not in OUTPUT_FORMAT_EXTENSIONS:
                 allowed = ", ".join(CANONICAL_FORMAT_ORDER)
-                raise PipelineError(
-                    f"Format conversion requires an explicit target format ({allowed}), not 'auto'."
-                )
+                raise PipelineError(self._msg("convert_requires_format", allowed=allowed))
 
         with self._version_lock:
             orig_path = self.validate_filename(filename, allow_missing=False)
@@ -2859,8 +3017,12 @@ class StudioPipeline:
         if source_fmt not in allowed_inputs:
             supported_display = ", ".join(f".{f.upper()}" for f in allowed_inputs) or "none"
             raise PipelineError(
-                f"Tool '{tool_name}' does not support '.{source_fmt.upper()}' input files. "
-                f"Convert the file first to a supported format: {supported_display}."
+                self._msg(
+                    "tool_unsupported_input",
+                    tool=tool_name,
+                    source_fmt=source_fmt.upper(),
+                    supported=supported_display,
+                )
             )
 
         emit("loading_image", 5.0)
@@ -2948,7 +3110,7 @@ class StudioPipeline:
         """Processes one or more files sequentially or concurrently (CPU) as one Undo batch."""
         file_list = list(filenames)
         if not file_list:
-            raise PipelineError("No files specified for processing.")
+            raise PipelineError(self._msg("no_files_to_process"))
         total = len(file_list)
         tool_name = (tool or "").strip().lower()
         mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None

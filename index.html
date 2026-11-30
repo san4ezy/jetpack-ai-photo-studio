@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="uk">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,41 +9,39 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <main class="studio-shell">
-    <section id="connection-banner" class="connection-banner glass-panel" hidden></section>
-
     <div class="studio-workspace">
       <!-- Left Column (1/3 Width): Thin Control Strip + Project Folder -->
       <div class="left-column">
         <!-- Thin Control Panel -->
-        <section class="control-strip glass-panel" aria-label="Панель керування">
+        <section class="control-strip glass-panel" data-i18n-aria-label="controlStrip.aria" aria-label="Control panel">
           <div class="control-strip-left">
-            <div class="btn-group" role="group" aria-label="Дії запуску обробки">
-              <button id="btn-process" class="btn btn-process-primary btn-icon" type="button" disabled title="Обробити поточний файл (Process)" aria-label="Обробити поточний файл">
+            <div class="btn-group" role="group" data-i18n-aria-label="controlStrip.processGroupAria" aria-label="Processing actions">
+              <button id="btn-process" class="btn btn-process-primary btn-icon" type="button" disabled data-i18n-title="controlStrip.processTitle" data-i18n-aria-label="controlStrip.processAria" title="Process active file" aria-label="Process active file">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polygon points="6 3 20 12 6 21 6 3" />
                 </svg>
               </button>
-              <button id="btn-process-all" class="btn btn-process-soft btn-icon" type="button" disabled title="Обробити всі вибрані файли (Process All)" aria-label="Обробити всі вибрані файли">
+              <button id="btn-process-all" class="btn btn-process-soft btn-icon" type="button" disabled data-i18n-title="controlStrip.processAllTitle" data-i18n-aria-label="controlStrip.processAllAria" title="Process all selected files" aria-label="Process all selected files">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polygon points="5 4 15 12 5 20 5 4" />
                   <line x1="19" y1="5" x2="19" y2="19" />
                 </svg>
               </button>
             </div>
-            <button id="btn-undo" class="btn btn-ghost btn-icon" type="button" disabled title="Скасувати останню дію (Undo)" aria-label="Скасувати останню дію">
+            <button id="btn-undo" class="btn btn-ghost btn-icon" type="button" disabled data-i18n-title="controlStrip.undoTitle" data-i18n-aria-label="controlStrip.undoAria" title="Undo last action" aria-label="Undo last action">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M9 14 4 9l5-5" />
                 <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
               </svg>
             </button>
-            <div class="btn-group" role="group" aria-label="Пакетні дії з результатами">
-              <button id="btn-restore-all" class="btn btn-ghost btn-icon" type="button" disabled title="Відновити всі оригінали (Restore All)" aria-label="Відновити всі">
+            <div class="btn-group" role="group" data-i18n-aria-label="controlStrip.batchGroupAria" aria-label="Batch result actions">
+              <button id="btn-restore-all" class="btn btn-ghost btn-icon" type="button" disabled data-i18n-title="controlStrip.restoreAllTitle" data-i18n-aria-label="controlStrip.restoreAllAria" title="Restore all originals" aria-label="Restore all">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="1 4 1 10 7 10" />
                   <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
                 </svg>
               </button>
-              <button id="btn-download-all" class="btn btn-primary btn-icon" type="button" disabled title="Скачати всі результати ZIP (Download All)" aria-label="Скачати всі">
+              <button id="btn-download-all" class="btn btn-primary btn-icon" type="button" disabled data-i18n-title="controlStrip.downloadAllTitle" data-i18n-aria-label="controlStrip.downloadAllAria" title="Download all results as ZIP" aria-label="Download all">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                   <polyline points="7 10 12 15 17 10" />
@@ -52,7 +50,7 @@
               </button>
             </div>
           </div>
-          <button id="btn-open-folder" class="btn btn-ghost btn-icon" type="button" disabled title="Відкрити папку проєкту (або скопіювати шлях для Finder Cmd+Shift+G)" aria-label="Відкрити папку проєкту">
+          <button id="btn-open-folder" class="btn btn-ghost btn-icon" type="button" disabled data-i18n-title="controlStrip.openFolderTitle" data-i18n-aria-label="controlStrip.openFolderAria" title="Open project folder (or copy path for Finder Cmd+Shift+G)" aria-label="Open project folder">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
             </svg>
@@ -60,14 +58,14 @@
         </section>
 
         <!-- Left Panel: Virtual Project Folder -->
-        <aside id="left-panel" class="left-panel glass-panel" aria-label="Робоча папка проєкту">
+        <aside id="left-panel" class="left-panel glass-panel" data-i18n-aria-label="projectFolder.aria" aria-label="Project folder workspace">
           <header class="panel-header">
             <div class="panel-title-wrap">
-              <h1 class="panel-title">Project Folder</h1>
+              <h1 class="panel-title" data-i18n="projectFolder.title">Project Folder</h1>
             </div>
             <div class="panel-header-actions">
-              <div class="btn-group" role="group" aria-label="Режим відображення">
-                <button id="btn-view-list" class="btn btn-ghost btn-icon-sm active" type="button" title="Список" aria-label="Режим списку" aria-pressed="true">
+              <div class="btn-group" role="group" data-i18n-aria-label="projectFolder.viewModeAria" aria-label="View mode">
+                <button id="btn-view-list" class="btn btn-ghost btn-icon-sm active" type="button" data-i18n-title="projectFolder.viewListTitle" data-i18n-aria-label="projectFolder.viewListAria" title="List" aria-label="List view" aria-pressed="true">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <line x1="8" y1="6" x2="21" y2="6" />
                     <line x1="8" y1="12" x2="21" y2="12" />
@@ -77,7 +75,7 @@
                     <line x1="3" y1="18" x2="3.01" y2="18" />
                   </svg>
                 </button>
-                <button id="btn-view-grid" class="btn btn-ghost btn-icon-sm" type="button" title="Плитки (3 в ряд)" aria-label="Режим плиток" aria-pressed="false">
+                <button id="btn-view-grid" class="btn btn-ghost btn-icon-sm" type="button" data-i18n-title="projectFolder.viewGridTitle" data-i18n-aria-label="projectFolder.viewGridAria" title="Grid (3 per row)" aria-label="Grid view" aria-pressed="false">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="3" y="3" width="7" height="7" rx="1" />
                     <rect x="14" y="3" width="7" height="7" rx="1" />
@@ -86,15 +84,15 @@
                   </svg>
                 </button>
               </div>
-              <div class="btn-group" role="group" aria-label="Файли та виділення">
-                <button id="btn-import-folder" class="btn btn-ghost btn-icon-sm" type="button" title="Імпортувати папку" aria-label="Імпортувати папку">
+              <div class="btn-group" role="group" data-i18n-aria-label="projectFolder.filesActionsAria" aria-label="Files and selection">
+                <button id="btn-import-folder" class="btn btn-ghost btn-icon-sm" type="button" data-i18n-title="projectFolder.importFolderTitle" data-i18n-aria-label="projectFolder.importFolderAria" title="Import folder" aria-label="Import folder">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                     <line x1="12" y1="11" x2="12" y2="17" />
                     <line x1="9" y1="14" x2="15" y2="14" />
                   </svg>
                 </button>
-                <button id="btn-select-cycle" class="btn btn-accent-soft btn-icon-sm" type="button" title="Вибрати файли (Select)" aria-label="Вибрати файли">
+                <button id="btn-select-cycle" class="btn btn-accent-soft btn-icon-sm" type="button" data-i18n-title="projectFolder.selectTitle" data-i18n-aria-label="projectFolder.selectAria" title="Select files (Select)" aria-label="Select files">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polyline points="9 11 12 14 22 4" />
                     <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
@@ -107,7 +105,7 @@
           <input id="file-input-multi" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.avif,.tiff,.tif,.gif,.ico,.bmp,.heic,.heif,image/*" hidden />
           <input id="file-input-folder" type="file" webkitdirectory multiple hidden />
 
-          <div id="dropzone-area" class="dropzone-area" tabindex="0" role="region" aria-label="Перетягніть зображення або натисніть для вибору">
+          <div id="dropzone-area" class="dropzone-area" tabindex="0" role="region" data-i18n-aria-label="projectFolder.dropzoneAria" aria-label="Drop images here or click to choose">
             <div id="file-list" class="file-list view-list"></div>
             <div id="empty-drop-hint" class="empty-drop-hint">
               <div class="drop-icon" aria-hidden="true">
@@ -117,14 +115,14 @@
                   <path d="M21 15l-5-5L5 21" />
                 </svg>
               </div>
-              <div class="drop-title">Перетягніть зображення сюди</div>
-              <div class="drop-subtitle">або натисніть по порожньому місцю (PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, HEIF)</div>
+              <div class="drop-title" data-i18n="projectFolder.dropTitle">Drop images here</div>
+              <div class="drop-subtitle" data-i18n="projectFolder.dropSubtitle">or click empty space (PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, HEIF)</div>
             </div>
           </div>
 
           <footer class="left-footer">
-            <span id="workspace-summary" class="muted-meta">0 файлів</span>
-            <button id="btn-add-files" class="btn btn-ghost btn-icon-sm" type="button" title="Додати зображення" aria-label="Додати зображення">
+            <span id="workspace-summary" class="muted-meta">0 file(s) · 0 processed</span>
+            <button id="btn-add-files" class="btn btn-ghost btn-icon-sm" type="button" data-i18n-title="projectFolder.addFilesTitle" data-i18n-aria-label="projectFolder.addFilesAria" title="Add images" aria-label="Add images">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="12" y1="5" x2="12" y2="19" />
                 <line x1="5" y1="12" x2="19" y2="12" />
@@ -133,15 +131,15 @@
           </footer>
 
           <!-- Floating Version Management Popup (anchored over Project Folder) -->
-          <div id="version-popup" class="version-popup glass-panel" hidden role="dialog" aria-modal="false" aria-label="Версії файлу"></div>
+          <div id="version-popup" class="version-popup glass-panel" hidden role="dialog" aria-modal="false" data-i18n-aria-label="versions.dialogAria" aria-label="File versions"></div>
         </aside>
       </div>
 
       <!-- Right Panel: 2/3 Width Workspace -->
       <section class="right-panel">
         <!-- Secondary Control Panel (Tabbed: File Type | Loupe | Mask) -->
-        <section class="secondary-control-strip glass-panel" aria-label="Додаткова панель керування">
-          <div class="secondary-tabs" role="tablist" aria-label="Додаткові режими">
+        <section class="secondary-control-strip glass-panel" data-i18n-aria-label="secondary.stripAria" aria-label="Secondary control panel">
+          <div class="secondary-tabs" role="tablist" data-i18n-aria-label="secondary.tabsAria" aria-label="Secondary modes">
             <button
               id="sec-tab-file-type"
               class="secondary-tab active"
@@ -150,14 +148,15 @@
               aria-selected="true"
               aria-controls="sec-panel-file-type"
               data-secondary-tab="file_type"
-              title="Вихідний формат файлу та швидка конвертація"
+              data-i18n-title="secondary.fileTypeTabTitle"
+              title="Output file format and quick conversion"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                 <polyline points="14 2 14 8 20 8" />
                 <path d="M9 15h6" />
               </svg>
-              <span>File Type</span>
+              <span data-i18n="secondary.fileTypeTab">File Type</span>
               <span id="tab-badge-file-type" class="sec-tab-badge ext-auto">Auto</span>
             </button>
             <button
@@ -168,13 +167,14 @@
               aria-selected="false"
               aria-controls="sec-panel-loupe"
               data-secondary-tab="loupe"
-              title="Порівняльна подвійна лупа між версіями"
+              data-i18n-title="secondary.loupeTabTitle"
+              title="Side-by-side dual comparison loupe"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="7.5" />
                 <line x1="21" y1="21" x2="16.4" y2="16.4" />
               </svg>
-              <span>Loupe</span>
+              <span data-i18n="secondary.loupeTab">Loupe</span>
               <span id="tab-badge-loupe" class="sec-tab-badge sec-tab-badge-loupe" hidden>2x</span>
             </button>
             <button
@@ -185,7 +185,8 @@
               aria-selected="false"
               aria-controls="sec-panel-mask"
               data-secondary-tab="mask"
-              title="Локальна маска зони обробки для інструментів"
+              data-i18n-title="secondary.maskTabTitle"
+              title="Local processing mask for tools"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 19l7-7 3 3-7 7-3-3z" />
@@ -193,7 +194,7 @@
                 <path d="M2 2l7.586 7.586" />
                 <circle cx="11" cy="11" r="2" />
               </svg>
-              <span>Mask</span>
+              <span data-i18n="secondary.maskTab">Mask</span>
               <span id="tab-badge-mask" class="sec-tab-badge sec-tab-badge-mask" hidden>ON</span>
             </button>
           </div>
@@ -201,83 +202,83 @@
           <div class="secondary-tabpanel-wrap">
             <!-- Tab Panel: File Type -->
             <div id="sec-panel-file-type" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-file-type" data-secondary-panel="file_type">
-              <div id="file-type-group" class="btn-group file-type-group" role="group" aria-label="Формат вихідного файлу">
-                <button type="button" class="btn btn-file-type ext-auto active" data-output-format="auto" title="Автоматичний формат (як оригінал або .PNG для прозорості)" aria-pressed="true">AUTO</button>
-                <button type="button" class="btn btn-file-type ext-png" data-output-format="png" title="Формат збереження .PNG" aria-pressed="false">.PNG</button>
-                <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" title="Формат збереження .JPG" aria-pressed="false">.JPG</button>
-                <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" title="Формат збереження .WEBP" aria-pressed="false">.WEBP</button>
-                <button type="button" class="btn btn-file-type ext-avif" data-output-format="avif" title="Формат збереження .AVIF" aria-pressed="false">.AVIF</button>
-                <button type="button" class="btn btn-file-type ext-tiff" data-output-format="tiff" title="Формат збереження .TIFF" aria-pressed="false">.TIFF</button>
-                <button type="button" class="btn btn-file-type ext-gif" data-output-format="gif" title="Формат збереження .GIF" aria-pressed="false">.GIF</button>
-                <button type="button" class="btn btn-file-type ext-ico" data-output-format="ico" title="Формат збереження .ICO (до 256×256)" aria-pressed="false">.ICO</button>
-                <button type="button" class="btn btn-file-type ext-bmp" data-output-format="bmp" title="Формат збереження .BMP" aria-pressed="false">.BMP</button>
-                <button type="button" class="btn btn-file-type ext-heic" data-output-format="heic" title="Формат збереження .HEIC" aria-pressed="false">.HEIC</button>
-                <button type="button" class="btn btn-file-type ext-heif" data-output-format="heif" title="Формат збереження .HEIF" aria-pressed="false">.HEIF</button>
+              <div id="file-type-group" class="btn-group file-type-group" role="group" data-i18n-aria-label="format.groupAria" aria-label="Output file format">
+                <button type="button" class="btn btn-file-type ext-auto active" data-output-format="auto" data-i18n-title="format.autoTitle" title="Automatic format (same as original or .PNG for transparency)" aria-pressed="true">AUTO</button>
+                <button type="button" class="btn btn-file-type ext-png" data-output-format="png" data-i18n-title="format.formatTitle" data-i18n-format-ext="PNG" title="Save format .PNG" aria-pressed="false">.PNG</button>
+                <button type="button" class="btn btn-file-type ext-jpg" data-output-format="jpg" data-i18n-title="format.formatTitle" data-i18n-format-ext="JPG" title="Save format .JPG" aria-pressed="false">.JPG</button>
+                <button type="button" class="btn btn-file-type ext-webp" data-output-format="webp" data-i18n-title="format.formatTitle" data-i18n-format-ext="WEBP" title="Save format .WEBP" aria-pressed="false">.WEBP</button>
+                <button type="button" class="btn btn-file-type ext-avif" data-output-format="avif" data-i18n-title="format.formatTitle" data-i18n-format-ext="AVIF" title="Save format .AVIF" aria-pressed="false">.AVIF</button>
+                <button type="button" class="btn btn-file-type ext-tiff" data-output-format="tiff" data-i18n-title="format.formatTitle" data-i18n-format-ext="TIFF" title="Save format .TIFF" aria-pressed="false">.TIFF</button>
+                <button type="button" class="btn btn-file-type ext-gif" data-output-format="gif" data-i18n-title="format.formatTitle" data-i18n-format-ext="GIF" title="Save format .GIF" aria-pressed="false">.GIF</button>
+                <button type="button" class="btn btn-file-type ext-ico" data-output-format="ico" data-i18n-title="format.icoTitle" title="Save format .ICO (up to 256×256)" aria-pressed="false">.ICO</button>
+                <button type="button" class="btn btn-file-type ext-bmp" data-output-format="bmp" data-i18n-title="format.formatTitle" data-i18n-format-ext="BMP" title="Save format .BMP" aria-pressed="false">.BMP</button>
+                <button type="button" class="btn btn-file-type ext-heic" data-output-format="heic" data-i18n-title="format.formatTitle" data-i18n-format-ext="HEIC" title="Save format .HEIC" aria-pressed="false">.HEIC</button>
+                <button type="button" class="btn btn-file-type ext-heif" data-output-format="heif" data-i18n-title="format.formatTitle" data-i18n-format-ext="HEIF" title="Save format .HEIF" aria-pressed="false">.HEIF</button>
               </div>
-              <button id="btn-apply-format" type="button" class="btn btn-accent-soft btn-apply-format" disabled title="Оберіть цільовий формат (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF), відмінний від поточного формату файлу">
+              <button id="btn-apply-format" type="button" class="btn btn-accent-soft btn-apply-format" disabled data-i18n-title="format.applySelectTargetTitle" title="Choose a target format (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF) different from AUTO to save a new version">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
-                <span>Apply now</span>
+                <span data-i18n="format.applyNow">Apply now</span>
               </button>
             </div>
 
             <!-- Tab Panel: Loupe -->
             <div id="sec-panel-loupe" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-loupe" data-secondary-panel="loupe" hidden>
-              <div id="loupe-controls" class="loupe-controls" role="group" aria-label="Порівняльна подвійна лупа">
-                <select id="select-loupe-prev" class="glass-select loupe-version-select" title="Попередня версія для порівняння" aria-label="Попередня версія для лупи" disabled></select>
+              <div id="loupe-controls" class="loupe-controls" role="group" data-i18n-aria-label="loupe.controlsAria" aria-label="Side-by-side dual loupe">
+                <select id="select-loupe-prev" class="glass-select loupe-version-select" data-i18n-title="loupe.prevTitle" data-i18n-aria-label="loupe.prevAria" title="Previous version to compare" aria-label="Previous version for loupe" disabled></select>
                 <span class="loupe-arrow muted-meta" aria-hidden="true">→</span>
-                <select id="select-loupe-next" class="glass-select loupe-version-select" title="Оброблена версія для порівняння" aria-label="Оброблена версія для лупи" disabled></select>
-                <button id="btn-loupe-toggle" type="button" class="btn btn-ghost btn-icon-sm btn-loupe-toggle" aria-pressed="false" title="Увімкнути/вимкнути подвійну лупу" aria-label="Подвійна лупа" disabled>
+                <select id="select-loupe-next" class="glass-select loupe-version-select" data-i18n-title="loupe.nextTitle" data-i18n-aria-label="loupe.nextAria" title="Processed version to compare" aria-label="Processed version for loupe" disabled></select>
+                <button id="btn-loupe-toggle" type="button" class="btn btn-ghost btn-icon-sm btn-loupe-toggle" aria-pressed="false" data-i18n-aria-label="loupe.toggleAria" title="Dual loupe 2x" aria-label="Dual loupe" disabled>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="11" cy="11" r="7.5" />
                     <line x1="21" y1="21" x2="16.4" y2="16.4" />
                   </svg>
                   <span id="loupe-mag-label" class="loupe-mag-badge">2x</span>
                 </button>
-                <div id="loupe-mag-group" class="btn-group loupe-mag-group" role="group" aria-label="Кратність збільшення лупи">
-                  <button type="button" class="btn btn-ghost btn-loupe-mag active" data-loupe-mag="2" aria-pressed="true" title="Збільшення 2x">2x</button>
-                  <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="4" aria-pressed="false" title="Збільшення 4x">4x</button>
-                  <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="8" aria-pressed="false" title="Збільшення 8x">8x</button>
+                <div id="loupe-mag-group" class="btn-group loupe-mag-group" role="group" data-i18n-aria-label="loupe.magGroupAria" aria-label="Loupe magnification">
+                  <button type="button" class="btn btn-ghost btn-loupe-mag active" data-loupe-mag="2" aria-pressed="true" data-i18n-title="loupe.magTitle" data-i18n-mag="2" title="Magnification 2x">2x</button>
+                  <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="4" aria-pressed="false" data-i18n-title="loupe.magTitle" data-i18n-mag="4" title="Magnification 4x">4x</button>
+                  <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="8" aria-pressed="false" data-i18n-title="loupe.magTitle" data-i18n-mag="8" title="Magnification 8x">8x</button>
                 </div>
               </div>
             </div>
 
             <!-- Tab Panel: Mask -->
             <div id="sec-panel-mask" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-mask" data-secondary-panel="mask" hidden>
-              <div id="mask-controls" class="mask-controls" role="group" aria-label="Керування маскою">
-                <button id="btn-mask-toggle" type="button" class="btn btn-ghost btn-mask-toggle" aria-pressed="false" title="Увімкнути або приховати маску (заливка не втрачається)" aria-label="Увімкнути маску" disabled>
+              <div id="mask-controls" class="mask-controls" role="group" data-i18n-aria-label="mask.controlsAria" aria-label="Mask controls">
+                <button id="btn-mask-toggle" type="button" class="btn btn-ghost btn-mask-toggle" aria-pressed="false" data-i18n-title="mask.toggleTitle" data-i18n-aria-label="mask.toggleAria" title="Show or hide mask overlay (strokes are preserved)" aria-label="Toggle mask" disabled>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M9.06 11.9 19.7 1.26a2.1 2.1 0 0 1 2.97 2.97L12.03 14.87" />
                     <path d="M7 14c-1.66 0-3 1.34-3 3 0 1.31-1.16 2-2 2 .92 1.22 2.49 2 4 2 2.21 0 4-1.79 4-4 0-1.66-1.34-3-3-3z" />
                   </svg>
-                  <span>Mask</span>
+                  <span data-i18n="mask.toggle">Mask</span>
                 </button>
-                <button id="btn-mask-clear" type="button" class="btn btn-ghost btn-danger-soft btn-mask-clear" title="Стерти маску повністю без можливості відновлення" aria-label="Стерти маску повністю" disabled>
+                <button id="btn-mask-clear" type="button" class="btn btn-ghost btn-danger-soft btn-mask-clear" data-i18n-title="mask.clearTitle" data-i18n-aria-label="mask.clearAria" title="Erase mask completely (cannot be undone)" aria-label="Erase mask completely" disabled>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
                     <path d="M22 21H7" />
                     <path d="m5 11 9 9" />
                   </svg>
-                  <span>Clear</span>
+                  <span data-i18n="mask.clear">Clear</span>
                 </button>
-                <div class="mask-size-control" title="Розмір курсору (діаметр кисті)">
-                  <span class="field-label">Size</span>
-                  <input id="input-mask-size" type="range" min="6" max="160" value="28" aria-label="Розмір пензля маски" />
+                <div class="mask-size-control" data-i18n-title="mask.sizeTitle" title="Brush diameter">
+                  <span class="field-label" data-i18n="mask.sizeLabel">Size</span>
+                  <input id="input-mask-size" type="range" min="6" max="160" value="28" data-i18n-aria-label="mask.sizeAria" aria-label="Mask brush size" />
                   <span id="mask-size-val" class="badge badge-subtle mask-size-val">28px</span>
                 </div>
-                <div id="mask-shape-group" class="btn-group mask-shape-group" role="group" aria-label="Форма пензля маски">
-                  <button type="button" class="btn btn-ghost btn-mask-shape active" data-mask-shape="circle" aria-pressed="true" title="Кругла кисть" aria-label="Кругла кисть">
+                <div id="mask-shape-group" class="btn-group mask-shape-group" role="group" data-i18n-aria-label="mask.shapeGroupAria" aria-label="Mask brush shape">
+                  <button type="button" class="btn btn-ghost btn-mask-shape active" data-mask-shape="circle" aria-pressed="true" data-i18n-title="mask.shapeCircleTitle" data-i18n-aria-label="mask.shapeCircleTitle" title="Circle brush" aria-label="Circle brush">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                       <circle cx="12" cy="12" r="8" />
                     </svg>
                   </button>
-                  <button type="button" class="btn btn-ghost btn-mask-shape" data-mask-shape="square" aria-pressed="false" title="Квадратна кисть" aria-label="Квадратна кисть">
+                  <button type="button" class="btn btn-ghost btn-mask-shape" data-mask-shape="square" aria-pressed="false" data-i18n-title="mask.shapeSquareTitle" data-i18n-aria-label="mask.shapeSquareTitle" title="Square brush" aria-label="Square brush">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                       <rect x="4" y="4" width="16" height="16" rx="1.5" />
                     </svg>
                   </button>
-                  <button type="button" class="btn btn-ghost btn-mask-shape" data-mask-shape="rect" aria-pressed="false" title="Заливка прямокутником (розтягування рамки)" aria-label="Заливка прямокутником">
+                  <button type="button" class="btn btn-ghost btn-mask-shape" data-mask-shape="rect" aria-pressed="false" data-i18n-title="mask.shapeRectTitle" data-i18n-aria-label="mask.shapeRectTitle" title="Rectangle fill (drag box)" aria-label="Rectangle fill (drag box)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 2.5" aria-hidden="true">
                       <rect x="3" y="6" width="18" height="12" rx="1.5" />
                     </svg>
@@ -289,47 +290,47 @@
         </section>
 
         <!-- Compact Tabbed Toolbar -->
-        <header id="studio-toolbar" class="toolbar glass-panel" aria-label="Інструменти обробки">
-          <div id="tool-buttons" class="tool-tabs" role="tablist" aria-label="AI Інструменти">
-            <button class="tool-tab active" data-tool="upscale" type="button" role="tab" aria-selected="true" title="Upscale (2x / 4x)">
+        <header id="studio-toolbar" class="toolbar glass-panel" data-i18n-aria-label="toolbar.aria" aria-label="Editing tools">
+          <div id="tool-buttons" class="tool-tabs" role="tablist" data-i18n-aria-label="toolbar.tablistAria" aria-label="AI Tools">
+            <button class="tool-tab active" data-tool="upscale" type="button" role="tab" aria-selected="true" data-i18n-title="tool.upscale.title" title="Upscale (2x / 4x)">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>
-              <span>Upscale</span>
+              <span data-i18n="tool.upscale.label">Upscale</span>
             </button>
-            <button class="tool-tab" data-tool="enhance" type="button" role="tab" aria-selected="false" title="Enhance">
+            <button class="tool-tab" data-tool="enhance" type="button" role="tab" aria-selected="false" data-i18n-title="tool.enhance.title" title="Enhance">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M5 19l1-2.5L8.5 15.5 6 14.5 5 12l-1 2.5L1.5 15.5 4 16.5 5 19z"/></svg>
-              <span>Enhance</span>
+              <span data-i18n="tool.enhance.label">Enhance</span>
             </button>
-            <button class="tool-tab" data-tool="remove_bg" type="button" role="tab" aria-selected="false" title="Remove Background">
+            <button class="tool-tab" data-tool="remove_bg" type="button" role="tab" aria-selected="false" data-i18n-title="tool.remove_bg.title" title="Remove Background">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h6v6H4z"/><path d="M14 14h6v6h-6z"/><path d="M14 4h6v6h-6z" stroke-dasharray="2 2"/><path d="M4 14h6v6H4z" stroke-dasharray="2 2"/></svg>
-              <span>Remove BG</span>
+              <span data-i18n="tool.remove_bg.label">Remove BG</span>
             </button>
-            <button class="tool-tab" data-tool="blur_bg" type="button" role="tab" aria-selected="false" title="Blur Background">
+            <button class="tool-tab" data-tool="blur_bg" type="button" role="tab" aria-selected="false" data-i18n-title="tool.blur_bg.title" title="Blur Background">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="9" r="3.5"/><path d="M6.5 20a5.5 5.5 0 0 1 11 0"/><path d="M3 5h2M19 5h2M3 13h1.5M19.5 13H21" opacity="0.6"/></svg>
-              <span>Blur BG</span>
+              <span data-i18n="tool.blur_bg.label">Blur BG</span>
             </button>
-            <button class="tool-tab" data-tool="crop" type="button" role="tab" aria-selected="false" title="Crop">
+            <button class="tool-tab" data-tool="crop" type="button" role="tab" aria-selected="false" data-i18n-title="tool.crop.title" title="Crop">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
-              <span>Crop</span>
+              <span data-i18n="tool.crop.label">Crop</span>
             </button>
-            <button class="tool-tab" data-tool="resize" type="button" role="tab" aria-selected="false" title="Resize">
+            <button class="tool-tab" data-tool="resize" type="button" role="tab" aria-selected="false" data-i18n-title="tool.resize.title" title="Resize">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 12h6M12 9v6"/></svg>
-              <span>Resize</span>
+              <span data-i18n="tool.resize.label">Resize</span>
             </button>
-            <button class="tool-tab" data-tool="color_correction" type="button" role="tab" aria-selected="false" title="Color Correction — корекція кольору на льоту з фіксацією через Apply">
+            <button class="tool-tab" data-tool="color_correction" type="button" role="tab" aria-selected="false" data-i18n-title="tool.color_correction.title" title="Color Correction — live preview with commit via Apply">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-              <span>Color</span>
+              <span data-i18n="tool.color_correction.label">Color</span>
             </button>
-            <button class="tool-tab" data-tool="presets" type="button" role="tab" aria-selected="false" title="Presets — 14 готових пресетів з інтенсивністю та індивідуальними опціями">
+            <button class="tool-tab" data-tool="presets" type="button" role="tab" aria-selected="false" data-i18n-title="tool.presets.title" title="Presets — 14 curated looks with intensity and individual options">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="12" r="2.5"/><circle cx="14" cy="17.5" r="2.5"/><circle cx="7.5" cy="15.5" r="2.5"/><circle cx="7.5" cy="8.5" r="2.5"/></svg>
-              <span>Presets</span>
+              <span data-i18n="tool.presets.label">Presets</span>
             </button>
-            <button class="tool-tab" data-tool="magic_eraser" type="button" role="tab" aria-selected="false" title="Magic Eraser — видалення об'єктів під маскою">
+            <button class="tool-tab" data-tool="magic_eraser" type="button" role="tab" aria-selected="false" data-i18n-title="tool.magic_eraser.title" title="Magic Eraser — remove masked objects">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="M18 3l1.5 1.5"/></svg>
-              <span>Magic Eraser</span>
+              <span data-i18n="tool.magic_eraser.label">Magic Eraser</span>
             </button>
-            <button class="tool-tab" data-tool="watermark_remover" type="button" role="tab" aria-selected="false" title="Watermark Remover — автовидалення вотермарок або під маскою">
+            <button class="tool-tab" data-tool="watermark_remover" type="button" role="tab" aria-selected="false" data-i18n-title="tool.watermark_remover.title" title="Watermark Remover — automatic or masked removal">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m4 20 16-16"/><path d="M9 12l2 2 4-4" opacity="0.75"/></svg>
-              <span>Watermark</span>
+              <span data-i18n="tool.watermark_remover.label">Watermark</span>
             </button>
           </div>
 
@@ -348,7 +349,7 @@
           <div id="loupe-overlay" class="loupe-overlay" aria-hidden="true" hidden>
             <div class="loupe-pane" id="loupe-pane-prev">
               <div class="loupe-pane-head">
-                <span class="loupe-pane-role">Попередня</span>
+                <span class="loupe-pane-role" data-i18n="loupe.panePrev">Previous</span>
                 <span class="loupe-pane-ver" id="loupe-label-prev">—</span>
               </div>
               <div class="loupe-viewport" id="loupe-viewport-prev">
@@ -358,7 +359,7 @@
             </div>
             <div class="loupe-pane" id="loupe-pane-next">
               <div class="loupe-pane-head">
-                <span class="loupe-pane-role">Оброблена</span>
+                <span class="loupe-pane-role" data-i18n="loupe.paneNext">Processed</span>
                 <span class="loupe-pane-ver" id="loupe-label-next">—</span>
               </div>
               <div class="loupe-viewport" id="loupe-viewport-next">
@@ -373,14 +374,14 @@
 
           <!-- Per-image Download / Restore Overlay (when processed) -->
           <div id="image-overlay-actions" class="image-overlay-actions btn-group" hidden>
-            <button id="btn-img-download" class="btn btn-overlay btn-icon-sm" type="button" title="Скачати результат" aria-label="Скачати результат">
+            <button id="btn-img-download" class="btn btn-overlay btn-icon-sm" type="button" data-i18n-title="canvas.imgDownloadTitle" data-i18n-aria-label="canvas.imgDownloadTitle" title="Download result" aria-label="Download result">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
             </button>
-            <button id="btn-img-restore" class="btn btn-overlay btn-icon-sm" type="button" title="Відновити оригінал (Restore)" aria-label="Відновити оригінал">
+            <button id="btn-img-restore" class="btn btn-overlay btn-icon-sm" type="button" data-i18n-title="canvas.imgRestoreTitle" data-i18n-aria-label="canvas.imgRestoreAria" title="Restore original" aria-label="Restore original">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="1 4 1 10 7 10" />
                 <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
@@ -390,26 +391,26 @@
 
           <!-- Bottom-Right Zoom Controls & Conditional Minimap Navigator -->
           <div id="canvas-hud" class="canvas-hud" hidden>
-            <div id="canvas-minimap" class="canvas-minimap glass-panel" hidden title="Навігатор видимої області (перетягніть або клікніть)">
-              <img id="minimap-img" alt="Мінімапа" draggable="false" />
+            <div id="canvas-minimap" class="canvas-minimap glass-panel" hidden data-i18n-title="canvas.minimapTitle" title="Visible area navigator (drag or click)">
+              <img id="minimap-img" data-i18n-alt="canvas.minimapAlt" alt="Minimap" draggable="false" />
               <div id="minimap-viewport-rect" class="minimap-viewport-rect"></div>
             </div>
             <div class="zoom-bar">
               <span id="zoom-percent-readout" class="zoom-readout">100%</span>
-              <div class="btn-group" role="group" aria-label="Масштаб зображення">
-                <button id="btn-zoom-out" class="btn btn-overlay btn-icon-sm" type="button" title="Зменшити масштаб" aria-label="Зменшити масштаб">
+              <div class="btn-group" role="group" data-i18n-aria-label="canvas.zoomAria" aria-label="Image zoom">
+                <button id="btn-zoom-out" class="btn btn-overlay btn-icon-sm" type="button" data-i18n-title="canvas.zoomOut" data-i18n-aria-label="canvas.zoomOut" title="Zoom out" aria-label="Zoom out">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="11" cy="11" r="8" />
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
                     <line x1="8" y1="11" x2="14" y2="11" />
                   </svg>
                 </button>
-                <button id="btn-zoom-reset" class="btn btn-overlay btn-icon-sm" type="button" title="Розгорнути на всю робочу область (Fit)" aria-label="Розгорнути на всю робочу область">
+                <button id="btn-zoom-reset" class="btn btn-overlay btn-icon-sm" type="button" data-i18n-title="canvas.zoomFitTitle" data-i18n-aria-label="canvas.zoomFitAria" title="Fit to workspace" aria-label="Fit to workspace">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
                   </svg>
                 </button>
-                <button id="btn-zoom-100" class="btn btn-overlay btn-icon-sm" type="button" title="Оригінальний розмір (100% / 1:1)" aria-label="Оригінальний розмір 100%">
+                <button id="btn-zoom-100" class="btn btn-overlay btn-icon-sm" type="button" data-i18n-title="canvas.zoom100Title" data-i18n-aria-label="canvas.zoom100Aria" title="Original size (100% / 1:1)" aria-label="Original size 100%">
                   <svg width="18" height="14" viewBox="0 0 24 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M4 4l2-1v10" />
                     <path d="M12 5.5h.01" />
@@ -417,7 +418,7 @@
                     <path d="M18 4l2-1v10" />
                   </svg>
                 </button>
-                <button id="btn-zoom-in" class="btn btn-overlay btn-icon-sm" type="button" title="Збільшити масштаб" aria-label="Збільшити масштаб">
+                <button id="btn-zoom-in" class="btn btn-overlay btn-icon-sm" type="button" data-i18n-title="canvas.zoomIn" data-i18n-aria-label="canvas.zoomIn" title="Zoom in" aria-label="Zoom in">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="11" cy="11" r="8" />
                     <line x1="21" y1="21" x2="16.65" y2="16.65" />
@@ -432,27 +433,27 @@
           <div id="progress-overlay" class="progress-overlay" hidden>
             <div class="progress-card glass-panel">
               <div class="progress-head">
-                <span id="progress-title">Processing...</span>
+                <span id="progress-title" data-i18n="progress.defaultTitle">Processing...</span>
                 <span id="progress-percent">0%</span>
               </div>
               <div class="progress-track">
                 <div id="progress-bar" class="progress-fill" style="width: 0%;"></div>
               </div>
-              <div id="progress-sub" class="progress-sub">Preparing worker...</div>
+              <div id="progress-sub" class="progress-sub" data-i18n="progress.defaultSub">Preparing worker...</div>
             </div>
           </div>
         </div>
 
         <!-- Bottom-Right Status Footer -->
         <footer class="workspace-footer">
-          <div id="status-line" class="status-line muted-meta">Готово до роботи</div>
+          <div id="status-line" class="status-line muted-meta">Ready</div>
         </footer>
       </section>
     </div>
   </main>
 
   <!-- Right-Click Translucent File Details Popover -->
-  <div id="file-info-popover" class="file-info-popover" hidden role="dialog" aria-label="Деталі файлу"></div>
+  <div id="file-info-popover" class="file-info-popover" hidden role="dialog" data-i18n-aria-label="fileInfo.dialogAria" aria-label="File details"></div>
 
   <script type="module" src="./src/main.ts"></script>
 </body>

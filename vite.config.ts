@@ -12,5 +12,4 @@ export default defineConfig({
     emptyOutDir: true,
     assetsDir: 'assets',
   },
-  assetsInclude: ['**/*.wasm'],
 });

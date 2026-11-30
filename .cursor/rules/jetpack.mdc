@@ -1,5 +1,5 @@
 ---
-description: Mandatory JetPack architecture, binary framing, opcode parity, and app.toml rules for dev.codingbro.ai-photo-studio
+description: Mandatory JetPack architecture, DevEnv/ProdEnv separation, binary framing, i18n, and opcode parity rules for dev.codingbro.ai-photo-studio
 globs:
   - "**/*"
 alwaysApply: true
@@ -7,7 +7,10 @@ alwaysApply: true
 
 # JetPack Development Rules (dev.codingbro.ai-photo-studio)
 
-- **Connection Lifecycle**: Always use `JetPackAppClient.connectAndEnsureApp({ appId: "dev.codingbro.ai-photo-studio" })` from `@jetpack-desktop/client`. Never connect directly to Python workers or construct custom WebSocket handshakes.
+- **Environment Separation**: Keep `app.toml` as ProdEnv (`dev.codingbro.ai-photo-studio`) and `app.dev.toml` as DevEnv (`com.dev.ai-photo-studio`). Always validate DevEnv with `npm run validate` (or MCP `validate_manifest(..., env="dev")`) and install locally with `npm run install:local` (`jetpack install-local .`) to avoid `APP_SPOOFING_DETECTED`.
+- **Connection Lifecycle & Control Bar**: Always use `JetPackAppClient.connectAndEnsureApp({ env: 'auto', environments: { dev: { appId: 'com.dev.ai-photo-studio', daemonPort: 9470 }, prod: { appId: 'dev.codingbro.ai-photo-studio', daemonPort: 9470 } } })` from `@jetpack-desktop/client` (which mounts the unified `Launch`/`Stop` `JetPackControlBar` and blocking install-gate overlay). Never connect directly to Python workers or construct custom WebSocket handshakes, and do not use deprecated `onRelaunch`/`triggerRelaunch`.
 - **Zero-Copy Binary Framing**: Separate MsgPack metadata (`meta` object) from raw binary payloads (`Uint8Array`) in `client.request(opcode, meta, binaryPayload)`. Never base64-encode binary buffers inside `meta`.
-- **Opcode Parity**: Keep `worker.py` opcode strings and payload shapes synchronized with `JetPackOpcodeMap` (`src/jetpack-env.d.ts`). Run `jetpack codegen --worker worker.py --out src/jetpack-env.d.ts` after modifying handlers.
-- **Strict Manifest (`app.toml`)**: `app.toml` enforces `deny_unknown_fields`. Validate every edit with `jetpack validate app.toml` or the `validate_manifest` MCP tool. Never use `io.jetpack.*` IDs for local development, never hardcode host paths (use `[volumes.<name>]`), and never create symlinks in the project tree.
+- **Opcode Parity**: Keep `worker.py` opcode strings and payload shapes synchronized with `JetPackOpcodeMap` (`src/jetpack-env.d.ts`). Run `npm run codegen` (`--strict`) and `npm run typecheck` after modifying handlers.
+- **AI Models & Persistent Storage**: Declare lazy runtime AI model weights under `[models.<name>]` (`name`, `size_bytes`, `approximate`, `source`, `trigger`) with `permissions.model_cache = true` (`JETPACK_MODEL_CACHE_DIR`, `HF_HOME`, `TORCH_HOME`), and store private persistent app data in `client.app_home` (`JETPACK_APP_HOME`) rather than forcing a `[volumes.<name>]` folder picker.
+- **Internationalization (`i18n`)**: Externalize user-facing copy in `locales/en.json` and `locales/uk.json` (always keeping `"en"` as canonical default/fallback) using `createI18n`, `resolveLanguage`, `client.getLanguage()`, and `client.onLanguageChanged(...)` from `@jetpack-desktop/client`, and read `client.language` (`JETPACK_LANG`) in `worker.py`. Verify parity with `npm run i18n:check` and follow `.agents/skills/add-translations/SKILL.md`.
+- **Strict Manifest (`app.toml` / `app.dev.toml`)**: Both files enforce `deny_unknown_fields`. Validate with `npm run env:check` and `npm run validate:prod`, never hardcode host paths (use `[volumes.<name>]`), and never create symlinks in the project tree.

@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   decodeEnvelope,
+  DEV_STUDIO_APP_ID,
   isSupportedImageFilename,
+  resolveOptionalAppIdOverride,
   resolveStudioAppId,
   sliceToUint8Array,
   STUDIO_APP_ID,
@@ -1856,7 +1858,7 @@ test('StudioController color_correction blocks neutral Apply, allows live drag w
   assert.equal(ctrl.canProcessCurrent, false);
   assert.equal(ctrl.shouldRenderLivePreview(), false);
 
-  await assert.rejects(() => ctrl.processCurrent(), /Змініть принаймні один параметр корекції кольору/);
+  await assert.rejects(() => ctrl.processCurrent(), /Adjust at least one color correction slider before applying\./);
 
   // Simulate dragging multiple sliders rapidly: zero studio.process RPCs fired
   client.calls.length = 0;
@@ -1917,7 +1919,7 @@ test('StudioController presets isolate specific options per preset, toggle live 
   assert.equal(ctrl.shouldRenderLivePreview(), false);
   assert.deepEqual(ctrl.getSelectedPresetOptions(), {});
 
-  await assert.rejects(() => ctrl.processCurrent(), /Оберіть пресет/);
+  await assert.rejects(() => ctrl.processCurrent(), /Select a preset before applying\./);
 
   // 1. Select sepia -> preview auto-activates, options contain ONLY sepia keys
   ctrl.selectPreset('sepia');
@@ -1974,4 +1976,80 @@ test('StudioController presets isolate specific options per preset, toggle live 
   ctrl.dispose();
 });
 
+test('resolveOptionalAppIdOverride and StudioController.setWorkerRunning track worker lifecycle', () => {
+  assert.equal(DEV_STUDIO_APP_ID, 'com.dev.ai-photo-studio');
+  assert.equal(STUDIO_APP_ID, 'dev.codingbro.ai-photo-studio');
+  assert.equal(resolveOptionalAppIdOverride('/', ''), null);
+  assert.equal(resolveOptionalAppIdOverride('/apps/com.dev.ai-photo-studio/', ''), 'com.dev.ai-photo-studio');
+  assert.equal(resolveOptionalAppIdOverride('/', '?appId=com.dev.custom-test'), 'com.dev.custom-test');
 
+  const client = new MockStudioClient([makeFileEntry('a.png', false)]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  assert.equal(ctrl.isWorkerRunning, true);
+  assert.equal(ctrl.workerStopReason, null);
+
+  ctrl.setWorkerRunning(false, 'idle_timeout');
+  assert.equal(ctrl.isWorkerRunning, false);
+  assert.equal(ctrl.workerStopReason, 'idle_timeout');
+  assert.equal(ctrl.isProcessing, false);
+
+  ctrl.setWorkerRunning(true);
+  assert.equal(ctrl.isWorkerRunning, true);
+  assert.equal(ctrl.workerStopReason, null);
+
+  ctrl.dispose();
+});
+
+test('StudioController i18n translator hook formats Ukrainian notifications and createI18n switches en/uk cleanly', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const { createI18n, resolveLanguage } = await import('@jetpack-desktop/client');
+
+  const en = JSON.parse(readFileSync(resolve('locales/en.json'), 'utf8'));
+  const uk = JSON.parse(readFileSync(resolve('locales/uk.json'), 'utf8'));
+  assert.equal(resolveLanguage({ preferredLanguage: 'uk-UA', supportedLocales: ['en', 'uk'], fallbackLocale: 'en' }), 'uk');
+  assert.equal(resolveLanguage({ preferredLanguage: 'fr', supportedLocales: ['en', 'uk'], fallbackLocale: 'en' }), 'en');
+
+  const i18n = createI18n({
+    catalogs: { en, uk },
+    defaultLocale: 'en',
+    initialLocale: 'uk',
+  });
+  assert.equal(i18n.t('progress.stage.downloading_model'), 'Завантаження ваг AI-моделі');
+  i18n.setLocale('en');
+  assert.equal(i18n.t('progress.stage.downloading_model'), 'Downloading AI model weights');
+  i18n.setLocale('uk');
+
+  const notices = [];
+  const client = new MockStudioClient([makeFileEntry('photo.png', false)]);
+  client.openFolderResult = {
+    opened: false,
+    path: '/tmp/studio-home',
+    message: 'LaunchServices error -54',
+  };
+
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+    copyToClipboard: async () => true,
+    onNotify: (msg, isError) => notices.push({ msg, isError }),
+    t: (key, params) => i18n.t(key, params),
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  ctrl.setTool('color_correction');
+  await assert.rejects(() => ctrl.processCurrent(), /Змініть принаймні один параметр корекції кольору/);
+  ctrl.setTool('presets');
+  await assert.rejects(() => ctrl.processCurrent(), /Оберіть пресет перед застосуванням/);
+
+  await ctrl.openProjectFolder();
+  assert.match(notices[0].msg, /Шлях скопійовано.*\/tmp\/studio-home.*Cmd\+Shift\+G/);
+  assert.equal(notices[0].isError, false);
+
+  ctrl.dispose();
+});

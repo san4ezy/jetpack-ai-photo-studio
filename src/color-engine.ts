@@ -26,7 +26,6 @@ export interface ColorCorrectionAdjustments {
 export interface ColorSliderDef {
   key: ColorCorrectionKey;
   label: string;
-  ukLabel: string;
   min: number;
   max: number;
   defaultValue: number;
@@ -38,7 +37,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'brightness',
     label: 'Brightness',
-    ukLabel: 'Яскравість',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -48,7 +46,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'contrast',
     label: 'Contrast',
-    ukLabel: 'Контраст',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -58,7 +55,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'saturation',
     label: 'Saturation',
-    ukLabel: 'Насиченість',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -68,7 +64,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'vibrance',
     label: 'Vibrance',
-    ukLabel: 'Жвавість',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -78,7 +73,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'temperature',
     label: 'Temperature',
-    ukLabel: 'Температура',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -88,7 +82,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'tint',
     label: 'Tint',
-    ukLabel: 'Відтінок',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -98,7 +91,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'red',
     label: 'Red',
-    ukLabel: 'Червоний (R)',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -108,7 +100,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'green',
     label: 'Green',
-    ukLabel: 'Зелений (G)',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -118,7 +109,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'blue',
     label: 'Blue',
-    ukLabel: 'Синій (B)',
     min: -100,
     max: 100,
     defaultValue: 0,
@@ -128,7 +118,6 @@ export const COLOR_SLIDER_DEFS: ReadonlyArray<ColorSliderDef> = [
   {
     key: 'sharpness',
     label: 'Sharpness',
-    ukLabel: 'Різкість',
     min: 0,
     max: 100,
     defaultValue: 0,
@@ -221,7 +210,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'sepia',
     name: 'Sepia',
-    description: 'Класичний теплий тон сепії',
+    description: 'Classic warm sepia tone',
     swatchColors: ['#8c5b32', '#c89b6a', '#f2dcb8'],
     options: [
       { kind: 'range', key: 'warmth', label: 'Warmth', min: 0, max: 100, step: 1, defaultValue: 50 },
@@ -231,7 +220,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'monochrome',
     name: 'Monochrome',
-    description: 'Чорно-білий режим із кольоровими фільтрами',
+    description: 'Black and white with color channel filters',
     swatchColors: ['#181b20', '#7e848d', '#edf0f4'],
     options: [
       { kind: 'range', key: 'contrast', label: 'Contrast', min: -50, max: 50, step: 1, defaultValue: 15 },
@@ -252,7 +241,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'old_photo',
     name: 'Old Photo',
-    description: 'Ефект старого архівного фото з пожовтінням та зерном',
+    description: 'Archival vintage photo with yellowing and film grain',
     swatchColors: ['#4a3520', '#9f7f4e', '#e7cf98'],
     options: [
       { kind: 'range', key: 'grain', label: 'Grain', min: 0, max: 100, step: 1, defaultValue: 40 },
@@ -263,7 +252,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'vintage_film',
     name: 'Vintage Film',
-    description: 'Аналогова плівка з м’якими тінями та делікатним зерном',
+    description: 'Analog film look with lifted shadows and subtle grain',
     swatchColors: ['#2e4742', '#9c8669', '#eadcc4'],
     options: [
       { kind: 'range', key: 'matte', label: 'Matte', min: 0, max: 100, step: 1, defaultValue: 35 },
@@ -273,7 +262,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'cinematic',
     name: 'Cinematic',
-    description: 'Кіношний грейдинг Teal Shadows & Orange Highlights',
+    description: 'Film grading with Teal Shadows & Orange Highlights',
     swatchColors: ['#0f4f5c', '#5c7c7a', '#eb8d44'],
     options: [
       { kind: 'range', key: 'teal_shadows', label: 'Teal Shadows', min: 0, max: 100, step: 1, defaultValue: 55 },
@@ -283,7 +272,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'golden_hour',
     name: 'Golden Hour',
-    description: 'Тепле вечірнє сонце і м’яке світіння світлих зон',
+    description: 'Warm sunset tones and soft highlight glow',
     swatchColors: ['#7d3c16', '#de8a31', '#ffe099'],
     options: [
       { kind: 'range', key: 'sun_glow', label: 'Sun Glow', min: 0, max: 100, step: 1, defaultValue: 50 },
@@ -293,7 +282,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'cool_arctic',
     name: 'Cool Arctic',
-    description: 'Кришталева прохолода з морозним тоном та чіткістю',
+    description: 'Crisp cool palette with icy highlights and clarity',
     swatchColors: ['#183f61', '#5ca2cf', '#d7f0ff'],
     options: [
       { kind: 'range', key: 'frost_tint', label: 'Frost Tint', min: 0, max: 100, step: 1, defaultValue: 50 },
@@ -303,7 +292,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'vivid_pop',
     name: 'Vivid Pop',
-    description: 'Енергійний буст кольору та локальної деталізації',
+    description: 'Energetic color boost and local detail pop',
     swatchColors: ['#e02d73', '#279eff', '#ffd23f'],
     options: [
       { kind: 'range', key: 'color_boost', label: 'Color Boost', min: 0, max: 100, step: 1, defaultValue: 60 },
@@ -313,7 +302,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'matte_pastel',
     name: 'Matte Pastel',
-    description: 'Матова пастельна легкість із м’яким контрастом',
+    description: 'Airy matte pastel look with gentle contrast',
     swatchColors: ['#8c7d96', '#d8b7c6', '#f7ece9'],
     options: [
       { kind: 'range', key: 'fade', label: 'Fade', min: 0, max: 100, step: 1, defaultValue: 50 },
@@ -323,7 +312,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'noir',
     name: 'Noir',
-    description: 'Драматичний висококонтрастний Ч/Б з глибокими тінями',
+    description: 'Dramatic high-contrast B&W with deep shadows',
     swatchColors: ['#070709', '#3f4148', '#d9dde4'],
     options: [
       { kind: 'range', key: 'shadow_depth', label: 'Shadow Depth', min: 0, max: 100, step: 1, defaultValue: 60 },
@@ -333,7 +322,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'bleach_bypass',
     name: 'Bleach Bypass',
-    description: 'Сріблястий кіноконтраст зі зниженою насиченістю',
+    description: 'Silvery cinematic contrast with muted saturation',
     swatchColors: ['#292d34', '#7e868d', '#d3d8db'],
     options: [
       { kind: 'range', key: 'silver_contrast', label: 'Silver Contrast', min: 0, max: 100, step: 1, defaultValue: 60 },
@@ -343,7 +332,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'cyberpunk',
     name: 'Cyberpunk',
-    description: 'Неонова нічна палітра Cyan Shadows & Magenta Highlights',
+    description: 'Neon night palette with Cyan Shadows & Magenta Highlights',
     swatchColors: ['#092e4d', '#00d9e8', '#ff2e97'],
     options: [
       { kind: 'range', key: 'magenta_shift', label: 'Magenta Shift', min: 0, max: 100, step: 1, defaultValue: 55 },
@@ -353,7 +342,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'cross_process',
     name: 'Cross Process',
-    description: 'Експериментальний зсув кривих RGB як при крос-проявці',
+    description: 'Experimental RGB curve shift inspired by cross-processing',
     swatchColors: ['#1b4f52', '#70b36b', '#f2cf5b'],
     options: [
       { kind: 'range', key: 'color_shift', label: 'Color Shift', min: 0, max: 100, step: 1, defaultValue: 50 },
@@ -363,7 +352,7 @@ export const CURATED_PRESETS: ReadonlyArray<PresetDefinition> = [
   {
     id: 'warm_portrait',
     name: 'Warm Portrait',
-    description: 'Делікатне пом’якшення шкіри і теплий портретний баланс',
+    description: 'Gentle skin smoothing with warm portrait balance',
     swatchColors: ['#7c4a38', '#d49a7b', '#fce1cf'],
     options: [
       { kind: 'range', key: 'skin_softness', label: 'Skin Softness', min: 0, max: 100, step: 1, defaultValue: 35 },

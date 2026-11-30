@@ -1,6 +1,14 @@
 import './styles.css';
-import type { JetPackAppClient } from '@jetpack-desktop/client';
+import { JetPackClientError, type JetPackAppClient } from '@jetpack-desktop/client';
 import type { JetPackOpcodeMap, StudioFileEntry } from './jetpack-env';
+import {
+  applyLanguage,
+  getActiveLocale,
+  getDateLocale,
+  t,
+  tDynamic,
+  type StudioTranslationKey,
+} from './i18n';
 import {
   computeAnchoredZoomScroll,
   computeContainedImageRect,
@@ -52,7 +60,7 @@ function formatBytes(bytes: number): string {
 }
 
 function formatDpi(dpiX?: number | null, dpiY?: number | null): string {
-  if (!dpiX || !dpiY || dpiX <= 0 || dpiY <= 0) return 'Не задано';
+  if (!dpiX || !dpiY || dpiX <= 0 || dpiY <= 0) return t('fileInfo.notSet');
   const rx = Number.isInteger(dpiX) ? String(dpiX) : dpiX.toFixed(1);
   const ry = Number.isInteger(dpiY) ? String(dpiY) : dpiY.toFixed(1);
   return rx === ry ? `${rx} DPI` : `${rx} × ${ry} DPI`;
@@ -226,8 +234,9 @@ const SVG_CLOSE = `
 `;
 
 function bootstrapStudioApp(): void {
+  applyLanguage();
+
   const toastContainer = document.getElementById('toast-container')!;
-  const connectionBanner = document.getElementById('connection-banner')!;
   const btnOpenFolder = document.getElementById('btn-open-folder') as HTMLButtonElement;
   const btnViewList = document.getElementById('btn-view-list') as HTMLButtonElement;
   const btnViewGrid = document.getElementById('btn-view-grid') as HTMLButtonElement;
@@ -316,7 +325,13 @@ function bootstrapStudioApp(): void {
     window.setTimeout(() => el.remove(), isError ? 7000 : 4500);
   };
 
+  type ConnectionStatusNote =
+    | { kind: 'i18n'; key: StudioTranslationKey; params?: Record<string, string | number | boolean> }
+    | { kind: 'raw'; text: string };
+
   let appClient: JetPackAppClient<JetPackOpcodeMap> | null = null;
+  let cleanupClientEvents: (() => void) | null = null;
+  let connectionStatusNote: ConnectionStatusNote | null = null;
   let openVersionFilename: string | null = null;
   let lastRenderedVersionPopupFilename: string | null = null;
   let lastToolOptionsKey = '';
@@ -342,6 +357,63 @@ function bootstrapStudioApp(): void {
   let livePreviewRafId: number | null = null;
   let lastAppliedLiveRenderSig = '';
 
+  const applyStaticTranslations = (): void => {
+    document.documentElement.lang = getActiveLocale();
+    document.title = t('app.title');
+    document.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
+      const key = el.dataset.i18n;
+      if (key) {
+        el.textContent = tDynamic(key);
+      }
+    });
+    document.querySelectorAll<HTMLElement>('[data-i18n-title]').forEach((el) => {
+      const key = el.dataset.i18nTitle;
+      if (!key) return;
+      const params: Record<string, string | number> = {};
+      if (el.dataset.i18nFormatExt) params.ext = el.dataset.i18nFormatExt;
+      if (el.dataset.i18nMag) params.mag = el.dataset.i18nMag;
+      el.setAttribute('title', tDynamic(key, params));
+    });
+    document.querySelectorAll<HTMLElement>('[data-i18n-aria-label]').forEach((el) => {
+      const key = el.dataset.i18nAriaLabel;
+      if (key) {
+        el.setAttribute('aria-label', tDynamic(key));
+      }
+    });
+    document.querySelectorAll<HTMLElement>('[data-i18n-alt]').forEach((el) => {
+      const key = el.dataset.i18nAlt;
+      if (key) {
+        el.setAttribute('alt', tDynamic(key));
+      }
+    });
+  };
+  applyStaticTranslations();
+
+  const resolveConnectionStatusText = (): string | null => {
+    if (!connectionStatusNote) return null;
+    if (connectionStatusNote.kind === 'raw') return connectionStatusNote.text;
+    return t(connectionStatusNote.key, connectionStatusNote.params);
+  };
+
+  const syncAppLanguage = (lang?: string | null): void => {
+    const nextLocale = applyLanguage(lang);
+    applyStaticTranslations();
+    const controlBar = appClient?.getControlBar();
+    if (controlBar) {
+      controlBar.setLanguage(nextLocale);
+      controlBar.updateOptions({
+        appName: t('app.controlBarName'),
+        stopConfirmTitle: t('app.stopConfirmTitle'),
+        stopConfirmMessage: t('app.stopConfirmMessage'),
+      });
+    }
+    lastToolOptionsKey = '';
+    lastCanvasRenderKey = '';
+    lastRenderedVersionPopupFilename = null;
+    closeFileInfoPopover();
+    render();
+  };
+
   const closeFileInfoPopover = (): void => {
     fileInfoPopover.hidden = true;
     fileInfoPopover.innerHTML = '';
@@ -359,12 +431,21 @@ function bootstrapStudioApp(): void {
         ? formatDpi(file.output_dpi_x, file.output_dpi_y)
         : null;
     const modifiedText = file.modified_ms
-      ? new Date(file.modified_ms).toLocaleString('uk-UA')
+      ? new Date(file.modified_ms).toLocaleString(getDateLocale())
       : '—';
     const sourceLabel =
       file.source === 'workspace' || !file.source
-        ? 'Робоча папка проєкту'
+        ? t('fileInfo.workspaceSource')
         : file.source;
+    const statusText =
+      file.is_processed && file.output_filename
+        ? t('fileInfo.statusProcessed', {
+            filename: file.output_filename,
+            version: file.active_version_id ? ` · ${file.active_version_id}` : '',
+          })
+        : file.has_outputs
+          ? t('fileInfo.statusOriginalInWork', { count: controller.getVersionCount(file) })
+          : t('version.original');
 
     fileInfoPopover.innerHTML = `
       <div class="file-info-head">
@@ -372,38 +453,32 @@ function bootstrapStudioApp(): void {
         ${renderExtensionBadge(file.extension)}
       </div>
       <div class="file-info-grid">
-        <span class="file-info-key">Розмір (px)</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.dimensions'))}</span>
         <span class="file-info-val">${escapeHtml(dimsOut ? `${dimsOrig} → ${dimsOut}` : dimsOrig)}</span>
-        <span class="file-info-key">Обсяг</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.size'))}</span>
         <span class="file-info-val">${escapeHtml(
           file.is_processed && file.output_size_bytes
             ? `${formatBytes(file.size_bytes)} → ${formatBytes(file.output_size_bytes)}`
             : formatBytes(file.size_bytes)
         )}</span>
-        <span class="file-info-key">DPI</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.dpi'))}</span>
         <span class="file-info-val">${escapeHtml(dpiOut && dpiOut !== dpiOrig ? `${dpiOrig} → ${dpiOut}` : dpiOrig)}</span>
-        <span class="file-info-key">Колір</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.color'))}</span>
         <span class="file-info-val">${escapeHtml(
           file.is_processed && file.output_color_mode && file.output_color_mode !== file.color_mode
             ? `${file.color_mode || '—'} → ${file.output_color_mode}`
             : file.color_mode || '—'
         )}</span>
-        <span class="file-info-key">MIME</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.mime'))}</span>
         <span class="file-info-val">${escapeHtml(
           file.is_processed && file.output_mime_type ? file.output_mime_type : file.mime_type
         )}</span>
-        <span class="file-info-key">Джерело</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.source'))}</span>
         <span class="file-info-val">${escapeHtml(sourceLabel)}</span>
-        <span class="file-info-key">Змінено</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.modified'))}</span>
         <span class="file-info-val">${escapeHtml(modifiedText)}</span>
-        <span class="file-info-key">Статус</span>
-        <span class="file-info-val">${
-          file.is_processed && file.output_filename
-            ? `Оброблено (${escapeHtml(file.output_filename)}${file.active_version_id ? ` · ${escapeHtml(file.active_version_id)}` : ''})`
-            : file.has_outputs
-              ? `Оригінал (у роботі · версій: ${controller.getVersionCount(file)})`
-              : 'Оригінал'
-        }</span>
+        <span class="file-info-key">${escapeHtml(t('fileInfo.status'))}</span>
+        <span class="file-info-val">${escapeHtml(statusText)}</span>
       </div>
     `;
     fileInfoPopover.hidden = false;
@@ -448,8 +523,8 @@ function bootstrapStudioApp(): void {
     versionPopup.hidden = false;
     versionPopup.innerHTML = `
       <div class="version-popup-header">
-        <span class="version-popup-title" title="${escapeHtml(file.filename)}">Версії · ${escapeHtml(file.filename)} (${versions.length})</span>
-        <button id="btn-close-version-popup" class="btn btn-ghost btn-icon-sm" type="button" title="Закрити" aria-label="Закрити вікно версій">
+        <span class="version-popup-title" title="${escapeHtml(file.filename)}">${escapeHtml(t('versions.title', { filename: file.filename, count: versions.length }))}</span>
+        <button id="btn-close-version-popup" class="btn btn-ghost btn-icon-sm" type="button" title="${escapeHtml(t('versions.closeTitle'))}" aria-label="${escapeHtml(t('versions.closeAria'))}">
           ${SVG_CLOSE}
         </button>
       </div>
@@ -466,7 +541,7 @@ function bootstrapStudioApp(): void {
             const ext = v.filename.split('.').pop() || file.extension;
             return `
               <div class="version-card ${v.isActiveWork ? 'is-working' : ''}">
-                <button type="button" class="version-preview-box" data-ver-work="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="Взяти в роботу (${escapeHtml(v.label)})" aria-label="Взяти версію ${escapeHtml(v.label)} в роботу">
+                <button type="button" class="version-preview-box" data-ver-work="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="${escapeHtml(t('versions.useVersionTitle', { label: v.label }))}" aria-label="${escapeHtml(t('versions.useVersionAria', { label: v.label }))}">
                   ${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(v.label)}" draggable="false" />` : ''}
                 </button>
                 <div class="version-card-footer">
@@ -474,15 +549,15 @@ function bootstrapStudioApp(): void {
                     <div class="version-card-label">
                       <span>${escapeHtml(v.label)}</span>
                       ${renderExtensionBadge(ext)}
-                      ${v.isActiveWork ? '<span class="badge badge-working">В роботі</span>' : ''}
+                      ${v.isActiveWork ? `<span class="badge badge-working">${escapeHtml(t('versions.inWork'))}</span>` : ''}
                     </div>
                     <div class="version-card-sub">${v.width}×${v.height} · ${formatBytes(v.sizeBytes)}</div>
                   </div>
-                  <div class="btn-group" role="group" aria-label="Дії з версією">
-                    <button type="button" class="btn btn-ghost btn-icon-sm" data-ver-download="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="Скачати версію" aria-label="Скачати версію">
+                  <div class="btn-group" role="group" aria-label="${escapeHtml(t('versions.actionsAria'))}">
+                    <button type="button" class="btn btn-ghost btn-icon-sm" data-ver-download="${escapeHtml(v.id)}" ${controller.isBusy ? 'disabled' : ''} title="${escapeHtml(t('versions.downloadTitle'))}" aria-label="${escapeHtml(t('versions.downloadTitle'))}">
                       ${SVG_DOWNLOAD}
                     </button>
-                    <button type="button" class="btn btn-ghost btn-danger-soft btn-icon-sm" data-ver-delete="${escapeHtml(v.id)}" ${!v.canDelete || controller.isBusy ? 'disabled' : ''} title="${v.canDelete ? 'Видалити версію' : 'Базовий оригінал не можна видалити'}" aria-label="Видалити версію">
+                    <button type="button" class="btn btn-ghost btn-danger-soft btn-icon-sm" data-ver-delete="${escapeHtml(v.id)}" ${!v.canDelete || controller.isBusy ? 'disabled' : ''} title="${escapeHtml(v.canDelete ? t('versions.deleteTitle') : t('versions.cannotDeleteOriginalTitle'))}" aria-label="${escapeHtml(t('versions.deleteTitle'))}">
                       ${SVG_TRASH}
                     </button>
                   </div>
@@ -752,7 +827,7 @@ function bootstrapStudioApp(): void {
           ? unsupported.supportedFormats
               .map((fmt) => `<span class="tool-format-chip">.${escapeHtml(fmt.toUpperCase())}</span>`)
               .join('')
-          : '<span class="muted-meta">Немає доступних форматів</span>';
+          : `<span class="muted-meta">${escapeHtml(t('toolOptions.noFormatsAvailable'))}</span>`;
       toolOptionsEl.innerHTML = `
         <div class="tool-format-warning" role="alert">
           <svg class="tool-format-warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -762,10 +837,12 @@ function bootstrapStudioApp(): void {
           </svg>
           <div class="tool-format-warning-body">
             <div class="tool-format-warning-text">
-              Обраний інструмент не може працювати з форматом <strong>.${escapeHtml(unsupported.activeFormat.toUpperCase())}</strong>. Спочатку виконайте конвертацію в підтримуваний формат (оберіть формат угорі та натисніть <strong>Apply now</strong>).
+              ${t('toolOptions.unsupportedWarningHtml', {
+                format: escapeHtml(unsupported.activeFormat.toUpperCase()),
+              })}
             </div>
             <div class="tool-format-warning-formats">
-              <span class="tool-format-warning-label">Підтримувані формати:</span>
+              <span class="tool-format-warning-label">${escapeHtml(t('toolOptions.supportedFormatsLabel'))}</span>
               ${supportedChips}
             </div>
           </div>
@@ -776,7 +853,7 @@ function bootstrapStudioApp(): void {
 
     if (controller.tool === 'upscale') {
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Scale</span>
+        <span class="field-label">${escapeHtml(t('toolOptions.upscaleScale'))}</span>
         <div class="option-row">
           <div class="segmented">
             <button type="button" class="seg-btn ${controller.upscaleScale === 2 ? 'active' : ''}" data-scale="2">2x</button>
@@ -796,9 +873,9 @@ function bootstrapStudioApp(): void {
 
     if (controller.tool === 'enhance') {
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Detail Enhance</span>
+        <span class="field-label">${escapeHtml(t('toolOptions.enhanceLabel'))}</span>
         <div class="option-row">
-          <span class="badge badge-subtle">1x Neural Sharpness &amp; Denoise</span>
+          <span class="badge badge-subtle">${escapeHtml(t('toolOptions.enhanceBadge'))}</span>
         </div>
       `;
       return;
@@ -807,19 +884,19 @@ function bootstrapStudioApp(): void {
     if (controller.tool === 'remove_bg') {
       const showPicker = controller.removeBgMode === 'color';
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Background</span>
+        <span class="field-label">${escapeHtml(t('toolOptions.backgroundLabel'))}</span>
         <div class="option-row">
           <div class="segmented">
-            <button type="button" class="seg-btn ${controller.removeBgMode === 'transparent' ? 'active' : ''}" data-bg-mode="transparent">Transparent</button>
-            <button type="button" class="seg-btn ${controller.removeBgMode === 'color' ? 'active' : ''}" data-bg-mode="color">Color</button>
+            <button type="button" class="seg-btn ${controller.removeBgMode === 'transparent' ? 'active' : ''}" data-bg-mode="transparent">${escapeHtml(t('toolOptions.bgTransparent'))}</button>
+            <button type="button" class="seg-btn ${controller.removeBgMode === 'color' ? 'active' : ''}" data-bg-mode="color">${escapeHtml(t('toolOptions.bgColor'))}</button>
           </div>
           ${
             showPicker
               ? `<label class="color-picker-wrap">
-                   <input id="input-bg-color" type="color" value="${escapeHtml(controller.removeBgColor)}" aria-label="Background Color" />
+                   <input id="input-bg-color" type="color" value="${escapeHtml(controller.removeBgColor)}" aria-label="${escapeHtml(t('toolOptions.bgColorAria'))}" />
                    <span class="muted-meta">${escapeHtml(controller.removeBgColor)}</span>
                  </label>`
-              : '<span class="muted-meta">Auto PNG alpha</span>'
+              : `<span class="muted-meta">${escapeHtml(t('toolOptions.bgAutoPng'))}</span>`
           }
         </div>
       `;
@@ -840,7 +917,7 @@ function bootstrapStudioApp(): void {
 
     if (controller.tool === 'blur_bg') {
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Blur Level</span>
+        <span class="field-label">${escapeHtml(t('toolOptions.blurLevel'))}</span>
         <div class="option-row">
           <input id="input-blur-level" type="range" min="1" max="100" value="${controller.blurLevel}" />
           <span id="blur-level-val" class="badge badge-subtle">${controller.blurLevel}</span>
@@ -860,13 +937,14 @@ function bootstrapStudioApp(): void {
       const customActive = controller.cropMode === 'custom';
       const presetButtonsHtml = CROP_ASPECT_PRESETS.map((preset) => {
         const isAct = controller.cropMode === preset.id;
+        const desc = tDynamic(`crop.preset.${preset.id}`, undefined, preset.description);
         return `
           <button
             type="button"
             class="btn btn-ghost btn-preset ${isAct ? 'active' : ''}"
             data-crop-mode="${escapeHtml(preset.id)}"
-            title="${escapeHtml(preset.description)}"
-            aria-label="${escapeHtml(preset.description)}"
+            title="${escapeHtml(desc)}"
+            aria-label="${escapeHtml(desc)}"
             aria-pressed="${isAct ? 'true' : 'false'}"
           >
             ${renderResizePresetIcon(preset.id)}
@@ -876,37 +954,37 @@ function bootstrapStudioApp(): void {
       }).join('');
 
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Crop (${escapeHtml(srcHint)})</span>
+        <span class="field-label">${escapeHtml(t('toolOptions.cropLabel', { hint: srcHint }))}</span>
         <div class="option-row resize-options-row">
-          <div class="btn-group resize-presets" role="group" aria-label="Режими кадрування та співвідношення сторін">
+          <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.cropModesAria'))}">
             <button
               type="button"
               class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
               data-crop-mode="keep_aspect"
-              title="Keep aspect · Кадрування зі збереженням пропорцій оригіналу"
-              aria-label="Keep aspect"
+              title="${escapeHtml(t('toolOptions.cropKeepAspectTitle'))}"
+              aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
               aria-pressed="${keepActive ? 'true' : 'false'}"
             >
               ${SVG_KEEP_ASPECT}
-              <span>Keep aspect</span>
+              <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
             </button>
             ${presetButtonsHtml}
             <button
               type="button"
               class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
               data-crop-mode="custom"
-              title="Custom · Довільна ширина і висота рамки кадрування"
-              aria-label="Custom"
+              title="${escapeHtml(t('toolOptions.cropCustomTitle'))}"
+              aria-label="${escapeHtml(t('toolOptions.custom'))}"
               aria-pressed="${customActive ? 'true' : 'false'}"
             >
               ${SVG_CUSTOM_CROP}
-              <span>Custom</span>
+              <span>${escapeHtml(t('toolOptions.custom'))}</span>
             </button>
           </div>
           <div class="resize-dims-group">
-            <input id="input-crop-w" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.width}"` : ''} placeholder="W" value="${escapeHtml(controller.cropWidth)}" aria-label="Ширина рамки кадрування у пікселях" />
+            <input id="input-crop-w" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.width}"` : ''} placeholder="W" value="${escapeHtml(controller.cropWidth)}" aria-label="${escapeHtml(t('toolOptions.cropWidthAria'))}" />
             <span class="muted-meta">×</span>
-            <input id="input-crop-h" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.height}"` : ''} placeholder="H" value="${escapeHtml(controller.cropHeight)}" aria-label="Висота рамки кадрування у пікселях" />
+            <input id="input-crop-h" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.height}"` : ''} placeholder="H" value="${escapeHtml(controller.cropHeight)}" aria-label="${escapeHtml(t('toolOptions.cropHeightAria'))}" />
           </div>
         </div>
       `;
@@ -953,8 +1031,8 @@ function bootstrapStudioApp(): void {
 
       if (maskGuidance.status === 'required_missing') {
         const hintMsg = !maskGuidance.enabled
-          ? 'Увімкніть тул <strong>Mask</strong> у верхній панелі та замалюйте область, яку потрібно видалити.'
-          : 'Маска увімкнена, але ще порожня — замалюйте об’єкт поверх зображення, щоб запустити Magic Eraser.';
+          ? t('toolOptions.magicNeedMaskHtml')
+          : escapeHtml(t('toolOptions.magicEmptyMask'));
         toolOptionsEl.innerHTML = `
           <div class="tool-format-warning" role="alert">
             <svg class="tool-format-warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -966,7 +1044,7 @@ function bootstrapStudioApp(): void {
               <div class="tool-format-warning-text">${hintMsg}</div>
               <div class="option-row">
                 <button id="btn-quick-open-mask" type="button" class="btn btn-accent-soft btn-open-mask-tab">
-                  ${maskGuidance.enabled ? 'Перейти до Mask' : 'Увімкнути Mask'}
+                  ${escapeHtml(maskGuidance.enabled ? t('toolOptions.openMask') : t('toolOptions.enableMask'))}
                 </button>
               </div>
             </div>
@@ -977,11 +1055,11 @@ function bootstrapStudioApp(): void {
       }
 
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Magic Eraser</span>
+        <span class="field-label">${escapeHtml(t('tool.magic_eraser.label'))}</span>
         <div class="option-row">
-          <span class="tool-mask-badge is-active">Маска активна</span>
-          <span class="muted-meta">LaMa Local Inpainting · видалення зайвого в межах маски</span>
-          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">Налаштувати Mask</button>
+          <span class="tool-mask-badge is-active">${escapeHtml(t('toolOptions.magicActiveBadge'))}</span>
+          <span class="muted-meta">${escapeHtml(t('toolOptions.magicHint'))}</span>
+          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">${escapeHtml(t('toolOptions.configureMask'))}</button>
         </div>
       `;
       bindQuickMaskBtn();
@@ -1000,11 +1078,11 @@ function bootstrapStudioApp(): void {
 
       if (maskGuidance.status === 'active') {
         toolOptionsEl.innerHTML = `
-          <span class="field-label">Watermark</span>
+          <span class="field-label">${escapeHtml(t('tool.watermark_remover.label'))}</span>
           <div class="option-row">
-            <span class="tool-mask-badge is-active">Зона: активна маска</span>
-            <span class="muted-meta">Пошук та видалення вотермарок обмежено виділеною маскою</span>
-            <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">Налаштувати Mask</button>
+            <span class="tool-mask-badge is-active">${escapeHtml(t('toolOptions.watermarkZoneBadge'))}</span>
+            <span class="muted-meta">${escapeHtml(t('toolOptions.watermarkZoneHint'))}</span>
+            <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">${escapeHtml(t('toolOptions.configureMask'))}</button>
           </div>
         `;
         bindQuickMaskBtn();
@@ -1012,11 +1090,11 @@ function bootstrapStudioApp(): void {
       }
 
       toolOptionsEl.innerHTML = `
-        <span class="field-label">Watermark</span>
+        <span class="field-label">${escapeHtml(t('tool.watermark_remover.label'))}</span>
         <div class="option-row">
-          <span class="tool-mask-badge is-auto">Автопошук</span>
-          <span class="muted-meta">Автоматично знаходить і прибирає вотермарки, або увімкніть Mask</span>
-          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">Увімкнути Mask</button>
+          <span class="tool-mask-badge is-auto">${escapeHtml(t('toolOptions.watermarkAutoBadge'))}</span>
+          <span class="muted-meta">${escapeHtml(t('toolOptions.watermarkAutoHint'))}</span>
+          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">${escapeHtml(t('toolOptions.enableMask'))}</button>
         </div>
       `;
       bindQuickMaskBtn();
@@ -1029,10 +1107,11 @@ function bootstrapStudioApp(): void {
         const val = controller.colorAdjustments[def.key];
         const modified = Math.abs(val) > 1e-6;
         const readout = def.min < 0 ? formatSignedVal(val) : String(val);
+        const localizedLabel = tDynamic(`color.slider.${def.key}`, undefined, def.label);
         return `
-          <label class="color-slider-card ${modified ? 'is-modified' : ''}" title="${escapeHtml(def.ukLabel)} (${escapeHtml(def.label)})">
+          <label class="color-slider-card ${modified ? 'is-modified' : ''}" title="${escapeHtml(localizedLabel)}">
             <span class="color-slider-top">
-              <span class="color-slider-label">${escapeHtml(def.label)}</span>
+              <span class="color-slider-label">${escapeHtml(localizedLabel)}</span>
               <span class="color-slider-val" data-color-readout="${escapeHtml(def.key)}">${escapeHtml(readout)}</span>
             </span>
             <input
@@ -1043,7 +1122,7 @@ function bootstrapStudioApp(): void {
               step="${def.step}"
               value="${val}"
               data-color-slider="${escapeHtml(def.key)}"
-              aria-label="${escapeHtml(def.label)} (${escapeHtml(def.ukLabel)})"
+              aria-label="${escapeHtml(localizedLabel)}"
             />
           </label>
         `;
@@ -1053,15 +1132,15 @@ function bootstrapStudioApp(): void {
         <div class="color-correction-panel">
           <div class="color-panel-header">
             <div class="color-panel-meta">
-              <span class="field-label">Color Correction</span>
-              <span class="muted-meta">Живе прев’ю на льоту · Apply створює нову версію</span>
+              <span class="field-label">${escapeHtml(t('toolOptions.colorTitle'))}</span>
+              <span class="muted-meta">${escapeHtml(t('toolOptions.colorSubtitle'))}</span>
             </div>
             <div class="color-panel-actions">
-              <button id="btn-color-reset" type="button" class="btn btn-ghost btn-toolbar-action" ${!hasAny || controller.isBusy ? 'disabled' : ''} title="Скинути всі повзунки корекції у 0">
-                Reset
+              <button id="btn-color-reset" type="button" class="btn btn-ghost btn-toolbar-action" ${!hasAny || controller.isBusy ? 'disabled' : ''} title="${escapeHtml(t('toolOptions.colorResetTitle'))}">
+                ${escapeHtml(t('toolOptions.reset'))}
               </button>
-              <button id="btn-color-apply" type="button" class="btn btn-process-primary btn-toolbar-action" ${!controller.canApplyColorCorrection ? 'disabled' : ''} title="Зафіксувати поточну корекцію кольору як нову версію">
-                Apply
+              <button id="btn-color-apply" type="button" class="btn btn-process-primary btn-toolbar-action" ${!controller.canApplyColorCorrection ? 'disabled' : ''} title="${escapeHtml(t('toolOptions.colorApplyTitle'))}">
+                ${escapeHtml(t('toolOptions.apply'))}
               </button>
             </div>
           </div>
@@ -1096,33 +1175,40 @@ function bootstrapStudioApp(): void {
 
     if (controller.tool === 'presets') {
       const selectedDef = getPresetDefinition(controller.selectedPresetId);
+      const getPresetName = (pid: string, fallback: string) =>
+        tDynamic(`preset.${pid}.name`, undefined, fallback);
+      const getPresetDesc = (pid: string, fallback: string) =>
+        tDynamic(`preset.${pid}.description`, undefined, fallback);
       const chipsHtml = CURATED_PRESETS.map((preset) => {
         const isAct = controller.selectedPresetId === preset.id;
         const [c1, c2, c3] = preset.swatchColors;
+        const pName = getPresetName(preset.id, preset.name);
+        const pDesc = getPresetDesc(preset.id, preset.description);
         return `
           <button
             type="button"
             class="preset-chip ${isAct ? 'active' : ''}"
             data-preset-id="${escapeHtml(preset.id)}"
-            title="${escapeHtml(preset.name)} — ${escapeHtml(preset.description)}"
+            title="${escapeHtml(pName)} — ${escapeHtml(pDesc)}"
             aria-pressed="${isAct ? 'true' : 'false'}"
           >
             <span class="preset-swatch" style="background:linear-gradient(135deg, ${escapeHtml(c1)} 0%, ${escapeHtml(c2)} 55%, ${escapeHtml(c3)} 100%);"></span>
-            <span>${escapeHtml(preset.name)}</span>
+            <span>${escapeHtml(pName)}</span>
           </button>
         `;
       }).join('');
 
-      let specificOptionsHtml = '<span class="muted-meta">Оберіть пресет вище, щоб налаштувати інтенсивність та його опції</span>';
+      let specificOptionsHtml = `<span class="muted-meta">${escapeHtml(t('toolOptions.presetsSelectPrompt'))}</span>`;
       if (selectedDef) {
         const currentOpts = controller.getSelectedPresetOptions();
         specificOptionsHtml = selectedDef.options
           .map((opt) => {
             const val = currentOpts[opt.key] ?? opt.defaultValue;
+            const optLabel = tDynamic(`preset.option.${opt.key}`, undefined, opt.label);
             if (opt.kind === 'range') {
               return `
                 <label class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
-                  <span class="field-label">${escapeHtml(opt.label)}</span>
+                  <span class="field-label">${escapeHtml(optLabel)}</span>
                   <input
                     type="range"
                     min="${opt.min}"
@@ -1130,7 +1216,7 @@ function bootstrapStudioApp(): void {
                     step="${opt.step}"
                     value="${Number(val)}"
                     data-preset-opt-range="${escapeHtml(opt.key)}"
-                    aria-label="${escapeHtml(opt.label)}"
+                    aria-label="${escapeHtml(optLabel)}"
                   />
                   <span class="badge badge-subtle preset-opt-val" data-preset-opt-val="${escapeHtml(opt.key)}">${escapeHtml(String(val))}</span>
                 </label>
@@ -1139,6 +1225,11 @@ function bootstrapStudioApp(): void {
             const choicesHtml = opt.choices
               .map((ch) => {
                 const isCh = String(val) === ch.value;
+                const chLabel = tDynamic(
+                  `preset.choice.${opt.key}.${ch.value}`,
+                  undefined,
+                  ch.label
+                );
                 return `
                   <button
                     type="button"
@@ -1146,14 +1237,14 @@ function bootstrapStudioApp(): void {
                     data-preset-opt-enum="${escapeHtml(opt.key)}"
                     data-preset-opt-val="${escapeHtml(ch.value)}"
                     aria-pressed="${isCh ? 'true' : 'false'}"
-                  >${escapeHtml(ch.label)}</button>
+                  >${escapeHtml(chLabel)}</button>
                 `;
               })
               .join('');
             return `
               <div class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
-                <span class="field-label">${escapeHtml(opt.label)}</span>
-                <div class="segmented" role="group" aria-label="${escapeHtml(opt.label)}">
+                <span class="field-label">${escapeHtml(optLabel)}</span>
+                <div class="segmented" role="group" aria-label="${escapeHtml(optLabel)}">
                   ${choicesHtml}
                 </div>
               </div>
@@ -1163,12 +1254,17 @@ function bootstrapStudioApp(): void {
       }
 
       const previewOn = Boolean(selectedDef && controller.presetPreviewActive);
+      const selectedSummary = selectedDef
+        ? `${escapeHtml(getPresetName(selectedDef.id, selectedDef.name))} — ${escapeHtml(
+            getPresetDesc(selectedDef.id, selectedDef.description)
+          )}`
+        : escapeHtml(t('toolOptions.presetsEmptyMeta'));
       toolOptionsEl.innerHTML = `
         <div class="presets-panel">
           <div class="presets-header">
             <div class="presets-header-meta">
-              <span class="field-label">Presets</span>
-              <span class="muted-meta">${selectedDef ? `${escapeHtml(selectedDef.name)} — ${escapeHtml(selectedDef.description)}` : '14 стилів · кожен Apply створює нову версію поверх активної'}</span>
+              <span class="field-label">${escapeHtml(t('toolOptions.presetsTitle'))}</span>
+              <span class="muted-meta">${selectedSummary}</span>
             </div>
             <div class="presets-header-actions">
               <button
@@ -1177,31 +1273,31 @@ function bootstrapStudioApp(): void {
                 class="btn btn-ghost btn-toolbar-action btn-preset-preview ${previewOn ? 'active' : ''}"
                 aria-pressed="${previewOn ? 'true' : 'false'}"
                 ${!selectedDef || controller.isBusy ? 'disabled' : ''}
-                title="Увімкнути/вимкнути живе прев’ю обраного пресета"
+                title="${escapeHtml(t('toolOptions.presetPreviewTitle'))}"
               >
-                Preview
+                ${escapeHtml(t('toolOptions.presetPreview'))}
               </button>
               <button
                 id="btn-preset-reset"
                 type="button"
                 class="btn btn-ghost btn-toolbar-action"
                 ${!selectedDef || controller.isBusy ? 'disabled' : ''}
-                title="Скинути інтенсивність та опції поточного пресета до стандартних"
+                title="${escapeHtml(t('toolOptions.presetResetTitle'))}"
               >
-                Reset
+                ${escapeHtml(t('toolOptions.reset'))}
               </button>
               <button
                 id="btn-preset-apply"
                 type="button"
                 class="btn btn-process-primary btn-toolbar-action"
                 ${!controller.canApplyPreset ? 'disabled' : ''}
-                title="Застосувати пресет і створити нову версію"
+                title="${escapeHtml(t('toolOptions.presetApplyTitle'))}"
               >
-                Apply
+                ${escapeHtml(t('toolOptions.apply'))}
               </button>
             </div>
           </div>
-          <div class="presets-catalog" role="listbox" aria-label="Каталог пресетів">
+          <div class="presets-catalog" role="listbox" aria-label="${escapeHtml(t('toolOptions.presetsCatalogAria'))}">
             ${chipsHtml}
           </div>
           <div class="preset-controls-row">
@@ -1209,7 +1305,7 @@ function bootstrapStudioApp(): void {
               selectedDef
                 ? `
                   <label class="preset-slider-control">
-                    <span class="field-label">Intensity</span>
+                    <span class="field-label">${escapeHtml(t('toolOptions.presetIntensity'))}</span>
                     <input
                       id="input-preset-intensity"
                       type="range"
@@ -1217,7 +1313,7 @@ function bootstrapStudioApp(): void {
                       max="100"
                       step="1"
                       value="${controller.presetIntensity}"
-                      aria-label="Інтенсивність пресета"
+                      aria-label="${escapeHtml(t('toolOptions.presetIntensityAria'))}"
                     />
                     <span id="preset-intensity-val" class="badge badge-subtle preset-opt-val">${controller.presetIntensity}%</span>
                   </label>
@@ -1286,36 +1382,36 @@ function bootstrapStudioApp(): void {
     const keepActive = controller.resizeMode === 'keep_aspect';
     const customActive = controller.resizeMode === 'custom';
     toolOptionsEl.innerHTML = `
-      <span class="field-label">Resize (${escapeHtml(srcHint)})</span>
+      <span class="field-label">${escapeHtml(t('toolOptions.resizeLabel', { hint: srcHint }))}</span>
       <div class="option-row resize-options-row">
-        <div class="btn-group resize-presets" role="group" aria-label="Режими зміни розміру">
+        <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.resizeModesAria'))}">
           <button
             type="button"
             class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
             data-resize-mode="keep_aspect"
-            title="Keep aspect · Пропорційна зміна розміру без спотворення"
-            aria-label="Keep aspect"
+            title="${escapeHtml(t('toolOptions.resizeKeepAspectTitle'))}"
+            aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
             aria-pressed="${keepActive ? 'true' : 'false'}"
           >
             ${SVG_KEEP_ASPECT}
-            <span>Keep aspect</span>
+            <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
           </button>
           <button
             type="button"
             class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
             data-resize-mode="custom"
-            title="Custom · Довільна ширина та висота (можливе розтягування)"
-            aria-label="Custom"
+            title="${escapeHtml(t('toolOptions.resizeCustomTitle'))}"
+            aria-label="${escapeHtml(t('toolOptions.custom'))}"
             aria-pressed="${customActive ? 'true' : 'false'}"
           >
             ${SVG_CUSTOM_CROP}
-            <span>Custom</span>
+            <span>${escapeHtml(t('toolOptions.custom'))}</span>
           </button>
         </div>
         <div class="resize-dims-group">
-          <input id="input-resize-w" class="glass-input num" type="number" min="1" placeholder="W" value="${escapeHtml(controller.resizeWidth)}" aria-label="Ширина у пікселях" />
+          <input id="input-resize-w" class="glass-input num" type="number" min="1" placeholder="W" value="${escapeHtml(controller.resizeWidth)}" aria-label="${escapeHtml(t('toolOptions.resizeWidthAria'))}" />
           <span class="muted-meta">×</span>
-          <input id="input-resize-h" class="glass-input num" type="number" min="1" placeholder="H" value="${escapeHtml(controller.resizeHeight)}" aria-label="Висота у пікселях" />
+          <input id="input-resize-h" class="glass-input num" type="number" min="1" placeholder="H" value="${escapeHtml(controller.resizeHeight)}" aria-label="${escapeHtml(t('toolOptions.resizeHeightAria'))}" />
         </div>
       </div>
     `;
@@ -1493,8 +1589,8 @@ function bootstrapStudioApp(): void {
     if (labelEl) {
       const modeName =
         controller.cropMode === 'keep_aspect'
-          ? 'Keep aspect'
-          : controller.cropAspectPreset ?? 'Custom';
+          ? t('toolOptions.keepAspect')
+          : controller.cropAspectPreset ?? t('toolOptions.custom');
       const pxW = Math.max(1, Math.round(rect.w * currentNaturalWidth));
       const pxH = Math.max(1, Math.round(rect.h * currentNaturalHeight));
       labelEl.textContent = `${modeName} · ${pxW}×${pxH}`;
@@ -2044,7 +2140,7 @@ function bootstrapStudioApp(): void {
 
       const baseOffsetY = Math.min(84, (maxVisible.length - 1) * 16);
       canvasContent.innerHTML = `
-        <div class="cascade-stage" aria-label="Каскад вибраних зображень">
+        <div class="cascade-stage" aria-label="${escapeHtml(t('canvas.cascadeAria'))}">
           ${maxVisible
             .map((file, idx) => {
               const preview = idx === 0 ? controller.getPreviewFor(file.filename) : null;
@@ -2070,8 +2166,8 @@ function bootstrapStudioApp(): void {
                     <span>#${idx + 1} · ${escapeHtml(file.filename)}</span>
                     ${
                       hasOutputs
-                        ? `<span class="status-check" title="Оброблено" aria-label="Оброблено">${SVG_CHECKMARK}</span>`
-                        : '<span class="muted-meta">Оригінал</span>'
+                        ? `<span class="status-check" title="${escapeHtml(t('canvas.processedBadge'))}" aria-label="${escapeHtml(t('canvas.processedBadge'))}">${SVG_CHECKMARK}</span>`
+                        : `<span class="muted-meta">${escapeHtml(t('version.original'))}</span>`
                     }
                   </div>
                 </div>
@@ -2107,8 +2203,8 @@ function bootstrapStudioApp(): void {
       lastCanvasRenderKey = 'empty';
       canvasContent.innerHTML = `
         <div class="canvas-empty">
-          <h2>AI Photo Studio Ready</h2>
-          <p>Перетягніть зображення в ліву панель або натисніть «+», щоб почати локальну обробку.</p>
+          <h2>${escapeHtml(t('canvas.emptyTitle'))}</h2>
+          <p>${escapeHtml(t('canvas.emptySubtitle'))}</p>
         </div>
       `;
       return;
@@ -2132,10 +2228,10 @@ function bootstrapStudioApp(): void {
       lastAppliedLiveRenderSig = '';
       hideLoupeOverlay();
       hideMaskCursorPreview();
-      const loadingKey = `loading|${active.filename}`;
+      const loadingKey = `loading|${active.filename}|${getActiveLocale()}`;
       if (lastCanvasRenderKey === loadingKey) return;
       lastCanvasRenderKey = loadingKey;
-      canvasContent.innerHTML = `<div class="muted-meta">Завантаження прев'ю ${escapeHtml(active.filename)}...</div>`;
+      canvasContent.innerHTML = `<div class="muted-meta">${escapeHtml(t('canvas.loadingPreview', { filename: active.filename }))}</div>`;
       return;
     }
 
@@ -2483,16 +2579,16 @@ function bootstrapStudioApp(): void {
     const selLabel = controller.getSelectionButtonLabel();
     if (selLabel === 'Select') {
       btnSelectCycle.innerHTML = SVG_SELECT;
-      btnSelectCycle.title = 'Вибрати файли (Select)';
-      btnSelectCycle.setAttribute('aria-label', 'Вибрати файли');
+      btnSelectCycle.title = t('projectFolder.selectTitle');
+      btnSelectCycle.setAttribute('aria-label', t('projectFolder.selectAria'));
     } else if (selLabel === 'Select All') {
       btnSelectCycle.innerHTML = SVG_SELECT_ALL;
-      btnSelectCycle.title = 'Вибрати всі (Select All)';
-      btnSelectCycle.setAttribute('aria-label', 'Вибрати всі');
+      btnSelectCycle.title = t('projectFolder.selectAllTitle');
+      btnSelectCycle.setAttribute('aria-label', t('projectFolder.selectAllAria'));
     } else {
       btnSelectCycle.innerHTML = SVG_RESET_SEL;
-      btnSelectCycle.title = 'Скинути виділення (Reset)';
-      btnSelectCycle.setAttribute('aria-label', 'Скинути виділення');
+      btnSelectCycle.title = t('projectFolder.selectResetTitle');
+      btnSelectCycle.setAttribute('aria-label', t('projectFolder.selectResetAria'));
     }
     btnSelectCycle.disabled = controller.files.length === 0 || controller.isBusy;
 
@@ -2514,6 +2610,10 @@ function bootstrapStudioApp(): void {
           file.is_processed && file.output_filename
             ? file.output_filename.split('.').pop() || file.extension
             : file.extension;
+        const hasOutputsTitle = escapeHtml(t('projectFolder.hasOutputsTitle'));
+        const versionsBadgeTitle = escapeHtml(
+          t('projectFolder.versionsBadgeTitle', { count: versionCount })
+        );
 
         if (isGrid) {
           return `
@@ -2527,11 +2627,11 @@ function bootstrapStudioApp(): void {
                 }
                 ${
                   hasOutputs
-                    ? `<span class="status-check" title="Є оброблені версії" aria-label="Є оброблені версії">${SVG_CHECKMARK}</span>`
+                    ? `<span class="status-check" title="${hasOutputsTitle}" aria-label="${hasOutputsTitle}">${SVG_CHECKMARK}</span>`
                     : ''
                 }
                 ${renderExtensionBadge(activeExt, 'ext-badge-thumb')}
-                <button type="button" class="version-badge" data-versions-for="${escapeHtml(file.filename)}" title="Версії файлу (${versionCount})">${versionCount}</button>
+                <button type="button" class="version-badge" data-versions-for="${escapeHtml(file.filename)}" title="${versionsBadgeTitle}">${versionCount}</button>
               </div>
               <div class="file-meta">
                 <div class="file-name" title="${escapeHtml(file.filename)}">${escapeHtml(file.filename)}</div>
@@ -2550,7 +2650,7 @@ function bootstrapStudioApp(): void {
                   ? `<span class="file-select-dot">${isSelected ? '✓' : ''}</span>`
                   : ''
               }
-              <button type="button" class="version-badge" data-versions-for="${escapeHtml(file.filename)}" title="Версії файлу (${versionCount})">${versionCount}</button>
+              <button type="button" class="version-badge" data-versions-for="${escapeHtml(file.filename)}" title="${versionsBadgeTitle}">${versionCount}</button>
             </div>
             <div class="file-meta">
               <div class="file-name-row">
@@ -2562,7 +2662,7 @@ function bootstrapStudioApp(): void {
             <div>
               ${
                 hasOutputs
-                  ? `<span class="status-check" title="Є оброблені версії" aria-label="Є оброблені версії">${SVG_CHECKMARK}</span>`
+                  ? `<span class="status-check" title="${hasOutputsTitle}" aria-label="${hasOutputsTitle}">${SVG_CHECKMARK}</span>`
                   : ''
               }
             </div>
@@ -2614,7 +2714,10 @@ function bootstrapStudioApp(): void {
     });
 
     emptyDropHint.classList.toggle('compact', controller.files.length > 0);
-    workspaceSummary.textContent = `${controller.files.length} файл(ів) · ${controller.processedCount} оброблено`;
+    workspaceSummary.textContent = t('projectFolder.summary', {
+      total: controller.files.length,
+      processed: controller.processedCount,
+    });
 
     studioToolbar.classList.toggle(
       'is-expanded-options',
@@ -2633,16 +2736,19 @@ function bootstrapStudioApp(): void {
     });
     btnApplyFormat.disabled = !controller.canApplyFormatNow;
     if (!controller.activeFile) {
-      btnApplyFormat.title = 'Оберіть файл для конвертації формату';
+      btnApplyFormat.title = t('format.applyNoFileTitle');
     } else if (controller.outputFormat === 'auto') {
-      btnApplyFormat.title =
-        'Оберіть цільовий формат (.PNG, .JPG, .WEBP, .AVIF, .TIFF, .GIF, .ICO, .BMP, .HEIC, .HEIF) замість AUTO, щоб зберегти нову версію';
+      btnApplyFormat.title = t('format.applySelectTargetTitle');
     } else if (
       controller.getActiveVersionFormat(controller.activeFile) === controller.outputFormat
     ) {
-      btnApplyFormat.title = `Поточна активна версія вже у форматі .${controller.outputFormat.toUpperCase()}`;
+      btnApplyFormat.title = t('format.applyAlreadyTitle', {
+        ext: controller.outputFormat.toUpperCase(),
+      });
     } else {
-      btnApplyFormat.title = `Зберегти поточну версію у форматі .${controller.outputFormat.toUpperCase()} як нову версію`;
+      btnApplyFormat.title = t('format.applySaveTitle', {
+        ext: controller.outputFormat.toUpperCase(),
+      });
     }
     const unsupportedActive = controller.getUnsupportedToolFormatInfo();
     const maskGuidanceActive = controller.getToolMaskGuidanceInfo();
@@ -2651,14 +2757,16 @@ function bootstrapStudioApp(): void {
     const noPresetSelected = controller.tool === 'presets' && !controller.selectedPresetId;
     btnProcess.disabled = !controller.canProcessCurrent;
     btnProcess.title = unsupportedActive
-      ? `Спочатку конвертуйте файл із .${unsupportedActive.activeFormat.toUpperCase()} у підтримуваний формат`
+      ? t('tooltip.processUnsupported', {
+          format: unsupportedActive.activeFormat.toUpperCase(),
+        })
       : maskGuidanceActive.status === 'required_missing'
-        ? 'Спочатку увімкніть тул Mask та замалюйте область для Magic Eraser'
+        ? t('tooltip.processMask')
         : neutralColorActive
-          ? 'Змініть хоча б один повзунок корекції кольору, щоб створити нову версію'
+          ? t('tooltip.processColor')
           : noPresetSelected
-            ? 'Спочатку оберіть пресет для застосування'
-            : 'Обробити поточний файл (Process)';
+            ? t('tooltip.processPreset')
+            : t('controlStrip.processTitle');
     btnProcessAll.disabled = !controller.canProcessAll;
     const unsupportedSelected = controller.selectedFiles
       .map((f) => controller.getUnsupportedToolFormatInfo(controller.tool, f))
@@ -2668,14 +2776,16 @@ function bootstrapStudioApp(): void {
         ? controller.selectedFiles.find((f) => !controller.isMaskActiveAndNonEmpty(f.filename)) ?? null
         : null;
     btnProcessAll.title = unsupportedSelected
-      ? `Серед вибраних файлів є несумісний формат (.${unsupportedSelected.activeFormat.toUpperCase()}). Спочатку конвертуйте його`
+      ? t('tooltip.processAllUnsupported', {
+          format: unsupportedSelected.activeFormat.toUpperCase(),
+        })
       : missingMaskSelected
-        ? `Файл ${missingMaskSelected.filename} потребує активної непорожньої маски для Magic Eraser`
+        ? t('tooltip.processAllMask', { filename: missingMaskSelected.filename })
         : neutralColorActive
-          ? 'Змініть хоча б один повзунок корекції кольору для пакетного застосування'
+          ? t('tooltip.processAllColor')
           : noPresetSelected
-            ? 'Спочатку оберіть пресет для пакетного застосування'
-            : 'Обробити всі вибрані файли (Process All)';
+            ? t('tooltip.processAllPreset')
+            : t('controlStrip.processAllTitle');
     btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;
@@ -2683,10 +2793,19 @@ function bootstrapStudioApp(): void {
 
     if (controller.isProcessing && controller.progress) {
       progressOverlay.hidden = false;
-      progressTitle.textContent = `Обробка (${controller.progress.index + 1}/${controller.progress.total}): ${controller.progress.filename}`;
+      progressTitle.textContent = t('progress.title', {
+        index: controller.progress.index + 1,
+        total: controller.progress.total,
+        filename: controller.progress.filename,
+      });
       progressPercent.textContent = `${Math.round(controller.progress.percent)}%`;
       progressBar.style.width = `${Math.min(100, Math.max(0, controller.progress.percent))}%`;
-      progressSub.textContent = `Етап: ${controller.progress.stage}`;
+      const stageLabel = tDynamic(
+        `progress.stage.${controller.progress.stage}`,
+        undefined,
+        controller.progress.stage
+      );
+      progressSub.textContent = t('progress.stageLine', { stage: stageLabel });
     } else {
       progressOverlay.hidden = true;
     }
@@ -2694,12 +2813,22 @@ function bootstrapStudioApp(): void {
     const activeVerId = controller.activeFile?.active_version_id;
     const activeVerLabel = activeVerId
       ? activeVerId === 'original'
-        ? 'Оригінал'
+        ? t('version.original')
         : activeVerId
       : null;
-    statusLine.textContent = controller.activeFile
-      ? `Активний: ${controller.activeFile.filename}${activeVerLabel ? ` [${activeVerLabel}]` : ''} · ${controller.processedCount}/${controller.files.length} у output/`
-      : 'Додайте зображення у Project Folder';
+    const statusNoteText = resolveConnectionStatusText();
+    if (!controller.isWorkerRunning && statusNoteText) {
+      statusLine.textContent = statusNoteText;
+    } else {
+      statusLine.textContent = controller.activeFile
+        ? t('status.activeFile', {
+            filename: controller.activeFile.filename,
+            version: activeVerLabel ? ` [${activeVerLabel}]` : '',
+            processed: controller.processedCount,
+            total: controller.files.length,
+          })
+        : t('status.emptyWorkspace');
+    }
 
     renderToolOptions();
     renderVersionPopup();
@@ -2802,7 +2931,7 @@ function bootstrapStudioApp(): void {
     btnLoupeToggle.disabled = controlsDisabled;
 
     loupeMagLabel.textContent = `${controller.loupeMagnification}x`;
-    btnLoupeToggle.title = `Подвійна лупа ${controller.loupeMagnification}x`;
+    btnLoupeToggle.title = t('loupe.toggleTitle', { mag: controller.loupeMagnification });
     loupeMagGroup.querySelectorAll<HTMLButtonElement>('[data-loupe-mag]').forEach((btn) => {
       const magVal = Number(btn.dataset.loupeMag);
       const isAct = magVal === controller.loupeMagnification;
@@ -2860,6 +2989,7 @@ function bootstrapStudioApp(): void {
   const controller = new StudioController({
     onChange: render,
     onNotify: showToast,
+    t: (key, params) => t(key, params),
   });
 
   const handleSelectedBrowserFiles = async (fileList: File[]): Promise<void> => {
@@ -3169,7 +3299,7 @@ function bootstrapStudioApp(): void {
     try {
       const { filename, blob, fileCount } = await controller.fetchAllOutputZip();
       triggerBlobDownload(filename, blob);
-      showToast(`Завантажено ZIP-архів (${fileCount} файл(ів)).`);
+      showToast(t('toast.zipDownloaded', { count: fileCount }));
     } catch (err: any) {
       showToast(err?.message || String(err), true);
     }
@@ -3222,54 +3352,122 @@ function bootstrapStudioApp(): void {
     }
   });
 
-  // Connect to JetPack Daemon (SDK JetPackControlBar handles standard status)
+  const isClientErrorCode = (err: unknown, code: string): boolean => {
+    if (err instanceof JetPackClientError && err.code === code) {
+      return true;
+    }
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      'code' in err &&
+      (err as { code?: unknown }).code === code
+    );
+  };
+
+  // Connect to JetPack Daemon (SDK JetPackControlBar handles install gate, pairing, and Launch/Stop)
   const startConnection = async (): Promise<void> => {
-    connectionBanner.hidden = true;
-    connectionBanner.className = 'connection-banner glass-panel';
-    connectionBanner.innerHTML = '';
+    cleanupClientEvents?.();
+    cleanupClientEvents = null;
+    connectionStatusNote = { kind: 'i18n', key: 'status.connecting' };
     render();
 
+    const handleWorkerStopped = (reason: string): void => {
+      const wasRunning = controller.isWorkerRunning;
+      controller.setWorkerRunning(false, reason);
+      if (reason === 'idle_timeout') {
+        connectionStatusNote = { kind: 'i18n', key: 'status.stoppedIdle' };
+        if (wasRunning) {
+          showToast(t('toast.workerStoppedIdle'));
+        }
+      } else if (reason === 'process_exited') {
+        connectionStatusNote = { kind: 'i18n', key: 'status.stoppedUnexpected' };
+        if (wasRunning) {
+          showToast(t('toast.workerStoppedUnexpected'), true);
+        }
+      } else {
+        connectionStatusNote = { kind: 'i18n', key: 'status.stopped' };
+        if (wasRunning) {
+          showToast(t('toast.workerStopped'));
+        }
+      }
+      render();
+    };
+
     try {
-      appClient = await connectStudioClient({
+      const { client, cleanup } = await connectStudioClient({
         isProcessing: () => controller.isProcessing,
-        onPairingUri: (uri) => {
-          connectionBanner.hidden = false;
-          connectionBanner.className = 'connection-banner glass-panel';
-          connectionBanner.innerHTML = `
-            <div>
-              <strong>Підтвердьте підключення браузера у JetPack</strong>
-              <div class="muted-meta">Натисніть кнопку нижче або підтвердіть запит у вікні JetPack.</div>
-            </div>
-            <a class="btn btn-primary" href="${escapeHtml(uri)}">Authorize Browser</a>
-          `;
+        language: getActiveLocale(),
+        stopConfirmTitle: t('app.stopConfirmTitle'),
+        stopConfirmMessage: t('app.stopConfirmMessage'),
+        onPairingUri: () => {
+          connectionStatusNote = { kind: 'i18n', key: 'status.awaitingPairing' };
+          render();
         },
-        onProgress: () => {
-          connectionBanner.hidden = true;
+        onProgress: (progress) => {
+          const pct =
+            typeof progress.percent === 'number' && Number.isFinite(progress.percent)
+              ? ` (${Math.round(progress.percent)}%)`
+              : '';
+          connectionStatusNote = progress.message
+            ? { kind: 'raw', text: `${progress.message}${pct}` }
+            : { kind: 'i18n', key: 'status.preparing', params: { percent: pct } };
+          render();
+        },
+        onLaunch: async () => {
+          connectionStatusNote = { kind: 'i18n', key: 'status.launching' };
+          render();
         },
         onAfterStop: () => {
-          controller.setClient(null);
-          showToast('Воркер AI Photo Studio зупинено.');
+          handleWorkerStopped('terminated');
+        },
+        onStopError: (stopErr) => {
+          const msg = stopErr?.message || String(stopErr);
+          showToast(msg, true);
+        },
+        onWorkerStopped: (event) => {
+          handleWorkerStopped(event.reason);
+        },
+        onWorkerStarted: () => {
+          if (!appClient) return;
+          connectionStatusNote = null;
+          controller.setClient(appClient);
+          controller.setWorkerRunning(true);
+          void controller.refreshFiles();
+        },
+        onDaemonReconnect: async (reconnectedClient) => {
+          appClient = reconnectedClient;
+          syncAppLanguage(reconnectedClient.getLanguage());
+          connectionStatusNote = null;
+          controller.setClient(reconnectedClient);
+          controller.setWorkerRunning(true);
+          await controller.refreshFiles();
+        },
+        onLanguageChanged: (nextLang) => {
+          syncAppLanguage(nextLang);
         },
       });
 
-      connectionBanner.hidden = true;
-      connectionBanner.innerHTML = '';
+      appClient = client;
+      cleanupClientEvents = cleanup;
+      syncAppLanguage(client.getLanguage());
+      connectionStatusNote = null;
       controller.setClient(appClient);
       await controller.refreshFiles();
-    } catch (err: any) {
-      const msg = err?.message || String(err);
-      connectionBanner.hidden = false;
-      connectionBanner.className = 'connection-banner glass-panel error';
-      connectionBanner.innerHTML = `
-        <div>
-          <strong>Не вдалося підключитися до JetPack</strong>
-          <div class="muted-meta">${escapeHtml(msg)}</div>
-        </div>
-        <button id="btn-retry-connect" class="btn btn-primary" type="button">Повторити</button>
-      `;
-      document.getElementById('btn-retry-connect')?.addEventListener('click', () => {
-        void startConnection();
-      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isClientErrorCode(err, 'DAEMON_NOT_RUNNING')) {
+        connectionStatusNote = { kind: 'i18n', key: 'status.daemonNotRunning' };
+        render();
+        return;
+      }
+      if (isClientErrorCode(err, 'APP_IS_RUNNING')) {
+        connectionStatusNote = { kind: 'i18n', key: 'status.alreadyRunning' };
+        render();
+        showToast(t('status.alreadyRunning'), true);
+        return;
+      }
+      connectionStatusNote = { kind: 'i18n', key: 'status.connectFailed', params: { error: msg } };
+      render();
       showToast(msg, true);
     }
   };

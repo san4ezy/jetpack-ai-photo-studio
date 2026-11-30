@@ -1,7 +1,7 @@
 [package]
-id = "tmp.dev.codingbro.ai-photo-studio"
+id = "dev.codingbro.ai-photo-studio"
 name = "JetPack: AI Photo Studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline."
 authors = ["Oleksandr Yudkin aka san4ezy"]
 license = "MIT"
@@ -16,7 +16,7 @@ architectures = ["darwin/arm64", "linux/amd64", "windows/amd64"]
 [python_env]
 python_version = "3.12"
 requirements = [
-  "jetpack-sdk==0.1.2b2",
+  "jetpack-sdk>=0.1.1",
   "pydantic",
   "msgpack",
   "pillow>=11.3",
@@ -31,6 +31,41 @@ requirements = [
   "scikit-image",
 ]
 isolated = true
+
+[models.realesrgan_x2plus]
+name = "RealESRGAN x2plus"
+size_bytes = 67061725
+approximate = false
+source = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+trigger = "on_feature"
+
+[models.realesrgan_x4plus]
+name = "RealESRGAN x4plus"
+size_bytes = 67040989
+approximate = false
+source = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
+trigger = "on_feature"
+
+[models.skindiff_enhance_1x]
+name = "1x ITF SkinDiffDetail Lite"
+size_bytes = 20099337
+approximate = false
+source = "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/1x-ITF-SkinDiffDetail-Lite-v1.pth"
+trigger = "on_feature"
+
+[models.big_lama]
+name = "LaMa Inpainting (big-lama)"
+size_bytes = 205803670
+approximate = false
+source = "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
+trigger = "on_feature"
+
+[models.isnet_general_use]
+name = "ISNet General Use (rembg)"
+size_bytes = 178648008
+approximate = true
+source = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx"
+trigger = "on_feature"
 
 [python_env.backend_indexes]
 cuda = "https://download.pytorch.org/whl/cu124"

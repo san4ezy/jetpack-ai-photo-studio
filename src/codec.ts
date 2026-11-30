@@ -81,6 +81,15 @@ export function sliceToBlobUrl(
 }
 
 export const STUDIO_APP_ID = 'dev.codingbro.ai-photo-studio';
+export const DEV_STUDIO_APP_ID = 'com.dev.ai-photo-studio';
+
+export function resolveOptionalAppIdOverride(
+  pathname?: string,
+  search?: string
+): string | null {
+  const override = resolveStudioAppId(pathname, search, '');
+  return override || null;
+}
 
 export function resolveStudioAppId(
   pathname?: string,
