@@ -6,7 +6,11 @@
 ## Requirements
 
 ### Requirement: Non-Destructive File Storage and Processing Chaining
-Воркер MUST зберігати оригінальні завантажені зображення незмінними в корені робочої директорії (`JETPACK_APP_HOME`), зберігати всі результати обробки у версійованих підпапках `<working_dir>/output/<stem>/<stem>-v<NNN>.<ext>` (де `NNN` — тризначний або довший монотонний лічильник `001`, `002`, `003`, …), використовувати поточну обрану активну версію (оригінал або конкретну `vNNN`) як вхідне джерело для наступної операції та зберігати всі попередні проміжні версії на диску при послідовній обробці чи зміні вихідного формату.
+The worker MUST anchor internal project files, `output/` versioned subfolders, metadata, and scratch state inside `client.app_home` (`JETPACK_APP_HOME`) rather than `JETPACK_VOL_PROJECT_DIR` or ad-hoc host folder selectors, keep originals immutable in the root of `app_home`, store processed results in `<app_home>/output/<stem>/<stem>-v<NNN>.<ext>` using a monotonic counter (`001`, `002`, `003`, ...), chain from the selected active version, and keep `[volumes.<name>]` reserved solely for explicit user-selected photo input/output folders.
+
+#### Scenario: Worker resolves isolated storage from client.app_home
+- **WHEN** `worker.py` initializes `PhotoStudioWorker` with a connected `JetPackClient`
+- **THEN** `working_dir` resolves from `client.app_home` (`JETPACK_APP_HOME`) and AI model caches resolve from `JETPACK_MODEL_CACHE_DIR` (`HF_HOME`, `TORCH_HOME`, `U2NET_HOME`, `spandrel`, `lama`), without reading `JETPACK_VOL_PROJECT_DIR` or writing to `~/.cache/huggingface` or `/tmp`
 
 #### Scenario: Sequential tool chaining preserves original and updates output
 - **WHEN** користувач обробляє файл `my-image-1.jpg` інструментом `remove_bg`, а потім застосовує `blur_bg` або `resize`
@@ -214,4 +218,15 @@
 #### Scenario: Unknown preset_id or invalid preset_intensity is rejected
 - **WHEN** клієнт викликає `studio.process` із `tool = "presets"` та невідомим `preset_id` (або без `preset_id`, або з `preset_intensity` поза `[0..100]`)
 - **THEN** воркер відхиляє запит із `PipelineError` / `system.error` без створення нового файлу версії
+
+### Requirement: Localized Worker Messages and Strict Opcode Codegen
+User-facing error messages (`PipelineError`, `system.error`) and status/notification strings emitted by `worker.py` and `pipeline.py` MUST respect `client.language` (`JETPACK_LANG`, supporting `en` and `uk` with automatic `'en'` fallback), and all worker `@opcode` handlers and Pydantic schemas MUST generate a valid `src/jetpack-env.d.ts` under `jetpack codegen --worker worker.py --out src/jetpack-env.d.ts --strict`.
+
+#### Scenario: Worker formats user-facing errors in active locale
+- **WHEN** `JETPACK_LANG` is `"uk"` vs `"en"` (or an unsupported tag) and a `PipelineError` or invalid opcode error occurs
+- **THEN** `worker.py` / `pipeline.py` formats the user-facing error message in Ukrainian when `client.language == "uk"` and falls back to English otherwise, while keeping machine-readable progress `stage` identifiers stable for frontend localization
+
+#### Scenario: Strict codegen verifies all studio opcodes
+- **WHEN** `npm run codegen` (`jetpack codegen --worker worker.py --out src/jetpack-env.d.ts --strict`) runs
+- **THEN** all `studio.*` request/response/stream opcodes and Pydantic contracts are emitted with zero warnings or empty-discovery failures
 

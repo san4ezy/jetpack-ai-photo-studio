@@ -3,7 +3,7 @@ import {
   normalizeLanguageTag,
   resolveLanguage,
   type TranslationParams,
-} from '@jetpack-desktop/client';
+} from './i18n-core';
 import en from '../locales/en.json';
 import uk from '../locales/uk.json';
 
