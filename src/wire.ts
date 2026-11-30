@@ -2,8 +2,8 @@ import {
   JetPackAppClient,
   type AppPullProgress,
   type AppWorkerStoppedEvent,
+  type ConnectAndEnsureAppOptions,
   type JetPackControlBarOptions,
-  type JetPackEnvironmentMode,
 } from '@jetpack-desktop/client';
 import type { JetPackOpcodeMap } from './jetpack-env';
 
@@ -16,6 +16,8 @@ import {
 export * from './codec';
 
 export const JETPACK_DOWNLOAD_URL = 'https://jetpack.run';
+
+export type JetPackEnvironmentMode = 'dev' | 'prod' | 'auto';
 
 export interface DaemonEndpointConfig {
   daemonPort: number;
@@ -39,6 +41,19 @@ export function resolveConfiguredEnv(): JetPackEnvironmentMode {
   if (raw === 'dev' || raw === 'development') return 'dev';
   if (raw === 'prod' || raw === 'production') return 'prod';
   return 'auto';
+}
+
+function resolveEffectiveEnv(mode: JetPackEnvironmentMode): 'dev' | 'prod' {
+  if (mode === 'dev' || mode === 'prod') return mode;
+  if (import.meta.env?.DEV === true && import.meta.env?.PROD !== true) {
+    return 'dev';
+  }
+  return 'prod';
+}
+
+export function getClientLanguage(client: JetPackAppClient<JetPackOpcodeMap>): string | null {
+  const candidate = client as unknown as { getLanguage?: () => string };
+  return typeof candidate.getLanguage === 'function' ? candidate.getLanguage() : null;
 }
 
 export function resolvePosterUrl(): string {
@@ -101,6 +116,7 @@ export async function connectStudioClient(
 }> {
   const endpoint = resolveDaemonEndpoint();
   const env = resolveConfiguredEnv();
+  const effectiveEnv = resolveEffectiveEnv(env);
   const urlAppId = resolveOptionalAppIdOverride();
   const configuredEnvAppId = String(import.meta.env?.VITE_JETPACK_APP_ID ?? '').trim();
 
@@ -110,6 +126,7 @@ export async function connectStudioClient(
   const prodAppId =
     urlAppId ??
     (env === 'prod' && configuredEnvAppId ? configuredEnvAppId : STUDIO_APP_ID);
+  const resolvedAppId = effectiveEnv === 'dev' ? devAppId : prodAppId;
 
   const client = new JetPackAppClient<JetPackOpcodeMap>();
   const unsubscribers: Array<() => void> = [];
@@ -120,13 +137,15 @@ export async function connectStudioClient(
   if (options.onWorkerStarted) {
     unsubscribers.push(client.onWorkerStarted(options.onWorkerStarted));
   }
-  if (options.onLanguageChanged) {
-    unsubscribers.push(client.onLanguageChanged(options.onLanguageChanged));
+  const langAwareClient = client as unknown as {
+    onLanguageChanged?: (cb: (language: string) => void) => () => void;
+  };
+  if (options.onLanguageChanged && typeof langAwareClient.onLanguageChanged === 'function') {
+    unsubscribers.push(langAwareClient.onLanguageChanged(options.onLanguageChanged));
   }
 
-  const controlBar: JetPackControlBarOptions = {
+  const baseControlBar: JetPackControlBarOptions = {
     appName: 'AI Photo Studio',
-    language: options.language,
     ...(endpoint.host !== '127.0.0.1'
       ? {
           controlCenterUrl: `http://${endpoint.host}:${endpoint.daemonPort}/${
@@ -140,12 +159,34 @@ export async function connectStudioClient(
     stopConfirmTitle: options.stopConfirmTitle,
     stopConfirmMessage: options.stopConfirmMessage,
     onBeforeStop: options.onBeforeStop,
-    onLaunch: options.onLaunch,
+    onRelaunch: options.onLaunch,
     onAfterStop: options.onAfterStop,
     onStopError: options.onStopError,
   };
+  const controlBar = {
+    ...baseControlBar,
+    ...(options.language ? { language: options.language } : {}),
+    ...(options.onLaunch ? { onLaunch: options.onLaunch } : {}),
+  } as JetPackControlBarOptions;
 
-  await client.connectAndEnsureApp({
+  const baseConnectOptions: ConnectAndEnsureAppOptions = {
+    appId: resolvedAppId,
+    daemonPort: endpoint.daemonPort,
+    wsUrl: endpoint.wsUrl,
+    posterUrl: resolvePosterUrl(),
+    downloadUrl: JETPACK_DOWNLOAD_URL,
+    controlBar,
+    onPairingUri: options.onPairingUri,
+    onProgress: options.onProgress,
+    onDaemonReconnect: options.onDaemonReconnect
+      ? async (reconnected) => {
+          await options.onDaemonReconnect?.(reconnected as JetPackAppClient<JetPackOpcodeMap>);
+        }
+      : undefined,
+  };
+
+  const connectOptions = {
+    ...baseConnectOptions,
     env,
     environments: {
       dev: {
@@ -159,17 +200,9 @@ export async function connectStudioClient(
         wsUrl: endpoint.wsUrl,
       },
     },
-    posterUrl: resolvePosterUrl(),
-    downloadUrl: JETPACK_DOWNLOAD_URL,
-    controlBar,
-    onPairingUri: options.onPairingUri,
-    onProgress: options.onProgress,
-    onDaemonReconnect: options.onDaemonReconnect
-      ? async (reconnected) => {
-          await options.onDaemonReconnect?.(reconnected as JetPackAppClient<JetPackOpcodeMap>);
-        }
-      : undefined,
-  });
+  } as ConnectAndEnsureAppOptions;
+
+  await client.connectAndEnsureApp(connectOptions);
 
   return {
     client,

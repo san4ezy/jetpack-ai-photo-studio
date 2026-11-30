@@ -41,7 +41,7 @@ import {
   type ColorCorrectionKey,
   type PresetId,
 } from './color-engine';
-import { connectStudioClient } from './wire';
+import { connectStudioClient, getClientLanguage } from './wire';
 
 function escapeHtml(raw: string): string {
   return raw
@@ -398,9 +398,14 @@ function bootstrapStudioApp(): void {
   const syncAppLanguage = (lang?: string | null): void => {
     const nextLocale = applyLanguage(lang);
     applyStaticTranslations();
-    const controlBar = appClient?.getControlBar();
+    const controlBar = appClient?.getControlBar() as
+      | (NonNullable<ReturnType<NonNullable<typeof appClient>['getControlBar']>> & {
+          setLanguage?: (language: string) => void;
+        })
+      | null
+      | undefined;
     if (controlBar) {
-      controlBar.setLanguage(nextLocale);
+      controlBar.setLanguage?.(nextLocale);
       controlBar.updateOptions({
         appName: t('app.controlBarName'),
         stopConfirmTitle: t('app.stopConfirmTitle'),
@@ -3436,7 +3441,7 @@ function bootstrapStudioApp(): void {
         },
         onDaemonReconnect: async (reconnectedClient) => {
           appClient = reconnectedClient;
-          syncAppLanguage(reconnectedClient.getLanguage());
+          syncAppLanguage(getClientLanguage(reconnectedClient));
           connectionStatusNote = null;
           controller.setClient(reconnectedClient);
           controller.setWorkerRunning(true);
@@ -3449,7 +3454,7 @@ function bootstrapStudioApp(): void {
 
       appClient = client;
       cleanupClientEvents = cleanup;
-      syncAppLanguage(client.getLanguage());
+      syncAppLanguage(getClientLanguage(client));
       connectionStatusNote = null;
       controller.setClient(appClient);
       await controller.refreshFiles();

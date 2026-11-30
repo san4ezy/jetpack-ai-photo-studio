@@ -2007,7 +2007,7 @@ test('resolveOptionalAppIdOverride and StudioController.setWorkerRunning track w
 test('StudioController i18n translator hook formats Ukrainian notifications and createI18n switches en/uk cleanly', async () => {
   const { readFileSync } = await import('node:fs');
   const { resolve } = await import('node:path');
-  const { createI18n, resolveLanguage } = await import('@jetpack-desktop/client');
+  const { createI18n, resolveLanguage } = await import('/tmp/ai-photo-studio-test/i18n-core.js');
 
   const en = JSON.parse(readFileSync(resolve('locales/en.json'), 'utf8'));
   const uk = JSON.parse(readFileSync(resolve('locales/uk.json'), 'utf8'));

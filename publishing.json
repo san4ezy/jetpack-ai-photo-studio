@@ -1,7 +1,7 @@
 {
   "app_id": "dev.codingbro.ai-photo-studio",
   "name": "JetPack: AI Photo Studio",
-  "description": "Autonomous local AI Photo Studio: upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline.",
+  "description": "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, AI object removal, background removal, portrait blur, color correction, format conversion, and non-destructive batch pipeline.",
   "category": "Media",
   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9z\"/></svg>",
   "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.2.0",
@@ -27,6 +27,11 @@
   "requires_volumes": false,
   "coming_soon": false,
   "install_size_bytes": 1337461,
+  "platform_install_sizes": {
+    "darwin/arm64": 1337461,
+    "linux/amd64": 1337461,
+    "windows/amd64": 1337461
+  },
   "install_size_approximate": true,
   "models": [
     {
