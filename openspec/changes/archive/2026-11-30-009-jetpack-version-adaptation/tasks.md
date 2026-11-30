@@ -20,7 +20,7 @@
 
 ## 4. Frontend Connection Lifecycle, Install Gate & Unified Launch/Stop
 
-- [x] 4.1 Update `src/wire.ts` (`connectStudioClient`) and `src/codec.ts` to configure `connectAndEnsureApp` with `env` (`VITE_JETPACK_ENV` / `'auto'`), `environments: { dev, prod }`, `posterUrl`, `downloadUrl` (`https://jetpack.run`), `onDaemonReconnect`, `controlBar` (`appName`, `warnOnUnsavedWork`, `onBeforeStop`, `onLaunch`, `onAfterStop`), and `onWorkerStopped` subscription; verify `npm run typecheck` passes.
+- [x] 4.1 Update `src/wire.ts` (`connectStudioClient`) and `src/codec.ts` to configure `connectAndEnsureApp` with `env` (`VITE_JETPACK_ENV` / `'auto'`), `environments: { dev, prod }`, `posterUrl`, `downloadUrl` (`https://github.com/jetpack-desktop/releases/releases/latest`), `onDaemonReconnect`, `controlBar` (`appName`, `warnOnUnsavedWork`, `onBeforeStop`, `onLaunch`, `onAfterStop`), and `onWorkerStopped` subscription; verify `npm run typecheck` passes.
 - [x] 4.2 Remove redundant `#connection-banner` markup, styles, and handlers from `index.html`, `src/styles.css`, and `src/main.ts`, and handle `DAEMON_NOT_RUNNING`, `APP_IS_RUNNING`, and `onWorkerStopped` cleanly in `StudioController` and footer/toast UI state; verify with `npm run typecheck` and `npm test`.
 - [x] 4.3 Verify any external links opened via `ui.open_url` (if present) and `downloadUrl`/`posterUrl` use valid `https://` or safe relative paths and preserve `?lang=<code>` propagation where applicable.
 

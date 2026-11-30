@@ -35,7 +35,7 @@ Currently, AI Photo Studio exhibits several drifts against the latest JetPack pl
 
 ### 2. Frontend Connection Lifecycle & Removal of `#connection-banner`
 - **Decision**:
-  - In `src/wire.ts`, resolve `VITE_JETPACK_ENV` (`'dev' | 'prod' | 'auto'`) and `VITE_JETPACK_DAEMON_PORT` (default `9470`), and call `client.connectAndEnsureApp({ env, environments: { dev: { appId: devAppId, daemonPort }, prod: { appId: prodAppId, daemonPort } }, posterUrl: './poster.webp', downloadUrl: 'https://jetpack.run', onDaemonReconnect, controlBar: { appName: 'AI Photo Studio', warnOnUnsavedWork, onBeforeStop, onLaunch, onAfterStop }, ... })`.
+  - In `src/wire.ts`, resolve `VITE_JETPACK_ENV` (`'dev' | 'prod' | 'auto'`) and `VITE_JETPACK_DAEMON_PORT` (default `9470`), and call `client.connectAndEnsureApp({ env, environments: { dev: { appId: devAppId, daemonPort }, prod: { appId: prodAppId, daemonPort } }, posterUrl: './poster.webp', downloadUrl: 'https://github.com/jetpack-desktop/releases/releases/latest', onDaemonReconnect, controlBar: { appName: 'AI Photo Studio', warnOnUnsavedWork, onBeforeStop, onLaunch, onAfterStop }, ... })`.
   - Allow query parameter `?app_id=` override in `resolveStudioAppId` only when explicitly present; otherwise rely on `environments` selection (`dev` vs `prod`).
   - Subscribe to `client.onWorkerStopped(...)` so unexpected stops or idle timeouts clear `controller.setClient(null)` and show a localized toast/status message cleanly.
   - Wire `onLaunch` (replacing deprecated `onRelaunch`) to reconnect/rebind `controller.setClient(client)` and call `controller.refreshFiles()`.

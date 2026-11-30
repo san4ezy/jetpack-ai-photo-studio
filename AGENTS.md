@@ -15,7 +15,7 @@ Read this file before editing any code in this repository.
        },
      });
      ```
-   - Provide `posterUrl` and `downloadUrl` (`https://jetpack.run`) plus `controlBar` (`warnOnUnsavedWork`, `onBeforeStop`, `onLaunch`, `onAfterStop`, `onStopError`) so the SDK `JetPackControlBar` (unified context-aware `Launch` / `Stop` button and blocking install-gate overlay when `jetpack-daemon` is unreachable) manages the full lifecycle. Do NOT use deprecated `onRelaunch` / `triggerRelaunch`.
+   - Provide `posterUrl` and `downloadUrl` (`https://github.com/jetpack-desktop/releases/releases/latest`) plus `controlBar` (`warnOnUnsavedWork`, `onBeforeStop`, `onLaunch`, `onAfterStop`, `onStopError`) so the SDK `JetPackControlBar` (unified context-aware `Launch` / `Stop` button and blocking install-gate overlay when `jetpack-daemon` is unreachable) manages the full lifecycle. Do NOT use deprecated `onRelaunch` / `triggerRelaunch`.
    - NEVER open raw `WebSocket` connections directly to Python workers or bypass `jetpack://pair` Out-of-Band pairing. `jetpack-daemon` (`127.0.0.1:9470`) is the sole authenticated gatekeeper.
 
 2. **DevEnv (`app.dev.toml`) vs ProdEnv (`app.toml`) Separation**:

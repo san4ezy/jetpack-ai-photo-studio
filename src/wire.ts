@@ -15,7 +15,7 @@ import {
 
 export * from './codec';
 
-export const JETPACK_DOWNLOAD_URL = 'https://jetpack.run';
+export const JETPACK_DOWNLOAD_URL = 'https://github.com/jetpack-desktop/releases/releases/latest';
 
 export type JetPackEnvironmentMode = 'dev' | 'prod' | 'auto';
 
