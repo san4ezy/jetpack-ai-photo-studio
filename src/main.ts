@@ -41,7 +41,7 @@ import {
   type ColorCorrectionKey,
   type PresetId,
 } from './color-engine';
-import { connectStudioClient, getClientLanguage } from './wire';
+import { connectStudioClient, formatClientErrorDiagnostics, getClientLanguage } from './wire';
 
 function escapeHtml(raw: string): string {
   return raw
@@ -309,8 +309,28 @@ function bootstrapStudioApp(): void {
   const btnRestoreAll = document.getElementById('btn-restore-all') as HTMLButtonElement;
   const btnDownloadAll = document.getElementById('btn-download-all') as HTMLButtonElement;
 
-  // Global suppression of native browser / webview context menu
+  const isInsideJetPackTerminal = (ev: Event): boolean => {
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+    for (const node of path) {
+      if (node instanceof Element) {
+        if (
+          node.id === 'jetpack-log-terminal-host' ||
+          node.hasAttribute('data-jetpack-log-terminal')
+        ) {
+          return true;
+        }
+      }
+    }
+    const target = ev.target;
+    return (
+      target instanceof Element &&
+      Boolean(target.closest('#jetpack-log-terminal-host, [data-jetpack-log-terminal]'))
+    );
+  };
+
+  // Global suppression of native browser / webview context menu (preserving SDK log terminal)
   document.addEventListener('contextmenu', (ev) => {
+    if (isInsideJetPackTerminal(ev)) return;
     ev.preventDefault();
   });
 
@@ -3329,6 +3349,7 @@ function bootstrapStudioApp(): void {
   });
 
   document.addEventListener('keydown', (ev) => {
+    if (isInsideJetPackTerminal(ev)) return;
     if (ev.key === 'Escape') {
       closeFileInfoPopover();
       closeVersionPopup();
@@ -3459,21 +3480,35 @@ function bootstrapStudioApp(): void {
       controller.setClient(appClient);
       await controller.refreshFiles();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const diag = formatClientErrorDiagnostics(err);
       if (isClientErrorCode(err, 'DAEMON_NOT_RUNNING')) {
+        console.warn('[AI Photo Studio] JetPack daemon unreachable:', diag.summary, {
+          code: diag.code,
+          causes: diag.causes,
+          error: err,
+        });
         connectionStatusNote = { kind: 'i18n', key: 'status.daemonNotRunning' };
         render();
         return;
       }
+      console.error('[AI Photo Studio] Failed to connect to JetPack:', diag.summary, {
+        code: diag.code,
+        causes: diag.causes,
+        error: err,
+      });
       if (isClientErrorCode(err, 'APP_IS_RUNNING')) {
         connectionStatusNote = { kind: 'i18n', key: 'status.alreadyRunning' };
         render();
         showToast(t('status.alreadyRunning'), true);
         return;
       }
-      connectionStatusNote = { kind: 'i18n', key: 'status.connectFailed', params: { error: msg } };
+      connectionStatusNote = {
+        kind: 'i18n',
+        key: 'status.connectFailed',
+        params: { error: diag.summary || diag.message },
+      };
       render();
-      showToast(msg, true);
+      showToast(diag.summary || diag.message, true);
     }
   };
 

@@ -5,7 +5,7 @@
   "category": "Media",
   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9z\"/></svg>",
   "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.2.0",
-  "manifest_sha256": "sha256:9314558ff548c1c095cd7666e8b4ea833f7e410484cc9db0e53a5bc3752b9e33",
+  "manifest_sha256": "sha256:d306cba95f83f449454d4e20f1ff06165964c5a481306098496fb12bd01bc305",
   "min_vram_mb": 0,
   "supported_platforms": [
     "darwin/arm64",
@@ -26,11 +26,11 @@
   "min_ram_gb": 2.0,
   "requires_volumes": false,
   "coming_soon": false,
-  "install_size_bytes": 1337461,
+  "install_size_bytes": 1357893,
   "platform_install_sizes": {
-    "darwin/arm64": 1337461,
-    "linux/amd64": 1337461,
-    "windows/amd64": 1337461
+    "darwin/arm64": 1357893,
+    "linux/amd64": 1357893,
+    "windows/amd64": 1357893
   },
   "install_size_approximate": true,
   "models": [
