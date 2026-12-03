@@ -16,18 +16,21 @@ Autonomous local AI Photo Studio built for the **JetPack** platform, combining a
 
 ## Updating Dependencies, Rebuilding & Local Verification
 
-1. Update Python and npm SDK packages (`jetpack-sdk` from PyPI, `@jetpack-desktop/client` from npm):
+1. Install or update Python and npm SDK packages (`jetpack-sdk` from PyPI, `@jetpack-desktop/client` from npm):
    ```bash
-   uv sync --upgrade-package jetpack-sdk
-   npm install @jetpack-desktop/client@latest
+   npm run sdk:install
+   # Later, to pull the latest published SDKs:
+   npm run sdk:update
    ```
 
-2. Regenerate TypeScript opcode declarations (`JetPackOpcodeMap`):
+2. Regenerate TypeScript opcode declarations (`JetPackOpcodeMap`) and check types & translations:
    ```bash
    npm run codegen
+   npm run typecheck
+   npm run i18n:check
    ```
 
-3. Build the frontend bundle into `ui/` (served by `jetpack-daemon` at `/apps/dev.codingbro.ai-photo-studio/`):
+3. Build the frontend bundle into `ui/` (used by Vercel and JetPack OCI packaging):
    ```bash
    npm run build
    ```
@@ -38,19 +41,27 @@ Autonomous local AI Photo Studio built for the **JetPack** platform, combining a
    npm test
    ```
 
-5. Validate manifest & install/refresh locally into a running `jetpack-daemon`:
+5. Validate DevEnv & ProdEnv manifests and install locally into a running `jetpack-daemon`:
    ```bash
-   jetpack validate app.toml
+   npm run env:check
+   npm run validate
+   npm run validate:prod
    # Stop the active worker first via JetPack Control Bar or Control Center if running, then:
-   jetpack-daemon --install-local-app .
+   npm run install:local
    ```
-   If `jetpack-sdk` version changed in `app.toml` for an already-installed `0.1.0` app, clear only the cached app `.venv` before relaunching so `jetpack-daemon` provisions the updated wheel cleanly (model caches stay intact):
-   ```bash
-   rm -rf ~/Library/Application\ Support/JetPack/apps/dev.codingbro.ai-photo-studio/0.1.0/.venv
-   ```
-   Then launch/open `http://127.0.0.1:9470/apps/dev.codingbro.ai-photo-studio/` with a hard reload (`Cmd+Shift+R`).
 
-6. Package into an OCI Image Layout bundle:
+6. Package the production OCI Image Layout bundle (`app.dev.toml` and `.env*` are excluded automatically):
    ```bash
-   jetpack package --out ./dist/oci-bundle .
+   npm run package
    ```
+
+## Testing Environments: `localhost` (DevEnv) vs Vercel `launch_url` (ProdEnv)
+
+`src/wire.ts` (`connectStudioClient`) selects the target JetPack app ID and environment from Vite's `VITE_JETPACK_ENV` / `VITE_JETPACK_APP_ID` configuration (with URL overrides for `/apps/<appId>/` and `?app_id=`):
+
+| Workflow | Command / URL | Resolved `env` | Target `appId` | Notes |
+| --- | --- | --- | --- | --- |
+| **Local Dev Server** | `npm run dev` (`http://127.0.0.1:5174`) | `'dev'` (`.env.development`) | `com.dev.ai-photo-studio` | Pairs with `npm run install:local` (`app.dev.toml`) so local changes never collide with published `SignedAppCatalog` signatures (`APP_SPOOFING_DETECTED`). |
+| **Daemon-Hosted UI** | `http://127.0.0.1:9470/apps/com.dev.ai-photo-studio/` (or `/apps/dev.codingbro.ai-photo-studio/`) | Path-derived | Matches `/apps/<appId>/` | Serves the built `ui/` bundle directly from `jetpack-daemon`. Rebuild with `npm run build` and re-run `npm run install:local` after UI edits. |
+| **Catalog Production (`launch_url`)** | `https://jetpack-ai-photo-studio.vercel.app` | `'prod'` (`.env.production`) | `dev.codingbro.ai-photo-studio` | Matches `app.toml` and `publishing.json` (`launch_url`); pulls and launches the signed OCI bundle from `SignedAppCatalog`. |
+| **Local Production Preview** | `npm run preview` | `'prod'` (`.env.production`) | `dev.codingbro.ai-photo-studio` | Vite preview sets `PROD=true` and loads `.env.production`, targeting the published ProdEnv app ID unless `?app_id=com.dev.ai-photo-studio` is passed. |

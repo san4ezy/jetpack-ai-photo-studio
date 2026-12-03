@@ -131,3 +131,168 @@ export function resolveStudioAppId(
   return fallbackAppId;
 }
 
+export type JetPackEnvironmentMode = 'dev' | 'prod' | 'auto';
+
+export interface EnvironmentPlanInput {
+  viteJetPackEnv?: string | null;
+  viteDev?: boolean;
+  viteProd?: boolean;
+  configuredEnvAppId?: string | null;
+  urlAppId?: string | null;
+}
+
+export interface EnvironmentPlan {
+  env: JetPackEnvironmentMode;
+  effectiveEnv: 'dev' | 'prod';
+  devAppId: string;
+  prodAppId: string;
+  resolvedAppId: string;
+}
+
+export function resolveConfiguredEnvMode(rawEnv?: string | null): JetPackEnvironmentMode {
+  const raw = String(rawEnv ?? '').trim().toLowerCase();
+  if (raw === 'dev' || raw === 'development') return 'dev';
+  if (raw === 'prod' || raw === 'production') return 'prod';
+  return 'auto';
+}
+
+export function resolveEffectiveEnvMode(
+  mode: JetPackEnvironmentMode,
+  viteDev?: boolean,
+  viteProd?: boolean
+): 'dev' | 'prod' {
+  if (mode === 'dev' || mode === 'prod') return mode;
+  if (viteDev === true && viteProd !== true) {
+    return 'dev';
+  }
+  return 'prod';
+}
+
+export function resolveEnvironmentPlan(input: EnvironmentPlanInput): EnvironmentPlan {
+  const env = resolveConfiguredEnvMode(input.viteJetPackEnv);
+  const effectiveEnv = resolveEffectiveEnvMode(env, input.viteDev, input.viteProd);
+  const urlAppId = typeof input.urlAppId === 'string' && input.urlAppId.trim() ? input.urlAppId.trim() : null;
+  const configuredEnvAppId = String(input.configuredEnvAppId ?? '').trim();
+
+  const devAppId =
+    urlAppId ??
+    (env === 'dev' && configuredEnvAppId ? configuredEnvAppId : DEV_STUDIO_APP_ID);
+  const prodAppId =
+    urlAppId ??
+    (env === 'prod' && configuredEnvAppId ? configuredEnvAppId : STUDIO_APP_ID);
+  const resolvedAppId = effectiveEnv === 'dev' ? devAppId : prodAppId;
+
+  return {
+    env,
+    effectiveEnv,
+    devAppId,
+    prodAppId,
+    resolvedAppId,
+  };
+}
+
+export interface ClientErrorDiagnosticCause {
+  name?: string;
+  code?: string;
+  message: string;
+}
+
+export interface ClientErrorDiagnostics {
+  code: string | null;
+  message: string;
+  downloadUrl: string | null;
+  causes: ClientErrorDiagnosticCause[];
+  summary: string;
+}
+
+function readErrorCode(err: unknown): string | null {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const raw = (err as { code?: unknown }).code;
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
+
+function readDownloadUrl(err: unknown): string | null {
+  if (typeof err === 'object' && err !== null && 'downloadUrl' in err) {
+    const raw = (err as { downloadUrl?: unknown }).downloadUrl;
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
+
+export function formatClientErrorDiagnostics(err: unknown): ClientErrorDiagnostics {
+  const code = readErrorCode(err);
+  const downloadUrl = readDownloadUrl(err);
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message?: unknown }).message ?? '')
+        : String(err ?? 'Unknown error');
+
+  const causes: ClientErrorDiagnosticCause[] = [];
+  const seen = new Set<unknown>();
+  if (typeof err === 'object' && err !== null) {
+    seen.add(err);
+  }
+  let current: unknown =
+    typeof err === 'object' && err !== null && 'cause' in err
+      ? (err as { cause?: unknown }).cause
+      : undefined;
+
+  while (current !== undefined && current !== null && causes.length < 8) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break;
+      seen.add(current);
+    }
+    const causeCode = readErrorCode(current);
+    const causeName =
+      current instanceof Error
+        ? current.name
+        : typeof current === 'object' && current !== null && 'name' in current
+          ? String((current as { name?: unknown }).name ?? '') || undefined
+          : undefined;
+    const causeMessage =
+      current instanceof Error
+        ? current.message
+        : typeof current === 'object' && current !== null && 'message' in current
+          ? String((current as { message?: unknown }).message ?? '')
+          : String(current);
+
+    causes.push({
+      ...(causeName ? { name: causeName } : {}),
+      ...(causeCode ? { code: causeCode } : {}),
+      message: causeMessage,
+    });
+
+    current =
+      typeof current === 'object' && current !== null && 'cause' in current
+        ? (current as { cause?: unknown }).cause
+        : undefined;
+  }
+
+  const head = code ? `[${code}] ${message}` : message;
+  const causeText =
+    causes.length > 0
+      ? causes
+          .map((c) => {
+            const prefixParts = [c.name, c.code ? `[${c.code}]` : null].filter(Boolean);
+            return prefixParts.length > 0 ? `${prefixParts.join(' ')}: ${c.message}` : c.message;
+          })
+          .join(' -> ')
+      : '';
+  const summary = causeText ? `${head} | cause: ${causeText}` : head;
+
+  return {
+    code,
+    message,
+    downloadUrl,
+    causes,
+    summary,
+  };
+}

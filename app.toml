@@ -78,8 +78,7 @@ filesystem_scopes = []
 network_allowlist = [
   "preset:huggingface",
   "github.com:443",
-  "objects.githubusercontent.com:443",
-  "release-assets.githubusercontent.com:443",
+  "*.githubusercontent.com:443",
 ]
 
 [execution]

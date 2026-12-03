@@ -56,6 +56,13 @@ textarea {
   user-select: text;
 }
 
+#jetpack-log-terminal-host,
+#jetpack-log-terminal-host * {
+  -webkit-user-select: text;
+  user-select: text;
+  pointer-events: auto;
+}
+
 body::before {
   content: "";
   position: fixed;

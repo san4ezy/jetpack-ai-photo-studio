@@ -23,7 +23,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from pipeline import ALL_STUDIO_TOOLS, CANONICAL_FORMAT_ORDER, PipelineError, StudioPipeline  # noqa: E402
+from pipeline import (  # noqa: E402
+    ALL_STUDIO_TOOLS,
+    CANONICAL_FORMAT_ORDER,
+    PipelineError,
+    StudioPipeline,
+    configure_model_cache,
+)
 from worker import PhotoStudioWorker, decode_request_payload  # noqa: E402
 from jetpack_sdk.framing import pack_msgpack  # noqa: E402
 
@@ -1623,6 +1629,75 @@ class TestAppHomeAndLocalization(unittest.TestCase):
                 fallback_pipe.close()
                 uk_pipe.close()
                 en_pipe.close()
+
+    def test_model_cache_containment_preserves_sandbox_paths_and_overrides_strays(self) -> None:
+        env_keys = (
+            "JETPACK_MODEL_CACHE_DIR",
+            "HF_HOME",
+            "TORCH_HOME",
+            "U2NET_HOME",
+            "REMBG_HOME",
+            "NUMBA_CACHE_DIR",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+        )
+        prev_env = {k: os.environ.get(k) for k in env_keys}
+        prev_tempdir = tempfile.tempdir
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                app_home = base / "app_home"
+                cache_root = base / "model_cache"
+                outside_dir = base / "outside_blocked"
+                app_home.mkdir(parents=True, exist_ok=True)
+                cache_root.mkdir(parents=True, exist_ok=True)
+
+                daemon_u2net = cache_root / "models" / "u2net"
+                app_home_hf = app_home / "hf_cache"
+                os.environ["JETPACK_MODEL_CACHE_DIR"] = str(cache_root)
+                os.environ["U2NET_HOME"] = str(daemon_u2net)
+                os.environ["HF_HOME"] = str(app_home_hf)
+                os.environ["TORCH_HOME"] = str(outside_dir / "torch")
+                os.environ["XDG_CACHE_HOME"] = "~/.cache"
+                os.environ["XDG_DATA_HOME"] = "relative/xdg_data"
+                os.environ["TMPDIR"] = str(outside_dir / "tmp")
+                os.environ.pop("REMBG_HOME", None)
+                os.environ.pop("NUMBA_CACHE_DIR", None)
+
+                resolved = configure_model_cache(app_home)
+                self.assertEqual(resolved, cache_root)
+                self.assertEqual(Path(os.environ["U2NET_HOME"]), daemon_u2net)
+                self.assertEqual(Path(os.environ["REMBG_HOME"]), daemon_u2net)
+                self.assertEqual(Path(os.environ["HF_HOME"]), app_home_hf)
+                self.assertEqual(Path(os.environ["TORCH_HOME"]), cache_root / "torch")
+                self.assertEqual(Path(os.environ["XDG_CACHE_HOME"]), cache_root / "xdg_cache")
+                self.assertEqual(Path(os.environ["XDG_DATA_HOME"]), cache_root / "xdg_data")
+                self.assertEqual(Path(os.environ["TMPDIR"]), cache_root / "tmp")
+                self.assertEqual(Path(os.environ["TEMP"]), cache_root / "tmp")
+                self.assertEqual(Path(os.environ["TMP"]), cache_root / "tmp")
+                self.assertEqual(Path(tempfile.tempdir or ""), cache_root / "tmp")
+                self.assertTrue(daemon_u2net.is_dir())
+                self.assertTrue(app_home_hf.is_dir())
+                self.assertFalse(outside_dir.exists())
+
+                # When JETPACK_MODEL_CACHE_DIR is unset, fall back inside JETPACK_APP_HOME/.model_cache
+                os.environ.pop("JETPACK_MODEL_CACHE_DIR", None)
+                os.environ["U2NET_HOME"] = str(outside_dir / "u2net")
+                os.environ["HF_HOME"] = str(outside_dir / "hf")
+                fallback_root = configure_model_cache(app_home)
+                self.assertEqual(fallback_root, app_home / ".model_cache")
+                self.assertEqual(Path(os.environ["U2NET_HOME"]), app_home / ".model_cache" / "u2net")
+                self.assertEqual(Path(os.environ["HF_HOME"]), app_home / ".model_cache" / "huggingface")
+        finally:
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            tempfile.tempdir = prev_tempdir
 
 
 if __name__ == "__main__":

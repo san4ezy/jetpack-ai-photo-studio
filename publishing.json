@@ -28,9 +28,9 @@
   "coming_soon": false,
   "install_size_bytes": 5405900,
   "platform_install_sizes": {
-    "darwin/arm64": 1337461,
-    "linux/amd64": 1337461,
-    "windows/amd64": 1337461
+    "darwin/arm64": 1357893,
+    "linux/amd64": 1357893,
+    "windows/amd64": 1357893
   },
   "install_size_approximate": true,
   "models": [

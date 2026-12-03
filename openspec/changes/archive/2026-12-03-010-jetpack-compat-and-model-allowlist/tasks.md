@@ -1,0 +1,19 @@
+# Tasks: 010-jetpack-compat-and-model-allowlist
+
+## 1. Network Allowlist & Cross-Platform Model Cache Containment
+
+- [x] 1.1 Update `app.toml` `[permissions].network_allowlist` to `["preset:huggingface", "github.com:443", "*.githubusercontent.com:443"]` (keeping `filesystem_scopes = []`, `gpu_access = true`, `model_cache = true`, and no `"*"` wildcard) and verify `npm run env:check`, `npm run validate`, and `npm run validate:prod` pass cleanly against both `app.toml` and `app.dev.toml`
+- [x] 1.2 Harden `configure_model_cache()` in `pipeline.py` with path-containment validation (`_is_within_dir`) so `U2NET_HOME`, `REMBG_HOME`, `HF_HOME`, `TORCH_HOME`, `NUMBA_CACHE_DIR`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `TMPDIR`, `TEMP`, and `TMP` preserve daemon-provided paths already rooted inside `$JETPACK_MODEL_CACHE_DIR` or `$JETPACK_APP_HOME` while overriding any stray host/home paths into `$JETPACK_MODEL_CACHE_DIR` subdirectories; verify with new unit tests in `tests/test_pipeline.py` via `uv run python -m unittest discover -s tests -v`
+
+## 2. Dev Mode Log Terminal Compatibility & Diagnostic Error Logging
+
+- [x] 2.1 Add explicit `#jetpack-log-terminal-host, #jetpack-log-terminal-host *` CSS rules (`user-select: text`, `-webkit-user-select: text`, `pointer-events: auto`) in `src/styles.css` and verify `--jetpack-log-terminal-offset` spacing on `.studio-shell` across desktop and responsive breakpoints
+- [x] 2.2 Update `src/main.ts` so `document`'s global `contextmenu` suppression and workspace `keydown` (`Space`) handler exempt events whose `composedPath()` or target sits inside `#jetpack-log-terminal-host`, and verify `Cmd+C`/`Ctrl+C` and right-click text selection/copy remain unobstructed in Dev Mode logs while studio context-menu suppression stays active
+- [x] 2.3 Export a `formatClientErrorDiagnostics(err)` helper in `src/wire.ts` (capturing `code`, `message`, and the nested `err.cause` chain) and invoke it in `src/main.ts`'s `connectStudioClient` error handler (`console.warn` for `DAEMON_NOT_RUNNING`, `console.error` for unexpected failures) without masking `DAEMON_NOT_RUNNING` status or the SDK install-gate overlay; verify with unit tests in `tests/studio.test.mjs` and `npm test`
+- [x] 2.4 Upgrade `@jetpack-desktop/client` in `package.json` and `package-lock.json` via `npm run sdk:update` once JetPack publishes the `bugs-014` SDK release (`user-select: text` + selection-preserving ring-buffer eviction in `JetPackLogTerminal`, plus `cause` on `JetPackClientError('DAEMON_NOT_RUNNING')`), and verify `npm run typecheck` and `npm run build` pass cleanly
+
+## 3. Environment Clarity & End-to-End Verification
+
+- [x] 3.1 Add unit tests in `tests/studio.test.mjs` verifying `connectStudioClient` / environment resolution in `src/wire.ts` for DevEnv (`VITE_JETPACK_ENV=dev` -> `com.dev.ai-photo-studio` on `npm run dev` `localhost`), ProdEnv (`VITE_JETPACK_ENV=prod` / Vite `PROD` -> `dev.codingbro.ai-photo-studio` matching `publishing.json` `launch_url` `https://jetpack-ai-photo-studio.vercel.app`), and `/apps/<appId>/` overrides; verify with `npm test`
+- [x] 3.2 Update `README.md` with clear documentation comparing local `localhost` DevEnv testing (`npm run install:local` + `npm run dev` -> `com.dev.ai-photo-studio`), daemon-hosted `/apps/<appId>/` serving, `vite preview` (`.env.production` ProdEnv behavior), and the catalog-configured Vercel `launch_url` (`https://jetpack-ai-photo-studio.vercel.app` -> `dev.codingbro.ai-photo-studio`)
+- [x] 3.3 Run full repository verification (`npm run env:check && npm run validate && npm run validate:prod && npm run i18n:check && npm run codegen && npm run typecheck && npm run build && npm test && uv run python -m unittest discover -s tests -v`) and smoke-test `npm run install:local` in JetPack Dev Mode (confirming selectable Dev Mode logs, `rembg` / `RealESRGAN` / `big-lama` model downloads, and clean Vercel vs localhost environment resolution)

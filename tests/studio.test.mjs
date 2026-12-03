@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import {
   decodeEnvelope,
   DEV_STUDIO_APP_ID,
+  formatClientErrorDiagnostics,
   isSupportedImageFilename,
+  resolveConfiguredEnvMode,
+  resolveEffectiveEnvMode,
+  resolveEnvironmentPlan,
   resolveOptionalAppIdOverride,
   resolveStudioAppId,
   sliceToUint8Array,
@@ -2053,3 +2057,103 @@ test('StudioController i18n translator hook formats Ukrainian notifications and 
 
   ctrl.dispose();
 });
+
+test('formatClientErrorDiagnostics preserves code and nested err.cause chain without masking DAEMON_NOT_RUNNING', () => {
+  const rootCause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9470'), {
+    code: 'ECONNREFUSED',
+  });
+  const fetchErr = new TypeError('Failed to fetch http://127.0.0.1:9470/health', {
+    cause: rootCause,
+  });
+  const clientErr = Object.assign(
+    new Error('JetPack daemon is not running or unreachable', { cause: fetchErr }),
+    {
+      code: 'DAEMON_NOT_RUNNING',
+      downloadUrl: 'https://github.com/jetpack-desktop/releases/releases/latest',
+    }
+  );
+
+  const diag = formatClientErrorDiagnostics(clientErr);
+  assert.equal(diag.code, 'DAEMON_NOT_RUNNING');
+  assert.equal(diag.downloadUrl, 'https://github.com/jetpack-desktop/releases/releases/latest');
+  assert.equal(diag.causes.length, 2);
+  assert.equal(diag.causes[0].name, 'TypeError');
+  assert.equal(diag.causes[1].code, 'ECONNREFUSED');
+  assert.match(diag.summary, /\[DAEMON_NOT_RUNNING\]/);
+  assert.match(diag.summary, /Failed to fetch/);
+  assert.match(diag.summary, /ECONNREFUSED/);
+
+  // Circular cause reference terminates safely
+  const circular = new Error('outer');
+  circular.cause = circular;
+  const circDiag = formatClientErrorDiagnostics(circular);
+  assert.equal(circDiag.causes.length, 0);
+  assert.equal(circDiag.summary, 'outer');
+
+  // Non-Error cause string is captured cleanly
+  const strCauseErr = Object.assign(new Error('Probe timed out', { cause: 'AbortError: timeout' }), {
+    code: 'DAEMON_NOT_RUNNING',
+  });
+  const strDiag = formatClientErrorDiagnostics(strCauseErr);
+  assert.equal(strDiag.causes.length, 1);
+  assert.equal(strDiag.causes[0].message, 'AbortError: timeout');
+});
+
+test('resolveEnvironmentPlan resolves localhost DevEnv vs Vercel ProdEnv and /apps overrides cleanly', () => {
+  assert.equal(resolveConfiguredEnvMode('dev'), 'dev');
+  assert.equal(resolveConfiguredEnvMode('development'), 'dev');
+  assert.equal(resolveConfiguredEnvMode('prod'), 'prod');
+  assert.equal(resolveConfiguredEnvMode('production'), 'prod');
+  assert.equal(resolveConfiguredEnvMode(''), 'auto');
+  assert.equal(resolveEffectiveEnvMode('auto', true, false), 'dev');
+  assert.equal(resolveEffectiveEnvMode('auto', false, true), 'prod');
+
+  // Local `npm run dev` (.env.development)
+  const localDev = resolveEnvironmentPlan({
+    viteJetPackEnv: 'dev',
+    viteDev: true,
+    viteProd: false,
+    configuredEnvAppId: 'com.dev.ai-photo-studio',
+    urlAppId: null,
+  });
+  assert.equal(localDev.env, 'dev');
+  assert.equal(localDev.effectiveEnv, 'dev');
+  assert.equal(localDev.devAppId, 'com.dev.ai-photo-studio');
+  assert.equal(localDev.prodAppId, 'dev.codingbro.ai-photo-studio');
+  assert.equal(localDev.resolvedAppId, 'com.dev.ai-photo-studio');
+
+  // Production Vercel build (`https://jetpack-ai-photo-studio.vercel.app`, .env.production)
+  const vercelProd = resolveEnvironmentPlan({
+    viteJetPackEnv: 'prod',
+    viteDev: false,
+    viteProd: true,
+    configuredEnvAppId: 'dev.codingbro.ai-photo-studio',
+    urlAppId: null,
+  });
+  assert.equal(vercelProd.env, 'prod');
+  assert.equal(vercelProd.effectiveEnv, 'prod');
+  assert.equal(vercelProd.resolvedAppId, 'dev.codingbro.ai-photo-studio');
+
+  // Production build without explicit VITE_JETPACK_ENV falls back cleanly to ProdEnv
+  const autoProd = resolveEnvironmentPlan({
+    viteJetPackEnv: '',
+    viteDev: false,
+    viteProd: true,
+    configuredEnvAppId: '',
+    urlAppId: null,
+  });
+  assert.equal(autoProd.env, 'auto');
+  assert.equal(autoProd.effectiveEnv, 'prod');
+  assert.equal(autoProd.resolvedAppId, 'dev.codingbro.ai-photo-studio');
+
+  // Daemon-hosted `/apps/dev.codingbro.ai-photo-studio/` or `?app_id=` override
+  const urlOverride = resolveEnvironmentPlan({
+    viteJetPackEnv: 'dev',
+    viteDev: true,
+    viteProd: false,
+    configuredEnvAppId: 'com.dev.ai-photo-studio',
+    urlAppId: resolveOptionalAppIdOverride('/apps/dev.codingbro.ai-photo-studio/', ''),
+  });
+  assert.equal(urlOverride.resolvedAppId, 'dev.codingbro.ai-photo-studio');
+});
+
