@@ -8,16 +8,15 @@ import {
 import type { JetPackOpcodeMap } from './jetpack-env';
 
 import {
-  DEV_STUDIO_APP_ID,
+  resolveConfiguredEnvMode,
+  resolveEnvironmentPlan,
   resolveOptionalAppIdOverride,
-  STUDIO_APP_ID,
+  type JetPackEnvironmentMode,
 } from './codec';
 
 export * from './codec';
 
 export const JETPACK_DOWNLOAD_URL = 'https://github.com/jetpack-desktop/releases/releases/latest';
-
-export type JetPackEnvironmentMode = 'dev' | 'prod' | 'auto';
 
 export interface DaemonEndpointConfig {
   daemonPort: number;
@@ -37,18 +36,7 @@ function parseConfiguredDaemonPort(fallbackPort: number): number {
 }
 
 export function resolveConfiguredEnv(): JetPackEnvironmentMode {
-  const raw = String(import.meta.env?.VITE_JETPACK_ENV ?? '').trim().toLowerCase();
-  if (raw === 'dev' || raw === 'development') return 'dev';
-  if (raw === 'prod' || raw === 'production') return 'prod';
-  return 'auto';
-}
-
-function resolveEffectiveEnv(mode: JetPackEnvironmentMode): 'dev' | 'prod' {
-  if (mode === 'dev' || mode === 'prod') return mode;
-  if (import.meta.env?.DEV === true && import.meta.env?.PROD !== true) {
-    return 'dev';
-  }
-  return 'prod';
+  return resolveConfiguredEnvMode(import.meta.env?.VITE_JETPACK_ENV);
 }
 
 export function getClientLanguage(client: JetPackAppClient<JetPackOpcodeMap>): string | null {
@@ -115,18 +103,13 @@ export async function connectStudioClient(
   cleanup: () => void;
 }> {
   const endpoint = resolveDaemonEndpoint();
-  const env = resolveConfiguredEnv();
-  const effectiveEnv = resolveEffectiveEnv(env);
-  const urlAppId = resolveOptionalAppIdOverride();
-  const configuredEnvAppId = String(import.meta.env?.VITE_JETPACK_APP_ID ?? '').trim();
-
-  const devAppId =
-    urlAppId ??
-    (env === 'dev' && configuredEnvAppId ? configuredEnvAppId : DEV_STUDIO_APP_ID);
-  const prodAppId =
-    urlAppId ??
-    (env === 'prod' && configuredEnvAppId ? configuredEnvAppId : STUDIO_APP_ID);
-  const resolvedAppId = effectiveEnv === 'dev' ? devAppId : prodAppId;
+  const { env, devAppId, prodAppId, resolvedAppId } = resolveEnvironmentPlan({
+    viteJetPackEnv: import.meta.env?.VITE_JETPACK_ENV,
+    viteDev: import.meta.env?.DEV === true,
+    viteProd: import.meta.env?.PROD === true,
+    configuredEnvAppId: import.meta.env?.VITE_JETPACK_APP_ID,
+    urlAppId: resolveOptionalAppIdOverride(),
+  });
 
   const client = new JetPackAppClient<JetPackOpcodeMap>();
   const unsubscribers: Array<() => void> = [];

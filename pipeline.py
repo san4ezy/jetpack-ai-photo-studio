@@ -420,6 +420,39 @@ def resolve_working_dir(working_dir: Optional[str | Path] = None) -> Path:
     return base.resolve()
 
 
+def _is_within_dir(candidate: str | Path, allowed_roots: Iterable[Path]) -> bool:
+    raw = str(candidate).strip()
+    if not raw:
+        return False
+    try:
+        expanded = Path(raw).expanduser()
+        if not expanded.is_absolute():
+            return False
+        resolved_candidate = expanded.resolve()
+    except OSError:
+        return False
+    for root in allowed_roots:
+        try:
+            resolved_root = root.expanduser().resolve()
+            if resolved_candidate == resolved_root or resolved_candidate.is_relative_to(resolved_root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_contained_cache_dir(
+    env_var: str,
+    default_dir: Path,
+    allowed_roots: Tuple[Path, ...],
+) -> Path:
+    existing = (os.environ.get(env_var) or "").strip()
+    target = Path(existing).expanduser() if existing and _is_within_dir(existing, allowed_roots) else default_dir
+    target.mkdir(parents=True, exist_ok=True)
+    os.environ[env_var] = str(target)
+    return target
+
+
 def configure_model_cache(
     working_dir: Path,
     model_cache_dir: Optional[str | Path] = None,
@@ -430,41 +463,26 @@ def configure_model_cache(
         if model_cache_dir is not None
         else (os.environ.get("JETPACK_MODEL_CACHE_DIR") or "").strip()
     )
-    cache_root = Path(raw) if raw else (working_dir / ".model_cache")
-    hf_dir = cache_root / "huggingface"
-    torch_dir = cache_root / "torch"
-    u2net_dir = cache_root / "u2net"
+    cache_root = Path(raw).expanduser() if raw else (working_dir / ".model_cache")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    allowed_roots = (cache_root, working_dir)
+
     spandrel_dir = cache_root / "spandrel"
     lama_dir = cache_root / "lama"
-    numba_dir = cache_root / "numba"
-    xdg_cache_dir = cache_root / "xdg_cache"
-    xdg_data_dir = cache_root / "xdg_data"
-    tmp_dir = cache_root / "tmp"
-    for d in (
-        cache_root,
-        hf_dir,
-        torch_dir,
-        u2net_dir,
-        spandrel_dir,
-        lama_dir,
-        numba_dir,
-        xdg_cache_dir,
-        xdg_data_dir,
-        tmp_dir,
-    ):
-        d.mkdir(parents=True, exist_ok=True)
+    spandrel_dir.mkdir(parents=True, exist_ok=True)
+    lama_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["JETPACK_MODEL_CACHE_DIR"] = str(cache_root)
-    os.environ.setdefault("HF_HOME", str(hf_dir))
-    os.environ.setdefault("TORCH_HOME", str(torch_dir))
-    os.environ["U2NET_HOME"] = str(u2net_dir)
-    os.environ.setdefault("REMBG_HOME", str(u2net_dir))
-    os.environ["NUMBA_CACHE_DIR"] = str(numba_dir)
-    os.environ.setdefault("XDG_CACHE_HOME", str(xdg_cache_dir))
-    os.environ.setdefault("XDG_DATA_HOME", str(xdg_data_dir))
-    os.environ["TMPDIR"] = str(tmp_dir)
-    os.environ["TEMP"] = str(tmp_dir)
-    os.environ["TMP"] = str(tmp_dir)
+    _resolve_contained_cache_dir("HF_HOME", cache_root / "huggingface", allowed_roots)
+    _resolve_contained_cache_dir("TORCH_HOME", cache_root / "torch", allowed_roots)
+    u2net_target = _resolve_contained_cache_dir("U2NET_HOME", cache_root / "u2net", allowed_roots)
+    _resolve_contained_cache_dir("REMBG_HOME", u2net_target, allowed_roots)
+    _resolve_contained_cache_dir("NUMBA_CACHE_DIR", cache_root / "numba", allowed_roots)
+    _resolve_contained_cache_dir("XDG_CACHE_HOME", cache_root / "xdg_cache", allowed_roots)
+    _resolve_contained_cache_dir("XDG_DATA_HOME", cache_root / "xdg_data", allowed_roots)
+    tmp_dir = _resolve_contained_cache_dir("TMPDIR", cache_root / "tmp", allowed_roots)
+    _resolve_contained_cache_dir("TEMP", tmp_dir, allowed_roots)
+    _resolve_contained_cache_dir("TMP", tmp_dir, allowed_roots)
     tempfile.tempdir = str(tmp_dir)
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
