@@ -40,4 +40,4 @@ description: Add a typed request/response or streaming binary opcode across work
    const client = new JetPackAppClient<JetPackOpcodeMap>();
    const res = await client.request('image.resize', { quality: 90 }, imageBytes);
    ```
-   Run `npm run typecheck` (`tsc --noEmit`) to confirm compile-time opcode, metadata, and binary payload parity.
+   Run `npx tsc --noEmit` (or `npm run typecheck` in fullstack templates) to confirm compile-time opcode, metadata, and binary payload parity.

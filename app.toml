@@ -1,7 +1,7 @@
 [package]
 id = "dev.codingbro.ai-photo-studio"
 name = "JetPack: AI Photo Studio"
-version = "0.3.2"
+version = "0.4.0"
 description = "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline."
 authors = ["Oleksandr Yudkin aka san4ezy"]
 license = "MIT"
@@ -16,7 +16,7 @@ architectures = ["darwin/arm64", "linux/amd64", "windows/amd64"]
 [python_env]
 python_version = "3.12"
 requirements = [
-  "jetpack-sdk>=0.1.1",
+  "jetpack-sdk>=0.1.5",
   "pydantic",
   "msgpack",
   "pillow>=11.3",

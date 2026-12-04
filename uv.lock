@@ -48,7 +48,7 @@ dependencies = [
 requires-dist = [
     { name = "accelerate", specifier = ">=0.33" },
     { name = "diffusers", specifier = ">=0.30" },
-    { name = "jetpack-sdk", specifier = ">=0.1.1" },
+    { name = "jetpack-sdk", specifier = ">=0.1.5" },
     { name = "msgpack", specifier = ">=1.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "onnxruntime", specifier = ">=1.17" },
@@ -522,11 +522,11 @@ wheels = [
 
 [[package]]
 name = "jetpack-sdk"
-version = "0.1.2b2"
+version = "0.1.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/95/8f/9cd67fa8b7a8149a7172772328c488ec36ddbdbc3c2d7398a021d99a21dc/jetpack_sdk-0.1.2b2.tar.gz", hash = "sha256:519514598f69d782a8efe3dd183afa166cc2858108dae299b9f54778c657547a", size = 11841, upload-time = "2026-11-27T08:32:46.186Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/47/8b003674a3109a54bef85f71442b351fe3dc6db4cda61b9af91580da829a/jetpack_sdk-0.1.5.tar.gz", hash = "sha256:e9cce19d1643363f44789ffc9a93b06763ebd67cec14bcace47300ae363eb700", size = 16165, upload-time = "2026-12-04T15:08:32.884Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/5f/5cea4f2dd695c29551587065d82c9213fbdf55e1e96ba37b265ec1723fec/jetpack_sdk-0.1.2b2-py3-none-any.whl", hash = "sha256:cd8a003fecdbbe6e54a07c75f5d9fa4ca9fb99bb6f3313aa10bf65095b19e100", size = 11490, upload-time = "2026-11-27T08:32:45.356Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/7b/ff9bb57ea21b4379cb3e6ae56a887f9e01edde7371f85d97820fb97d1696/jetpack_sdk-0.1.5-py3-none-any.whl", hash = "sha256:d7668d212c7c6199219a6b6f3d16e50b752e446b745be50b8bae947704ecae7d", size = 12039, upload-time = "2026-12-04T15:08:31.895Z" },
 ]
 
 [[package]]

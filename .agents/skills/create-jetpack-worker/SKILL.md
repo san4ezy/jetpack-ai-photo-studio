@@ -8,9 +8,9 @@ description: Step-by-step workflow for configuring, validating DevEnv/ProdEnv, a
 1. **Configure `app.toml` (ProdEnv) & `app.dev.toml` (DevEnv)**:
    - `app.toml` holds the canonical production manifest (`package.id = "dev.codingbro.ai-photo-studio"`).
    - `app.dev.toml` overrides only dev differences (`package.id = "com.dev.ai-photo-studio"`, `[execution.env] JETPACK_ENV = "dev"`).
-   - Declare `[python_env]` (`python_version = "3.12"`, `requirements = ["jetpack-sdk>=0.1.1", ...]`, `isolated = true`).
+   - Declare `[python_env]` (`python_version = "3.12"`, `requirements = ["jetpack-sdk"]`, `isolated = true`).
    - Declare only required `[permissions]` (`gpu_access`, `model_cache`, `network_allowlist`, e.g. `["preset:huggingface"]` when downloading models) and user-directed `[volumes.<name>]` (`mode = "read-only" | "read-write"`).
-   - If the worker downloads AI weights lazily at runtime, disclose them in `[models.<name>]` (`name`, `size_bytes`, `approximate`, `source`, `trigger`) and set `permissions.model_cache = true` (`JETPACK_MODEL_CACHE_DIR`, `HF_HOME`, `TORCH_HOME`) so initial install size vs. lazy model size is shown accurately in Control Center & the App Store.
+   - If the worker downloads AI weights lazily at runtime, disclose them in `[models.<name>]` (`name`, `size_bytes`, `approximate`, `source`, `trigger`) and set `permissions.model_cache = true` (`JETPACK_MODEL_CACHE_DIR`, `HF_HOME`, `TORCH_HOME`) so initial install size vs. lazy model size is shown accurately in the App Store.
    - Never add unknown fields (`#[serde(deny_unknown_fields)]` rejects them in both `app.toml` and `app.dev.toml`).
 
 2. **Implement `worker.py`**:
@@ -23,14 +23,12 @@ description: Step-by-step workflow for configuring, validating DevEnv/ProdEnv, a
    ```bash
    npm run sdk:install
    npm run env:check
-   npm run validate
-   npm run install:local
    npm run dev
    ```
-   Or invoke the `validate_manifest(path=".", env="dev")` MCP tool.
+   Or invoke the `validate_manifest(path=".", env="dev")` MCP tool. Keep SDKs and project conventions current with `npm run sdk:update` (`jetpack update .`).
 
-4. **Package ProdEnv for Distribution**:
+4. **Package & Publish ProdEnv for JetPack Store**:
    ```bash
-   npm run package
+   jetpack package 0.1.0 --launch-url https://your-app.example.com
    ```
-   `app.dev.toml` and `.env*` files are automatically excluded from `./dist/oci`.
+   `app.dev.toml`, `.env*`, `publishing.json`, and `.jetpack/` are automatically excluded from `./dist/oci`. Send the generated `publishing.json` payload to JetPack maintainers for inclusion in the JetPack Store catalog.

@@ -13,7 +13,7 @@ description: Externalize JetPack app copy into locales/*.json, add languages (e.
    ```bash
    jetpack i18n init .
    ```
-   Move every hardcoded user-facing heading, button, badge, tooltip, and status string into flat key-value pairs inside `locales/en.json` (using `{name}` tokens for dynamic placeholders).
+   Move every hardcoded user-facing heading, button, badge, and status string into flat key-value pairs inside `locales/en.json` (using `{name}` tokens for dynamic placeholders).
 
 2. **Add a target language catalog (e.g., Ukrainian `uk`)**:
    ```bash
@@ -24,13 +24,12 @@ description: Externalize JetPack app copy into locales/*.json, add languages (e.
 3. **Wire `createI18n` + `resolveLanguage` + `JetPackAppClient`**:
    ```ts
    import { createI18n, JetPackAppClient, resolveLanguage } from '@jetpack-desktop/client';
-   import en from '../locales/en.json';
-   import uk from '../locales/uk.json';
+   import en from '../locales/en.json' with { type: 'json' };
+   import uk from '../locales/uk.json' with { type: 'json' };
 
    const i18n = createI18n({
      catalogs: { en, uk },
-     defaultLocale: 'en',
-     initialLocale: resolveLanguage({ supportedLocales: ['en', 'uk'], fallbackLocale: 'en' }),
+     initialLocale: resolveLanguage({ supportedLocales: ['en', 'uk'] }),
    });
 
    const client = new JetPackAppClient();
@@ -66,6 +65,7 @@ Whenever you add, rename, or remove translation keys in `locales/en.json`:
 ```bash
 npm run i18n:sync
 npm run i18n:check
+jetpack i18n check . --strict
 ```
 
-`jetpack i18n check . --strict` guarantees valid flat UTF-8 JSON, detects orphan keys, and fails on `{placeholder}` mismatches before packaging (`npm run package`). Keep runtime `locales/*.json` in your app assets (never inside `.agents/` or `.cursor/`, which are excluded from OCI bundles).
+`jetpack i18n check` guarantees valid flat UTF-8 JSON, detects orphan keys, and fails on `{placeholder}` mismatches before packaging (`npm run package`). Keep runtime `locales/*.json` in your app assets (never inside `.agents/` or `.cursor/`, which are excluded from OCI bundles).
