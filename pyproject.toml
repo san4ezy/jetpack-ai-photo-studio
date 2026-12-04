@@ -1,6 +1,6 @@
 [project]
 name = "ai-photo-studio"
-version = "0.4.1"
+version = "0.4.2"
 description = "JetPack sandboxed Python worker for AI Photo Studio"
 readme = "README.md"
 requires-python = ">=3.12"

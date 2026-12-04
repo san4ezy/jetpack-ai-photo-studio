@@ -4,8 +4,8 @@
   "description": "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline.",
   "category": "Utilities",
   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9z\"/></svg>",
-  "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.1",
-  "manifest_sha256": "sha256:e4ec0537b2cb1341f50c8f76066423eb8233259b9634a421c17dfc850b08cdf4",
+  "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.2",
+  "manifest_sha256": "sha256:666a390cda2ea6e161e1205cb97bb60935af8cb9f1c6f2b1f24c8ff2829e2436",
   "min_vram_mb": 0,
   "supported_platforms": [
     "darwin/arm64",
@@ -22,15 +22,15 @@
   ],
   "launch_url": "https://jetpack-ai-photo-studio.vercel.app",
   "poster_url": "https://jetpack-ai-photo-studio.vercel.app/poster.webp",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "min_ram_gb": 4.0,
   "requires_volumes": false,
   "coming_soon": false,
-  "install_size_bytes": 28533597,
+  "install_size_bytes": 28533760,
   "platform_install_sizes": {
-    "darwin/arm64": 28533597,
-    "linux/amd64": 28533597,
-    "windows/amd64": 28533597
+    "darwin/arm64": 28533760,
+    "linux/amd64": 28533760,
+    "windows/amd64": 28533760
   },
   "install_size_approximate": true,
   "models": [
@@ -125,148 +125,44 @@
       "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.3.2",
       "manifest_sha256": "sha256:474bf56984bca7cd71796f23204596439acb94e6de59902e338dee048d14e181",
       "published_at": "2026-12-03T00:00:00Z"
-    },{
-      "app_id": "dev.codingbro.ai-photo-studio",
-      "name": "JetPack: AI Photo Studio",
-      "description": "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline.",
-      "category": "Utilities",
-      "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9z\"/></svg>",
+    },
+    {
+      "version": "0.4.0",
+      "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.0",
+      "manifest_sha256": "sha256:2c7de708b7744fa4b2e103522f73d6afc9bbabc250f1a368a2f375552c1cfc26",
+      "published_at": "2026-12-04T18:33:01Z",
+      "install_size_bytes": 28534568,
+      "platform_install_sizes": {
+        "darwin/arm64": 28534568,
+        "linux/amd64": 28534568,
+        "windows/amd64": 28534568
+      },
+      "install_size_approximate": true
+    },
+    {
+      "version": "0.4.1",
       "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.1",
       "manifest_sha256": "sha256:e4ec0537b2cb1341f50c8f76066423eb8233259b9634a421c17dfc850b08cdf4",
-      "min_vram_mb": 0,
-      "supported_platforms": [
-        "darwin/arm64",
-        "linux/amd64",
-        "windows/amd64"
-      ],
-      "accelerators": [
-        "Metal",
-        "NvmlCuda",
-        "Cpu"
-      ],
-      "allowed_origins": [
-        "https://jetpack-ai-photo-studio.vercel.app"
-      ],
-      "launch_url": "https://jetpack-ai-photo-studio.vercel.app",
-      "poster_url": "https://jetpack-ai-photo-studio.vercel.app/poster.webp",
-      "version": "0.4.1",
-      "min_ram_gb": 4.0,
-      "requires_volumes": false,
-      "coming_soon": false,
       "install_size_bytes": 28533597,
       "platform_install_sizes": {
         "darwin/arm64": 28533597,
         "linux/amd64": 28533597,
         "windows/amd64": 28533597
       },
-      "install_size_approximate": true,
-      "models": [
-        {
-          "id": "big_lama",
-          "name": "LaMa Inpainting (big-lama)",
-          "size_bytes": 205803670,
-          "approximate": false,
-          "source": "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "dreamshaper_8_inpaint",
-          "name": "DreamShaper 8 Inpainting (Creative AI Edit & Extend)",
-          "size_bytes": 2500000000,
-          "approximate": true,
-          "source": "https://huggingface.co/Lykon/dreamshaper-8-inpainting",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "isnet_general_use",
-          "name": "ISNet General Use (rembg)",
-          "size_bytes": 178648008,
-          "approximate": true,
-          "source": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "realesrgan_x2plus",
-          "name": "RealESRGAN x2plus",
-          "size_bytes": 67061725,
-          "approximate": false,
-          "source": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "realesrgan_x4plus",
-          "name": "RealESRGAN x4plus",
-          "size_bytes": 67040989,
-          "approximate": false,
-          "source": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "sd_15",
-          "name": "Stable Diffusion v1.5 (Balanced Image Generation)",
-          "size_bytes": 2500000000,
-          "approximate": true,
-          "source": "https://huggingface.co/sd-legacy/stable-diffusion-v1-5",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "sd_15_inpaint",
-          "name": "Stable Diffusion v1.5 Inpainting (AI Edit & Extend)",
-          "size_bytes": 2500000000,
-          "approximate": true,
-          "source": "https://huggingface.co/sd-legacy/stable-diffusion-inpainting",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "sd_turbo",
-          "name": "SD-Turbo (Fast Image Generation)",
-          "size_bytes": 2150000000,
-          "approximate": true,
-          "source": "https://huggingface.co/stabilityai/sd-turbo",
-          "trigger": "on_feature"
-        },
-        {
-          "id": "skindiff_enhance_1x",
-          "name": "1x ITF SkinDiffDetail Lite",
-          "size_bytes": 20099337,
-          "approximate": false,
-          "source": "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/1x-ITF-SkinDiffDetail-Lite-v1.pth",
-          "trigger": "on_feature"
-        }
-      ],
-      "versions": [
-        {
-          "version": "0.2.0",
-          "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.2.0",
-          "manifest_sha256": "sha256:d306cba95f83f449454d4e20f1ff06165964c5a481306098496fb12bd01bc305",
-          "published_at": "2026-12-01T00:00:00Z"
-        },
-        {
-          "version": "0.3.1",
-          "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.3.1",
-          "manifest_sha256": "sha256:b7cee837eff878ff1f4df87090228a6dec2c0eef85c33b6c14a410a95c175f44",
-          "published_at": "2026-12-03T00:00:00Z"
-        },
-        {
-          "version": "0.3.2",
-          "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.3.2",
-          "manifest_sha256": "sha256:474bf56984bca7cd71796f23204596439acb94e6de59902e338dee048d14e181",
-          "published_at": "2026-12-03T00:00:00Z"
-        },
-        {
-          "version": "0.4.1",
-          "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.1",
-          "manifest_sha256": "sha256:e4ec0537b2cb1341f50c8f76066423eb8233259b9634a421c17dfc850b08cdf4",
-          "published_at": "2026-12-04T18:48:42Z",
-          "install_size_bytes": 28533597,
-          "platform_install_sizes": {
-            "darwin/arm64": 28533597,
-            "linux/amd64": 28533597,
-            "windows/amd64": 28533597
-          },
-          "install_size_approximate": true
-        }
-      ]
+      "install_size_approximate": true
+    },
+    {
+      "version": "0.4.2",
+      "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.2",
+      "manifest_sha256": "sha256:666a390cda2ea6e161e1205cb97bb60935af8cb9f1c6f2b1f24c8ff2829e2436",
+      "published_at": "2026-12-04T18:58:51Z",
+      "install_size_bytes": 28533760,
+      "platform_install_sizes": {
+        "darwin/arm64": 28533760,
+        "linux/amd64": 28533760,
+        "windows/amd64": 28533760
+      },
+      "install_size_approximate": true
     }
   ]
 }
