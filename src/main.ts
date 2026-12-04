@@ -25,6 +25,7 @@ import {
   GEN_MIN_DIM,
   GENERATE_MODELS,
   INPAINT_GEN_MODELS,
+  isMaskAwareTool,
   resolveViewfinderImageState,
   StudioController,
   type CropAspectPresetId,
@@ -253,11 +254,138 @@ function renderExtendDirIcon(dir: ExtendDirection): string {
   return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[dir]}</svg>`;
 }
 
+const SVG_CHEVRON_LEFT = `
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline points="15 18 9 12 15 6" />
+  </svg>
+`;
+
+const SVG_CHEVRON_RIGHT = `
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline points="9 18 15 12 9 6" />
+  </svg>
+`;
+
+interface HorizontalScrollEntry {
+  shell: HTMLElement;
+  prevBtn: HTMLButtonElement;
+  nextBtn: HTMLButtonElement;
+  update: () => void;
+}
+
+const horizontalScrollRegistry = new WeakMap<HTMLElement, HorizontalScrollEntry>();
+
+function updateHorizontalScrollButtonLabels(): void {
+  const leftAria = t('toolbar.scrollLeftAria');
+  const leftTitle = t('toolbar.scrollLeftTitle');
+  const rightAria = t('toolbar.scrollRightAria');
+  const rightTitle = t('toolbar.scrollRightTitle');
+  document.querySelectorAll<HTMLButtonElement>('.hscroll-btn-prev').forEach((btn) => {
+    btn.setAttribute('aria-label', leftAria);
+    btn.setAttribute('title', leftTitle);
+  });
+  document.querySelectorAll<HTMLButtonElement>('.hscroll-btn-next').forEach((btn) => {
+    btn.setAttribute('aria-label', rightAria);
+    btn.setAttribute('title', rightTitle);
+  });
+}
+
+function attachHorizontalScrollShell(
+  trackEl: HTMLElement | null,
+  options: { block?: boolean } = {}
+): (() => void) | null {
+  if (!trackEl || !trackEl.parentNode) return null;
+  const existing = horizontalScrollRegistry.get(trackEl);
+  if (existing) {
+    existing.update();
+    return existing.update;
+  }
+
+  const shell = document.createElement('div');
+  shell.className = options.block ? 'hscroll-shell hscroll-block' : 'hscroll-shell';
+
+  const prevBtn = document.createElement('button');
+  prevBtn.type = 'button';
+  prevBtn.className = 'hscroll-btn hscroll-btn-prev';
+  prevBtn.innerHTML = SVG_CHEVRON_LEFT;
+  prevBtn.setAttribute('aria-label', t('toolbar.scrollLeftAria'));
+  prevBtn.setAttribute('title', t('toolbar.scrollLeftTitle'));
+
+  const viewport = document.createElement('div');
+  viewport.className = 'hscroll-viewport';
+
+  const nextBtn = document.createElement('button');
+  nextBtn.type = 'button';
+  nextBtn.className = 'hscroll-btn hscroll-btn-next';
+  nextBtn.innerHTML = SVG_CHEVRON_RIGHT;
+  nextBtn.setAttribute('aria-label', t('toolbar.scrollRightAria'));
+  nextBtn.setAttribute('title', t('toolbar.scrollRightTitle'));
+
+  trackEl.parentNode.insertBefore(shell, trackEl);
+  viewport.appendChild(trackEl);
+  shell.appendChild(prevBtn);
+  shell.appendChild(viewport);
+  shell.appendChild(nextBtn);
+
+  const update = (): void => {
+    const maxScroll = Math.max(0, trackEl.scrollWidth - trackEl.clientWidth);
+    const overflows = maxScroll > 1;
+    const canLeft = overflows && trackEl.scrollLeft > 1;
+    const canRight = overflows && trackEl.scrollLeft < maxScroll - 1;
+    shell.classList.toggle('is-overflowing', overflows);
+    shell.classList.toggle('can-scroll-left', canLeft);
+    shell.classList.toggle('can-scroll-right', canRight);
+    prevBtn.disabled = !canLeft;
+    nextBtn.disabled = !canRight;
+  };
+
+  trackEl.addEventListener(
+    'wheel',
+    (ev) => {
+      if (ev.ctrlKey || ev.metaKey) return;
+      if (trackEl.scrollWidth <= trackEl.clientWidth + 1) return;
+      if (Math.abs(ev.deltaX) >= Math.abs(ev.deltaY)) return;
+      if (Math.abs(ev.deltaY) < 0.5) return;
+      trackEl.scrollLeft += ev.deltaY;
+      ev.preventDefault();
+      update();
+    },
+    { passive: false }
+  );
+
+  const scrollStep = (dir: -1 | 1): void => {
+    const step = Math.max(120, Math.round((trackEl.clientWidth || 240) * 0.6));
+    if (typeof trackEl.scrollBy === 'function') {
+      trackEl.scrollBy({ left: dir * step, behavior: 'smooth' });
+    } else {
+      trackEl.scrollLeft += dir * step;
+    }
+    window.setTimeout(update, 180);
+  };
+
+  prevBtn.addEventListener('click', () => scrollStep(-1));
+  nextBtn.addEventListener('click', () => scrollStep(1));
+  trackEl.addEventListener('scroll', update);
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => update());
+    ro.observe(shell);
+    ro.observe(trackEl);
+  } else {
+    window.addEventListener('resize', update);
+  }
+
+  horizontalScrollRegistry.set(trackEl, { shell, prevBtn, nextBtn, update });
+  requestAnimationFrame(update);
+  return update;
+}
+
 function bootstrapStudioApp(): void {
   applyLanguage();
 
   const toastContainer = document.getElementById('toast-container')!;
   const btnOpenFolder = document.getElementById('btn-open-folder') as HTMLButtonElement;
+  const btnScrollActive = document.getElementById('btn-scroll-active') as HTMLButtonElement;
   const btnViewList = document.getElementById('btn-view-list') as HTMLButtonElement;
   const btnViewGrid = document.getElementById('btn-view-grid') as HTMLButtonElement;
   const btnSelectCycle = document.getElementById('btn-select-cycle') as HTMLButtonElement;
@@ -267,11 +395,14 @@ function bootstrapStudioApp(): void {
   const fileInputFolder = document.getElementById('file-input-folder') as HTMLInputElement;
   const dropzoneArea = document.getElementById('dropzone-area')!;
   const fileListEl = document.getElementById('file-list')!;
+  const projectPreloader = document.getElementById('project-preloader') as HTMLElement;
+  const projectPreloaderLabel = document.getElementById('project-preloader-label') as HTMLElement;
   const emptyDropHint = document.getElementById('empty-drop-hint')!;
   const workspaceSummary = document.getElementById('workspace-summary')!;
   const versionPopup = document.getElementById('version-popup')!;
   const fileInfoPopover = document.getElementById('file-info-popover')!;
 
+  const secondaryTabsEl = document.querySelector<HTMLElement>('.secondary-tabs');
   const secondaryTabButtons = document.querySelectorAll<HTMLButtonElement>('[data-secondary-tab]');
   const secondaryTabPanels = document.querySelectorAll<HTMLElement>('[data-secondary-panel]');
   const tabBadgeFileType = document.getElementById('tab-badge-file-type')!;
@@ -285,18 +416,16 @@ function bootstrapStudioApp(): void {
   const btnApplyFormat = document.getElementById('btn-apply-format') as HTMLButtonElement;
   const selectLoupePrev = document.getElementById('select-loupe-prev') as HTMLSelectElement;
   const selectLoupeNext = document.getElementById('select-loupe-next') as HTMLSelectElement;
-  const btnLoupeToggle = document.getElementById('btn-loupe-toggle') as HTMLButtonElement;
-  const loupeMagLabel = document.getElementById('loupe-mag-label')!;
   const loupeMagGroup = document.getElementById('loupe-mag-group')!;
-  const btnMaskToggle = document.getElementById('btn-mask-toggle') as HTMLButtonElement;
+  const btnMaskHide = document.getElementById('btn-mask-hide') as HTMLButtonElement;
+  const btnMaskHideLabel = btnMaskHide.querySelector('span');
   const btnMaskClear = document.getElementById('btn-mask-clear') as HTMLButtonElement;
   const inputMaskSize = document.getElementById('input-mask-size') as HTMLInputElement;
   const maskSizeVal = document.getElementById('mask-size-val')!;
   const maskShapeGroup = document.getElementById('mask-shape-group')!;
   const maskLockedNote = document.getElementById('mask-locked-note') as HTMLElement;
-  const btnProcess = document.getElementById('btn-process') as HTMLButtonElement;
+  const maskHiddenNote = document.getElementById('mask-hidden-note') as HTMLElement;
   const btnProcessAll = document.getElementById('btn-process-all') as HTMLButtonElement;
-  const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
 
   const previewStage = document.getElementById('preview-stage')!;
   const canvasViewport = document.getElementById('canvas-viewport')!;
@@ -326,9 +455,31 @@ function bootstrapStudioApp(): void {
   const progressPercent = document.getElementById('progress-percent')!;
   const progressBar = document.getElementById('progress-bar')!;
   const progressSub = document.getElementById('progress-sub')!;
+  const btnProgressCancel = document.getElementById('btn-progress-cancel') as HTMLButtonElement;
   const statusLine = document.getElementById('status-line')!;
   const btnRestoreAll = document.getElementById('btn-restore-all') as HTMLButtonElement;
   const btnDownloadAll = document.getElementById('btn-download-all') as HTMLButtonElement;
+
+  const updateSecondaryTabsScroll = attachHorizontalScrollShell(secondaryTabsEl, { block: true });
+  const updateToolTabsScroll = attachHorizontalScrollShell(toolButtons, { block: true });
+  const updateFileTypeScroll = attachHorizontalScrollShell(fileTypeGroup);
+  const refreshHorizontalScrollShells = (): void => {
+    updateSecondaryTabsScroll?.();
+    updateToolTabsScroll?.();
+    updateFileTypeScroll?.();
+    const presetsCatalog = toolOptionsEl.querySelector<HTMLElement>('.presets-catalog');
+    if (presetsCatalog) {
+      attachHorizontalScrollShell(presetsCatalog, { block: true });
+    }
+    const resizeRow = toolOptionsEl.querySelector<HTMLElement>('.resize-options-row');
+    if (resizeRow) {
+      attachHorizontalScrollShell(resizeRow, { block: true });
+    }
+    const extendDirs = toolOptionsEl.querySelector<HTMLElement>('.extend-directions-group');
+    if (extendDirs) {
+      attachHorizontalScrollShell(extendDirs);
+    }
+  };
 
   const isInsideJetPackTerminal = (ev: Event): boolean => {
     const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
@@ -376,6 +527,34 @@ function bootstrapStudioApp(): void {
   let openVersionFilename: string | null = null;
   let lastRenderedVersionPopupFilename: string | null = null;
   let lastToolOptionsKey = '';
+  let toolInfoHideTimer: number | null = null;
+
+  const clearToolInfoTimer = (): void => {
+    if (toolInfoHideTimer !== null) {
+      window.clearTimeout(toolInfoHideTimer);
+      toolInfoHideTimer = null;
+    }
+  };
+
+  const hideToolInfoTooltip = (): void => {
+    clearToolInfoTimer();
+    document.getElementById('tool-info-wrap')?.classList.remove('is-open');
+    document.getElementById('btn-tool-info')?.setAttribute('aria-expanded', 'false');
+  };
+
+  const showToolInfoTooltipTemporarily = (): void => {
+    const infoWrap = document.getElementById('tool-info-wrap');
+    const infoIcon = document.getElementById('btn-tool-info');
+    if (!infoWrap || !infoIcon) return;
+    clearToolInfoTimer();
+    infoWrap.classList.add('is-open');
+    infoIcon.setAttribute('aria-expanded', 'true');
+    toolInfoHideTimer = window.setTimeout(() => {
+      toolInfoHideTimer = null;
+      document.getElementById('tool-info-wrap')?.classList.remove('is-open');
+      document.getElementById('btn-tool-info')?.setAttribute('aria-expanded', 'false');
+    }, 3000);
+  };
   let lastCanvasRenderKey = '';
   let lastRenderedFilename: string | null = null;
   let currentNaturalWidth = 0;
@@ -427,6 +606,7 @@ function bootstrapStudioApp(): void {
         el.setAttribute('alt', tDynamic(key));
       }
     });
+    updateHorizontalScrollButtonLabels();
   };
   applyStaticTranslations();
 
@@ -692,8 +872,10 @@ function bootstrapStudioApp(): void {
       controller.accelerator,
       controller.removeBgMode,
       controller.tool === 'presets' ? controller.selectedPresetId ?? 'none' : '',
-      controller.tool === 'magic_eraser' || controller.tool === 'watermark_remover'
-        ? `${maskGuidance.status}:${maskGuidance.enabled}:${maskGuidance.hasContent}:${active?.filename ?? ''}`
+      controller.tool === 'magic_eraser' ||
+      controller.tool === 'watermark_remover' ||
+      controller.tool === 'ai_edit'
+        ? `${maskGuidance.status}:${maskGuidance.hidden}:${maskGuidance.hasContent}:${active?.filename ?? ''}`
         : '',
       controller.tool === 'crop' || controller.tool === 'resize'
         ? `${srcHint}:${active?.active_version_id ?? ''}`
@@ -701,6 +883,159 @@ function bootstrapStudioApp(): void {
     ].join('|');
 
     const formatSignedVal = (val: number): string => (val > 0 ? `+${val}` : String(val));
+
+    const resolveApplyTooltip = (): string => {
+      if (unsupported) {
+        return t('tooltip.processUnsupported', {
+          format: unsupported.activeFormat.toUpperCase(),
+        });
+      }
+      if (controller.tool === 'generate_image') {
+        if (!controller.generatePrompt.trim()) {
+          return t('tooltip.processGeneratePrompt');
+        }
+        if (controller.getParsedGenerateDimensions() === null) {
+          return t('tooltip.processGenerateDims', { min: GEN_MIN_DIM, max: GEN_MAX_DIM });
+        }
+        return t('toolOptions.applyActionTitle');
+      }
+      if (maskGuidance.status === 'required_missing') {
+        return controller.tool === 'ai_edit'
+          ? t('tooltip.processAiEditMask')
+          : t('tooltip.processMask');
+      }
+      if (controller.tool === 'ai_edit' && !controller.aiEditPrompt.trim()) {
+        return t('tooltip.processAiEditPrompt');
+      }
+      if (controller.tool === 'image_extend' && controller.getParsedExtendPx() === null) {
+        return t('tooltip.processExtendSize', { min: EXTEND_MIN_PX, max: EXTEND_MAX_PX });
+      }
+      if (controller.tool === 'color_correction' && !controller.hasColorAdjustments()) {
+        return t('tooltip.processColor');
+      }
+      if (controller.tool === 'presets' && !controller.selectedPresetId) {
+        return t('tooltip.processPreset');
+      }
+      return t('toolOptions.applyActionTitle');
+    };
+
+    const resolveToolInfoText = (): string => {
+      if (unsupported) {
+        return t('toolOptions.infoUnsupported', {
+          format: unsupported.activeFormat.toUpperCase(),
+        });
+      }
+      switch (controller.tool) {
+        case 'upscale':
+          return t('toolOptions.infoUpscale', {
+            accel: controller.accelerator.toUpperCase(),
+          });
+        case 'enhance':
+          return t('toolOptions.enhanceBadge');
+        case 'remove_bg':
+          return controller.removeBgMode === 'color'
+            ? t('toolOptions.infoRemoveBgColor')
+            : t('toolOptions.infoRemoveBgTransparent');
+        case 'blur_bg':
+          return t('toolOptions.infoBlurBg');
+        case 'crop':
+          return t('toolOptions.infoCrop');
+        case 'resize':
+          return t('toolOptions.infoResize');
+        case 'magic_eraser':
+          if (maskGuidance.status === 'active') {
+            return t('toolOptions.magicHint');
+          }
+          if (maskGuidance.hidden && maskGuidance.hasContent) {
+            return t('toolOptions.maskHiddenHint');
+          }
+          return t('toolOptions.magicEmptyMask');
+        case 'watermark_remover':
+          if (maskGuidance.status === 'active') {
+            return t('toolOptions.watermarkZoneHint');
+          }
+          if (maskGuidance.hidden && maskGuidance.hasContent) {
+            return t('toolOptions.infoWatermarkHidden');
+          }
+          return t('toolOptions.watermarkAutoHint');
+        case 'color_correction':
+          return t('toolOptions.colorSubtitle');
+        case 'presets':
+          return t('toolOptions.presetsEmptyMeta');
+        case 'generate_image':
+          return t('toolOptions.infoGenerate');
+        case 'ai_edit':
+          if (maskGuidance.status === 'active') {
+            return t('toolOptions.aiEditHint');
+          }
+          if (maskGuidance.hidden && maskGuidance.hasContent) {
+            return t('toolOptions.maskHiddenHint');
+          }
+          return t('toolOptions.aiEditEmptyMask');
+        case 'image_extend':
+          return t('toolOptions.extendAutoMaskHint');
+      }
+    };
+
+    const syncToolFooter = (): void => {
+      const infoText = resolveToolInfoText();
+      const infoBtn = document.getElementById('btn-tool-info') as HTMLElement | null;
+      const infoTooltip = document.getElementById('tool-info-tooltip');
+      if (infoBtn) {
+        infoBtn.setAttribute('aria-label', `${t('toolOptions.infoButtonAria')}: ${infoText}`);
+        infoBtn.dataset.tooltip = infoText;
+      }
+      if (infoTooltip) {
+        infoTooltip.textContent = infoText;
+      }
+
+      const badge = document.getElementById('tool-mask-applied-badge');
+      if (badge) {
+        badge.hidden = !controller.willToolApplyMask();
+        badge.textContent = t('toolOptions.maskAppliedBadge');
+        badge.setAttribute('title', t('toolOptions.maskAppliedTitle'));
+      }
+
+      const btnMaskAction = document.getElementById(
+        'btn-tool-mask-action'
+      ) as HTMLButtonElement | null;
+      if (btnMaskAction) {
+        const showMaskBtn = !unsupported && isMaskAwareTool(controller.tool);
+        btnMaskAction.hidden = !showMaskBtn;
+        if (showMaskBtn) {
+          const isHiddenWithContent = Boolean(maskGuidance.hidden && maskGuidance.hasContent);
+          if (maskGuidance.status === 'active') {
+            btnMaskAction.textContent = t('toolOptions.configureMask');
+            btnMaskAction.classList.remove('btn-accent-soft');
+            btnMaskAction.classList.add('btn-ghost');
+          } else {
+            btnMaskAction.textContent = isHiddenWithContent
+              ? t('toolOptions.unhideMask')
+              : t('toolOptions.openMask');
+            const emphasize = maskGuidance.status === 'required_missing';
+            btnMaskAction.classList.toggle('btn-accent-soft', emphasize);
+            btnMaskAction.classList.toggle('btn-ghost', !emphasize);
+          }
+          btnMaskAction.disabled = !controller.activeFile || controller.isBusy;
+        }
+      }
+
+      const btnReset = document.getElementById('btn-tool-reset') as HTMLButtonElement | null;
+      if (btnReset) {
+        const canReset = controller.canResetActiveTool();
+        btnReset.disabled = !canReset;
+        btnReset.textContent = t('toolOptions.reset');
+        btnReset.title = canReset
+          ? t('toolOptions.resetActionTitle')
+          : t('toolOptions.resetDisabledTitle');
+      }
+      const btnApply = document.getElementById('btn-tool-apply') as HTMLButtonElement | null;
+      if (btnApply) {
+        btnApply.disabled = !controller.canApplyActiveTool;
+        btnApply.textContent = t('toolOptions.apply');
+        btnApply.title = resolveApplyTooltip();
+      }
+    };
 
     const syncGenerateControls = (): void => {
       const dims = controller.getParsedGenerateDimensions();
@@ -744,38 +1079,9 @@ function bootstrapStudioApp(): void {
         }
         promptInput.disabled = controller.isBusy;
       }
-      const runBtn = document.getElementById('btn-gen-run') as HTMLButtonElement | null;
-      if (runBtn) {
-        runBtn.disabled = !controller.canGenerateImage;
-      }
     };
 
     const syncAiEditControls = (): void => {
-      const guidance = controller.getToolMaskGuidanceInfo('ai_edit');
-      const banner = document.getElementById('ai-edit-mask-banner');
-      const bannerText = document.getElementById('ai-edit-mask-text');
-      const bannerBtn = document.getElementById('btn-ai-edit-mask-action') as HTMLButtonElement | null;
-      if (banner && bannerText && bannerBtn) {
-        const missing = guidance.status === 'required_missing';
-        banner.classList.toggle('is-warning', missing);
-        banner.classList.toggle('is-ready', !missing);
-        if (missing) {
-          bannerText.innerHTML = !guidance.enabled
-            ? t('toolOptions.aiEditNeedMaskHtml')
-            : escapeHtml(t('toolOptions.aiEditEmptyMask'));
-          bannerBtn.textContent = guidance.enabled
-            ? t('toolOptions.openMask')
-            : t('toolOptions.enableMask');
-          bannerBtn.classList.add('btn-accent-soft');
-          bannerBtn.classList.remove('btn-ghost');
-        } else {
-          bannerText.textContent = t('toolOptions.aiEditHint');
-          bannerBtn.textContent = t('toolOptions.configureMask');
-          bannerBtn.classList.remove('btn-accent-soft');
-          bannerBtn.classList.add('btn-ghost');
-        }
-        bannerBtn.disabled = !controller.activeFile || controller.isBusy;
-      }
       const modelSelect = document.getElementById('select-ai-edit-model') as HTMLSelectElement | null;
       if (
         modelSelect &&
@@ -795,10 +1101,6 @@ function bootstrapStudioApp(): void {
           promptInput.value = controller.aiEditPrompt;
         }
         promptInput.disabled = controller.isBusy;
-      }
-      const applyBtn = document.getElementById('btn-ai-edit-apply') as HTMLButtonElement | null;
-      if (applyBtn) {
-        applyBtn.disabled = !controller.canApplyAiEdit;
       }
     };
 
@@ -849,14 +1151,9 @@ function bootstrapStudioApp(): void {
         }
         promptInput.disabled = controller.isBusy;
       }
-      const applyBtn = document.getElementById('btn-extend-apply') as HTMLButtonElement | null;
-      if (applyBtn) {
-        applyBtn.disabled = !controller.canApplyImageExtend;
-      }
     };
 
     const syncColorCorrectionControls = (): void => {
-      const hasAny = controller.hasColorAdjustments();
       COLOR_SLIDER_DEFS.forEach((def) => {
         const val = controller.colorAdjustments[def.key];
         const slider = toolOptionsEl.querySelector<HTMLInputElement>(
@@ -874,14 +1171,6 @@ function bootstrapStudioApp(): void {
         }
         card?.classList.toggle('is-modified', Math.abs(val) > 1e-6);
       });
-      const btnReset = document.getElementById('btn-color-reset') as HTMLButtonElement | null;
-      const btnApply = document.getElementById('btn-color-apply') as HTMLButtonElement | null;
-      if (btnReset) {
-        btnReset.disabled = !hasAny || controller.isBusy;
-      }
-      if (btnApply) {
-        btnApply.disabled = !controller.canApplyColorCorrection;
-      }
     };
 
     const syncPresetControls = (): void => {
@@ -937,8 +1226,6 @@ function bootstrapStudioApp(): void {
       }
 
       const btnPreview = document.getElementById('btn-preset-preview') as HTMLButtonElement | null;
-      const btnReset = document.getElementById('btn-preset-reset') as HTMLButtonElement | null;
-      const btnApply = document.getElementById('btn-preset-apply') as HTMLButtonElement | null;
       if (btnPreview) {
         btnPreview.disabled = !controller.selectedPresetId || controller.isBusy;
         btnPreview.classList.toggle('active', Boolean(controller.selectedPresetId && controller.presetPreviewActive));
@@ -946,12 +1233,6 @@ function bootstrapStudioApp(): void {
           'aria-pressed',
           controller.selectedPresetId && controller.presetPreviewActive ? 'true' : 'false'
         );
-      }
-      if (btnReset) {
-        btnReset.disabled = !controller.selectedPresetId || controller.isBusy;
-      }
-      if (btnApply) {
-        btnApply.disabled = !controller.canApplyPreset;
       }
     };
 
@@ -1005,6 +1286,98 @@ function bootstrapStudioApp(): void {
       });
     };
 
+    const mountToolFooter = (): void => {
+      clearToolInfoTimer();
+      toolOptionsEl.insertAdjacentHTML(
+        'beforeend',
+        `
+          <div class="tool-panel-footer">
+            <div class="tool-panel-footer-left">
+              <div id="tool-info-wrap" class="tool-info-wrap">
+                <span
+                  id="btn-tool-info"
+                  class="tool-info-icon"
+                  role="button"
+                  tabindex="0"
+                  aria-describedby="tool-info-tooltip"
+                  aria-expanded="false"
+                  aria-label="${escapeHtml(t('toolOptions.infoButtonAria'))}"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="1.8" />
+                    <path d="M12 11v5.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+                    <circle cx="12" cy="7.5" r="1.25" fill="currentColor" />
+                  </svg>
+                </span>
+                <div id="tool-info-tooltip" class="tool-info-tooltip" role="tooltip"></div>
+              </div>
+              <span id="tool-mask-applied-badge" class="tool-mask-applied-badge" hidden title="${escapeHtml(t('toolOptions.maskAppliedTitle'))}">${escapeHtml(t('toolOptions.maskAppliedBadge'))}</span>
+              <button id="btn-tool-mask-action" type="button" class="btn btn-ghost btn-tool-mask-action" hidden></button>
+            </div>
+            <div class="tool-panel-footer-actions">
+              <button id="btn-tool-reset" type="button" class="btn btn-ghost btn-tool-footer" disabled>${escapeHtml(t('toolOptions.reset'))}</button>
+              <button id="btn-tool-apply" type="button" class="btn btn-apply-green btn-tool-footer" disabled>${escapeHtml(t('toolOptions.apply'))}</button>
+            </div>
+          </div>
+        `
+      );
+
+      const infoWrap = document.getElementById('tool-info-wrap');
+      const infoIcon = document.getElementById('btn-tool-info');
+      const toggleInfoTooltip = (): void => {
+        if (infoWrap?.classList.contains('is-open')) {
+          hideToolInfoTooltip();
+        } else {
+          showToolInfoTooltipTemporarily();
+        }
+      };
+      infoIcon?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleInfoTooltip();
+      });
+      infoIcon?.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          toggleInfoTooltip();
+        } else if (ev.key === 'Escape') {
+          hideToolInfoTooltip();
+        }
+      });
+      infoIcon?.addEventListener('blur', () => {
+        hideToolInfoTooltip();
+      });
+
+      document.getElementById('btn-tool-mask-action')?.addEventListener('click', () => {
+        if (controller.activeFile) {
+          controller.setMaskHidden(false);
+        }
+        controller.setSecondaryTab('mask');
+      });
+
+      document.getElementById('btn-tool-reset')?.addEventListener('click', async () => {
+        try {
+          await controller.resetActiveTool();
+          if (openVersionFilename) {
+            void controller.loadVersionThumbnails(openVersionFilename, true);
+          }
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+
+      document.getElementById('btn-tool-apply')?.addEventListener('click', async () => {
+        try {
+          await controller.applyActiveTool();
+          if (openVersionFilename) {
+            void controller.loadVersionThumbnails(openVersionFilename, true);
+          }
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+    };
+
     if (nextKey === lastToolOptionsKey && toolOptionsEl.childElementCount > 0) {
       if (!unsupported) {
         if (controller.tool === 'crop') {
@@ -1023,222 +1396,20 @@ function bootstrapStudioApp(): void {
           syncImageExtendControls();
         }
       }
+      syncToolFooter();
+      refreshHorizontalScrollShells();
       return;
     }
     lastToolOptionsKey = nextKey;
 
-    if (unsupported) {
-      const supportedChips =
-        unsupported.supportedFormats.length > 0
-          ? unsupported.supportedFormats
-              .map((fmt) => `<span class="tool-format-chip">.${escapeHtml(fmt.toUpperCase())}</span>`)
-              .join('')
-          : `<span class="muted-meta">${escapeHtml(t('toolOptions.noFormatsAvailable'))}</span>`;
-      toolOptionsEl.innerHTML = `
-        <div class="tool-format-warning" role="alert">
-          <svg class="tool-format-warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-            <line x1="12" y1="9" x2="12" y2="13" />
-            <line x1="12" y1="17" x2="12.01" y2="17" />
-          </svg>
-          <div class="tool-format-warning-body">
-            <div class="tool-format-warning-text">
-              ${t('toolOptions.unsupportedWarningHtml', {
-                format: escapeHtml(unsupported.activeFormat.toUpperCase()),
-              })}
-            </div>
-            <div class="tool-format-warning-formats">
-              <span class="tool-format-warning-label">${escapeHtml(t('toolOptions.supportedFormatsLabel'))}</span>
-              ${supportedChips}
-            </div>
-          </div>
-        </div>
-      `;
-      return;
-    }
-
-    if (controller.tool === 'upscale') {
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('toolOptions.upscaleScale'))}</span>
-        <div class="option-row">
-          <div class="segmented">
-            <button type="button" class="seg-btn ${controller.upscaleScale === 2 ? 'active' : ''}" data-scale="2">2x</button>
-            <button type="button" class="seg-btn ${controller.upscaleScale === 4 ? 'active' : ''}" data-scale="4">4x</button>
-          </div>
-          <span class="muted-meta">Real-ESRGAN (${escapeHtml(controller.accelerator.toUpperCase())})</span>
-        </div>
-      `;
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-scale]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          controller.upscaleScale = Number(btn.dataset.scale) === 4 ? 4 : 2;
-          render();
-        });
-      });
-      return;
-    }
-
-    if (controller.tool === 'enhance') {
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('toolOptions.enhanceLabel'))}</span>
-        <div class="option-row">
-          <span class="badge badge-subtle">${escapeHtml(t('toolOptions.enhanceBadge'))}</span>
-        </div>
-      `;
-      return;
-    }
-
-    if (controller.tool === 'remove_bg') {
-      const showPicker = controller.removeBgMode === 'color';
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('toolOptions.backgroundLabel'))}</span>
-        <div class="option-row">
-          <div class="segmented">
-            <button type="button" class="seg-btn ${controller.removeBgMode === 'transparent' ? 'active' : ''}" data-bg-mode="transparent">${escapeHtml(t('toolOptions.bgTransparent'))}</button>
-            <button type="button" class="seg-btn ${controller.removeBgMode === 'color' ? 'active' : ''}" data-bg-mode="color">${escapeHtml(t('toolOptions.bgColor'))}</button>
-          </div>
-          ${
-            showPicker
-              ? `<label class="color-picker-wrap">
-                   <input id="input-bg-color" type="color" value="${escapeHtml(controller.removeBgColor)}" aria-label="${escapeHtml(t('toolOptions.bgColorAria'))}" />
-                   <span class="muted-meta">${escapeHtml(controller.removeBgColor)}</span>
-                 </label>`
-              : `<span class="muted-meta">${escapeHtml(t('toolOptions.bgAutoPng'))}</span>`
-          }
-        </div>
-      `;
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-bg-mode]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          controller.removeBgMode = btn.dataset.bgMode === 'color' ? 'color' : 'transparent';
-          render();
-        });
-      });
-      const colorInput = document.getElementById('input-bg-color') as HTMLInputElement | null;
-      colorInput?.addEventListener('input', () => {
-        controller.removeBgColor = colorInput.value;
-        const label = colorInput.parentElement?.querySelector('.muted-meta');
-        if (label) label.textContent = colorInput.value;
-      });
-      return;
-    }
-
-    if (controller.tool === 'blur_bg') {
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('toolOptions.blurLevel'))}</span>
-        <div class="option-row">
-          <input id="input-blur-level" type="range" min="1" max="100" value="${controller.blurLevel}" />
-          <span id="blur-level-val" class="badge badge-subtle">${controller.blurLevel}</span>
-        </div>
-      `;
-      const slider = document.getElementById('input-blur-level') as HTMLInputElement;
-      const valEl = document.getElementById('blur-level-val')!;
-      slider.addEventListener('input', () => {
-        controller.blurLevel = Number(slider.value);
-        valEl.textContent = slider.value;
-      });
-      return;
-    }
-
-    if (controller.tool === 'crop') {
-      const keepActive = controller.cropMode === 'keep_aspect';
-      const customActive = controller.cropMode === 'custom';
-      const presetButtonsHtml = CROP_ASPECT_PRESETS.map((preset) => {
-        const isAct = controller.cropMode === preset.id;
-        const desc = tDynamic(`crop.preset.${preset.id}`, undefined, preset.description);
-        return `
-          <button
-            type="button"
-            class="btn btn-ghost btn-preset ${isAct ? 'active' : ''}"
-            data-crop-mode="${escapeHtml(preset.id)}"
-            title="${escapeHtml(desc)}"
-            aria-label="${escapeHtml(desc)}"
-            aria-pressed="${isAct ? 'true' : 'false'}"
-          >
-            ${renderResizePresetIcon(preset.id)}
-            <span>${escapeHtml(preset.label)}</span>
-          </button>
-        `;
-      }).join('');
-
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('toolOptions.cropLabel', { hint: srcHint }))}</span>
-        <div class="option-row resize-options-row">
-          <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.cropModesAria'))}">
-            <button
-              type="button"
-              class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
-              data-crop-mode="keep_aspect"
-              title="${escapeHtml(t('toolOptions.cropKeepAspectTitle'))}"
-              aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
-              aria-pressed="${keepActive ? 'true' : 'false'}"
-            >
-              ${SVG_KEEP_ASPECT}
-              <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
-            </button>
-            ${presetButtonsHtml}
-            <button
-              type="button"
-              class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
-              data-crop-mode="custom"
-              title="${escapeHtml(t('toolOptions.cropCustomTitle'))}"
-              aria-label="${escapeHtml(t('toolOptions.custom'))}"
-              aria-pressed="${customActive ? 'true' : 'false'}"
-            >
-              ${SVG_CUSTOM_CROP}
-              <span>${escapeHtml(t('toolOptions.custom'))}</span>
-            </button>
-          </div>
-          <div class="resize-dims-group">
-            <input id="input-crop-w" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.width}"` : ''} placeholder="W" value="${escapeHtml(controller.cropWidth)}" aria-label="${escapeHtml(t('toolOptions.cropWidthAria'))}" />
-            <span class="muted-meta">×</span>
-            <input id="input-crop-h" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.height}"` : ''} placeholder="H" value="${escapeHtml(controller.cropHeight)}" aria-label="${escapeHtml(t('toolOptions.cropHeightAria'))}" />
-          </div>
-        </div>
-      `;
-
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-crop-mode]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const nextMode = btn.dataset.cropMode as CropMode | undefined;
-          if (nextMode) {
-            controller.setCropMode(nextMode);
-          }
-        });
-      });
-
-      const wInput = document.getElementById('input-crop-w') as HTMLInputElement;
-      const hInput = document.getElementById('input-crop-h') as HTMLInputElement;
-      wInput.addEventListener('input', () => {
-        controller.setCropWidthInput(wInput.value);
-      });
-      hInput.addEventListener('input', () => {
-        controller.setCropHeightInput(hInput.value);
-      });
-      wInput.addEventListener('blur', () => {
-        controller.normalizeCropInputs();
-        wInput.value = controller.cropWidth;
-        hInput.value = controller.cropHeight;
-      });
-      hInput.addEventListener('blur', () => {
-        controller.normalizeCropInputs();
-        wInput.value = controller.cropWidth;
-        hInput.value = controller.cropHeight;
-      });
-      return;
-    }
-
-    if (controller.tool === 'magic_eraser') {
-      const bindQuickMaskBtn = () => {
-        document.getElementById('btn-quick-open-mask')?.addEventListener('click', () => {
-          controller.setSecondaryTab('mask');
-          if (controller.activeFile && !controller.isMaskEnabled()) {
-            controller.setMaskEnabled(true);
-          }
-        });
-      };
-
-      if (maskGuidance.status === 'required_missing') {
-        const hintMsg = !maskGuidance.enabled
-          ? t('toolOptions.magicNeedMaskHtml')
-          : escapeHtml(t('toolOptions.magicEmptyMask'));
+    const renderToolSpecificOptions = (): void => {
+      if (unsupported) {
+        const supportedChips =
+          unsupported.supportedFormats.length > 0
+            ? unsupported.supportedFormats
+                .map((fmt) => `<span class="tool-format-chip">.${escapeHtml(fmt.toUpperCase())}</span>`)
+                .join('')
+            : `<span class="muted-meta">${escapeHtml(t('toolOptions.noFormatsAvailable'))}</span>`;
         toolOptionsEl.innerHTML = `
           <div class="tool-format-warning" role="alert">
             <svg class="tool-format-warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1247,753 +1418,772 @@ function bootstrapStudioApp(): void {
               <line x1="12" y1="17" x2="12.01" y2="17" />
             </svg>
             <div class="tool-format-warning-body">
-              <div class="tool-format-warning-text">${hintMsg}</div>
-              <div class="option-row">
-                <button id="btn-quick-open-mask" type="button" class="btn btn-accent-soft btn-open-mask-tab">
-                  ${escapeHtml(maskGuidance.enabled ? t('toolOptions.openMask') : t('toolOptions.enableMask'))}
-                </button>
+              <div class="tool-format-warning-text">
+                ${t('toolOptions.unsupportedWarningHtml', {
+                  format: escapeHtml(unsupported.activeFormat.toUpperCase()),
+                })}
+              </div>
+              <div class="tool-format-warning-formats">
+                <span class="tool-format-warning-label">${escapeHtml(t('toolOptions.supportedFormatsLabel'))}</span>
+                ${supportedChips}
               </div>
             </div>
           </div>
         `;
-        bindQuickMaskBtn();
         return;
       }
 
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('tool.magic_eraser.label'))}</span>
-        <div class="option-row">
-          <span class="tool-mask-badge is-active">${escapeHtml(t('toolOptions.magicActiveBadge'))}</span>
-          <span class="muted-meta">${escapeHtml(t('toolOptions.magicHint'))}</span>
-          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">${escapeHtml(t('toolOptions.configureMask'))}</button>
-        </div>
-      `;
-      bindQuickMaskBtn();
-      return;
-    }
-
-    if (controller.tool === 'watermark_remover') {
-      const bindQuickMaskBtn = () => {
-        document.getElementById('btn-quick-open-mask')?.addEventListener('click', () => {
-          controller.setSecondaryTab('mask');
-          if (controller.activeFile && !controller.isMaskEnabled()) {
-            controller.setMaskEnabled(true);
-          }
-        });
-      };
-
-      if (maskGuidance.status === 'active') {
+      if (controller.tool === 'upscale') {
         toolOptionsEl.innerHTML = `
-          <span class="field-label">${escapeHtml(t('tool.watermark_remover.label'))}</span>
+          <span class="field-label">${escapeHtml(t('toolOptions.upscaleScale'))}</span>
           <div class="option-row">
-            <span class="tool-mask-badge is-active">${escapeHtml(t('toolOptions.watermarkZoneBadge'))}</span>
-            <span class="muted-meta">${escapeHtml(t('toolOptions.watermarkZoneHint'))}</span>
-            <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">${escapeHtml(t('toolOptions.configureMask'))}</button>
+            <div class="segmented">
+              <button type="button" class="seg-btn ${controller.upscaleScale === 2 ? 'active' : ''}" data-scale="2">2x</button>
+              <button type="button" class="seg-btn ${controller.upscaleScale === 4 ? 'active' : ''}" data-scale="4">4x</button>
+            </div>
           </div>
         `;
-        bindQuickMaskBtn();
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-scale]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            controller.upscaleScale = Number(btn.dataset.scale) === 4 ? 4 : 2;
+            render();
+          });
+        });
         return;
       }
 
-      toolOptionsEl.innerHTML = `
-        <span class="field-label">${escapeHtml(t('tool.watermark_remover.label'))}</span>
-        <div class="option-row">
-          <span class="tool-mask-badge is-auto">${escapeHtml(t('toolOptions.watermarkAutoBadge'))}</span>
-          <span class="muted-meta">${escapeHtml(t('toolOptions.watermarkAutoHint'))}</span>
-          <button id="btn-quick-open-mask" type="button" class="btn btn-ghost btn-open-mask-tab">${escapeHtml(t('toolOptions.enableMask'))}</button>
-        </div>
-      `;
-      bindQuickMaskBtn();
-      return;
-    }
-
-    if (controller.tool === 'color_correction') {
-      const hasAny = controller.hasColorAdjustments();
-      const slidersHtml = COLOR_SLIDER_DEFS.map((def) => {
-        const val = controller.colorAdjustments[def.key];
-        const modified = Math.abs(val) > 1e-6;
-        const readout = def.min < 0 ? formatSignedVal(val) : String(val);
-        const localizedLabel = tDynamic(`color.slider.${def.key}`, undefined, def.label);
-        return `
-          <label class="color-slider-card ${modified ? 'is-modified' : ''}" title="${escapeHtml(localizedLabel)}">
-            <span class="color-slider-top">
-              <span class="color-slider-label">${escapeHtml(localizedLabel)}</span>
-              <span class="color-slider-val" data-color-readout="${escapeHtml(def.key)}">${escapeHtml(readout)}</span>
-            </span>
-            <input
-              class="color-slider-input"
-              type="range"
-              min="${def.min}"
-              max="${def.max}"
-              step="${def.step}"
-              value="${val}"
-              data-color-slider="${escapeHtml(def.key)}"
-              aria-label="${escapeHtml(localizedLabel)}"
-            />
-          </label>
+      if (controller.tool === 'enhance') {
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">${escapeHtml(t('toolOptions.enhanceLabel'))}</span>
         `;
-      }).join('');
-
-      toolOptionsEl.innerHTML = `
-        <div class="color-correction-panel">
-          <div class="color-panel-header">
-            <div class="color-panel-meta">
-              <span class="field-label">${escapeHtml(t('toolOptions.colorTitle'))}</span>
-              <span class="muted-meta">${escapeHtml(t('toolOptions.colorSubtitle'))}</span>
-            </div>
-            <div class="color-panel-actions">
-              <button id="btn-color-reset" type="button" class="btn btn-ghost btn-toolbar-action" ${!hasAny || controller.isBusy ? 'disabled' : ''} title="${escapeHtml(t('toolOptions.colorResetTitle'))}">
-                ${escapeHtml(t('toolOptions.reset'))}
-              </button>
-              <button id="btn-color-apply" type="button" class="btn btn-process-primary btn-toolbar-action" ${!controller.canApplyColorCorrection ? 'disabled' : ''} title="${escapeHtml(t('toolOptions.colorApplyTitle'))}">
-                ${escapeHtml(t('toolOptions.apply'))}
-              </button>
-            </div>
-          </div>
-          <div class="color-sliders-grid">
-            ${slidersHtml}
-          </div>
-        </div>
-      `;
-
-      toolOptionsEl.querySelectorAll<HTMLInputElement>('[data-color-slider]').forEach((inputEl) => {
-        inputEl.addEventListener('input', () => {
-          const key = inputEl.dataset.colorSlider as ColorCorrectionKey | undefined;
-          if (key) {
-            controller.setColorAdjustment(key, Number(inputEl.value));
-          }
-        });
-      });
-
-      document.getElementById('btn-color-reset')?.addEventListener('click', () => {
-        controller.resetColorCorrection();
-      });
-
-      document.getElementById('btn-color-apply')?.addEventListener('click', async () => {
-        try {
-          await controller.processCurrent();
-        } catch (err: any) {
-          showToast(err?.message || String(err), true);
-        }
-      });
-      return;
-    }
-
-    if (controller.tool === 'presets') {
-      const selectedDef = getPresetDefinition(controller.selectedPresetId);
-      const getPresetName = (pid: string, fallback: string) =>
-        tDynamic(`preset.${pid}.name`, undefined, fallback);
-      const getPresetDesc = (pid: string, fallback: string) =>
-        tDynamic(`preset.${pid}.description`, undefined, fallback);
-      const chipsHtml = CURATED_PRESETS.map((preset) => {
-        const isAct = controller.selectedPresetId === preset.id;
-        const [c1, c2, c3] = preset.swatchColors;
-        const pName = getPresetName(preset.id, preset.name);
-        const pDesc = getPresetDesc(preset.id, preset.description);
-        return `
-          <button
-            type="button"
-            class="preset-chip ${isAct ? 'active' : ''}"
-            data-preset-id="${escapeHtml(preset.id)}"
-            title="${escapeHtml(pName)} — ${escapeHtml(pDesc)}"
-            aria-pressed="${isAct ? 'true' : 'false'}"
-          >
-            <span class="preset-swatch" style="background:linear-gradient(135deg, ${escapeHtml(c1)} 0%, ${escapeHtml(c2)} 55%, ${escapeHtml(c3)} 100%);"></span>
-            <span>${escapeHtml(pName)}</span>
-          </button>
-        `;
-      }).join('');
-
-      let specificOptionsHtml = `<span class="muted-meta">${escapeHtml(t('toolOptions.presetsSelectPrompt'))}</span>`;
-      if (selectedDef) {
-        const currentOpts = controller.getSelectedPresetOptions();
-        specificOptionsHtml = selectedDef.options
-          .map((opt) => {
-            const val = currentOpts[opt.key] ?? opt.defaultValue;
-            const optLabel = tDynamic(`preset.option.${opt.key}`, undefined, opt.label);
-            if (opt.kind === 'range') {
-              return `
-                <label class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
-                  <span class="field-label">${escapeHtml(optLabel)}</span>
-                  <input
-                    type="range"
-                    min="${opt.min}"
-                    max="${opt.max}"
-                    step="${opt.step}"
-                    value="${Number(val)}"
-                    data-preset-opt-range="${escapeHtml(opt.key)}"
-                    aria-label="${escapeHtml(optLabel)}"
-                  />
-                  <span class="badge badge-subtle preset-opt-val" data-preset-opt-val="${escapeHtml(opt.key)}">${escapeHtml(String(val))}</span>
-                </label>
-              `;
-            }
-            const choicesHtml = opt.choices
-              .map((ch) => {
-                const isCh = String(val) === ch.value;
-                const chLabel = tDynamic(
-                  `preset.choice.${opt.key}.${ch.value}`,
-                  undefined,
-                  ch.label
-                );
-                return `
-                  <button
-                    type="button"
-                    class="seg-btn ${isCh ? 'active' : ''}"
-                    data-preset-opt-enum="${escapeHtml(opt.key)}"
-                    data-preset-opt-val="${escapeHtml(ch.value)}"
-                    aria-pressed="${isCh ? 'true' : 'false'}"
-                  >${escapeHtml(chLabel)}</button>
-                `;
-              })
-              .join('');
-            return `
-              <div class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
-                <span class="field-label">${escapeHtml(optLabel)}</span>
-                <div class="segmented" role="group" aria-label="${escapeHtml(optLabel)}">
-                  ${choicesHtml}
-                </div>
-              </div>
-            `;
-          })
-          .join('');
+        return;
       }
 
-      const previewOn = Boolean(selectedDef && controller.presetPreviewActive);
-      const selectedSummary = selectedDef
-        ? `${escapeHtml(getPresetName(selectedDef.id, selectedDef.name))} — ${escapeHtml(
-            getPresetDesc(selectedDef.id, selectedDef.description)
-          )}`
-        : escapeHtml(t('toolOptions.presetsEmptyMeta'));
-      toolOptionsEl.innerHTML = `
-        <div class="presets-panel">
-          <div class="presets-header">
-            <div class="presets-header-meta">
-              <span class="field-label">${escapeHtml(t('toolOptions.presetsTitle'))}</span>
-              <span class="muted-meta">${selectedSummary}</span>
+      if (controller.tool === 'remove_bg') {
+        const showPicker = controller.removeBgMode === 'color';
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">${escapeHtml(t('toolOptions.backgroundLabel'))}</span>
+          <div class="option-row">
+            <div class="segmented">
+              <button type="button" class="seg-btn ${controller.removeBgMode === 'transparent' ? 'active' : ''}" data-bg-mode="transparent">${escapeHtml(t('toolOptions.bgTransparent'))}</button>
+              <button type="button" class="seg-btn ${controller.removeBgMode === 'color' ? 'active' : ''}" data-bg-mode="color">${escapeHtml(t('toolOptions.bgColor'))}</button>
             </div>
-            <div class="presets-header-actions">
-              <button
-                id="btn-preset-preview"
-                type="button"
-                class="btn btn-ghost btn-toolbar-action btn-preset-preview ${previewOn ? 'active' : ''}"
-                aria-pressed="${previewOn ? 'true' : 'false'}"
-                ${!selectedDef || controller.isBusy ? 'disabled' : ''}
-                title="${escapeHtml(t('toolOptions.presetPreviewTitle'))}"
-              >
-                ${escapeHtml(t('toolOptions.presetPreview'))}
-              </button>
-              <button
-                id="btn-preset-reset"
-                type="button"
-                class="btn btn-ghost btn-toolbar-action"
-                ${!selectedDef || controller.isBusy ? 'disabled' : ''}
-                title="${escapeHtml(t('toolOptions.presetResetTitle'))}"
-              >
-                ${escapeHtml(t('toolOptions.reset'))}
-              </button>
-              <button
-                id="btn-preset-apply"
-                type="button"
-                class="btn btn-process-primary btn-toolbar-action"
-                ${!controller.canApplyPreset ? 'disabled' : ''}
-                title="${escapeHtml(t('toolOptions.presetApplyTitle'))}"
-              >
-                ${escapeHtml(t('toolOptions.apply'))}
-              </button>
-            </div>
-          </div>
-          <div class="presets-catalog" role="listbox" aria-label="${escapeHtml(t('toolOptions.presetsCatalogAria'))}">
-            ${chipsHtml}
-          </div>
-          <div class="preset-controls-row">
             ${
-              selectedDef
-                ? `
-                  <label class="preset-slider-control">
-                    <span class="field-label">${escapeHtml(t('toolOptions.presetIntensity'))}</span>
-                    <input
-                      id="input-preset-intensity"
-                      type="range"
-                      min="0"
-                      max="100"
-                      step="1"
-                      value="${controller.presetIntensity}"
-                      aria-label="${escapeHtml(t('toolOptions.presetIntensityAria'))}"
-                    />
-                    <span id="preset-intensity-val" class="badge badge-subtle preset-opt-val">${controller.presetIntensity}%</span>
-                  </label>
-                `
+              showPicker
+                ? `<label class="color-picker-wrap">
+                     <input id="input-bg-color" type="color" value="${escapeHtml(controller.removeBgColor)}" aria-label="${escapeHtml(t('toolOptions.bgColorAria'))}" />
+                     <span class="muted-meta">${escapeHtml(controller.removeBgColor)}</span>
+                   </label>`
                 : ''
             }
-            <div id="preset-specific-options" class="preset-specific-options">
-              ${specificOptionsHtml}
-            </div>
           </div>
-        </div>
-      `;
-
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const pid = btn.dataset.presetId as PresetId | undefined;
-          if (pid) {
-            controller.selectPreset(pid);
-          }
+        `;
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-bg-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            controller.removeBgMode = btn.dataset.bgMode === 'color' ? 'color' : 'transparent';
+            render();
+          });
         });
-      });
+        const colorInput = document.getElementById('input-bg-color') as HTMLInputElement | null;
+        colorInput?.addEventListener('input', () => {
+          controller.removeBgColor = colorInput.value;
+          const label = colorInput.parentElement?.querySelector('.muted-meta');
+          if (label) label.textContent = colorInput.value;
+        });
+        return;
+      }
 
-      const intensityEl = document.getElementById('input-preset-intensity') as HTMLInputElement | null;
-      intensityEl?.addEventListener('input', () => {
-        controller.setPresetIntensity(Number(intensityEl.value));
-      });
-
-      toolOptionsEl.querySelectorAll<HTMLInputElement>('[data-preset-opt-range]').forEach((slider) => {
+      if (controller.tool === 'blur_bg') {
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">${escapeHtml(t('toolOptions.blurLevel'))}</span>
+          <div class="option-row">
+            <input id="input-blur-level" type="range" min="1" max="100" value="${controller.blurLevel}" />
+            <span id="blur-level-val" class="badge badge-subtle">${controller.blurLevel}</span>
+          </div>
+        `;
+        const slider = document.getElementById('input-blur-level') as HTMLInputElement;
+        const valEl = document.getElementById('blur-level-val')!;
         slider.addEventListener('input', () => {
-          const key = slider.dataset.presetOptRange;
-          if (key) {
-            controller.setPresetOption(key, Number(slider.value));
-          }
+          controller.blurLevel = Number(slider.value);
+          valEl.textContent = slider.value;
         });
-      });
+        return;
+      }
 
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-opt-enum]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const key = btn.dataset.presetOptEnum;
-          const val = btn.dataset.presetOptVal;
-          if (key && val !== undefined) {
-            controller.setPresetOption(key, val);
-          }
-        });
-      });
+      if (controller.tool === 'crop') {
+        const keepActive = controller.cropMode === 'keep_aspect';
+        const customActive = controller.cropMode === 'custom';
+        const presetButtonsHtml = CROP_ASPECT_PRESETS.map((preset) => {
+          const isAct = controller.cropMode === preset.id;
+          const desc = tDynamic(`crop.preset.${preset.id}`, undefined, preset.description);
+          return `
+            <button
+              type="button"
+              class="btn btn-ghost btn-preset ${isAct ? 'active' : ''}"
+              data-crop-mode="${escapeHtml(preset.id)}"
+              title="${escapeHtml(desc)}"
+              aria-label="${escapeHtml(desc)}"
+              aria-pressed="${isAct ? 'true' : 'false'}"
+            >
+              ${renderResizePresetIcon(preset.id)}
+              <span>${escapeHtml(preset.label)}</span>
+            </button>
+          `;
+        }).join('');
 
-      document.getElementById('btn-preset-preview')?.addEventListener('click', () => {
-        controller.togglePresetPreview();
-      });
-
-      document.getElementById('btn-preset-reset')?.addEventListener('click', () => {
-        controller.resetPresetOptions();
-      });
-
-      document.getElementById('btn-preset-apply')?.addEventListener('click', async () => {
-        try {
-          await controller.processCurrent();
-        } catch (err: any) {
-          showToast(err?.message || String(err), true);
-        }
-      });
-      return;
-    }
-
-    if (controller.tool === 'generate_image') {
-      const keepActive = controller.generateSizeMode === 'keep_aspect';
-      const customActive = controller.generateSizeMode === 'custom';
-      const dims = controller.getParsedGenerateDimensions();
-      const sizeHint = dims
-        ? `${dims.width}×${dims.height}`
-        : `${controller.generateWidth || '?'}×${controller.generateHeight || '?'}`;
-      const selectedModel =
-        GENERATE_MODELS.find((m) => m.id === controller.generateModelId) ?? GENERATE_MODELS[0];
-      const modelOptionsHtml = GENERATE_MODELS.map((m) => {
-        const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
-        return `<option value="${escapeHtml(m.id)}" ${m.id === controller.generateModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-      }).join('');
-
-      toolOptionsEl.innerHTML = `
-        <div class="gen-tool-panel" data-gen-panel="generate_image">
-          <div class="gen-tool-header">
-            <div class="gen-tool-title-meta">
-              <span class="field-label">${escapeHtml(t('toolOptions.generateTitle'))}</span>
-              <span id="generate-size-label" class="muted-meta">${escapeHtml(t('toolOptions.generateSizeLabel', { hint: sizeHint }))}</span>
-            </div>
-            <div class="gen-tool-controls-row">
-              <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.resizeModesAria'))}">
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
-                  data-generate-mode="keep_aspect"
-                  title="${escapeHtml(t('toolOptions.resizeKeepAspectTitle'))}"
-                  aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
-                  aria-pressed="${keepActive ? 'true' : 'false'}"
-                >
-                  ${SVG_KEEP_ASPECT}
-                  <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
-                  data-generate-mode="custom"
-                  title="${escapeHtml(t('toolOptions.resizeCustomTitle'))}"
-                  aria-label="${escapeHtml(t('toolOptions.custom'))}"
-                  aria-pressed="${customActive ? 'true' : 'false'}"
-                >
-                  ${SVG_CUSTOM_CROP}
-                  <span>${escapeHtml(t('toolOptions.custom'))}</span>
-                </button>
-              </div>
-              <div class="resize-dims-group">
-                <input id="input-gen-w" class="glass-input num" type="number" min="${GEN_MIN_DIM}" max="${GEN_MAX_DIM}" placeholder="W" value="${escapeHtml(controller.generateWidth)}" aria-label="${escapeHtml(t('toolOptions.generateWidthAria'))}" />
-                <span class="muted-meta">×</span>
-                <input id="input-gen-h" class="glass-input num" type="number" min="${GEN_MIN_DIM}" max="${GEN_MAX_DIM}" placeholder="H" value="${escapeHtml(controller.generateHeight)}" aria-label="${escapeHtml(t('toolOptions.generateHeightAria'))}" />
-              </div>
-              <div class="gen-model-wrap">
-                <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
-                <select id="select-gen-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
-                  ${modelOptionsHtml}
-                </select>
-                <span id="gen-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
-              </div>
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">${escapeHtml(t('toolOptions.cropLabel', { hint: srcHint }))}</span>
+          <div class="option-row resize-options-row">
+            <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.cropModesAria'))}">
               <button
-                id="btn-gen-run"
                 type="button"
-                class="btn btn-process-primary btn-toolbar-action"
-                ${!controller.canGenerateImage ? 'disabled' : ''}
-                title="${escapeHtml(t('toolOptions.generateButtonTitle'))}"
+                class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
+                data-crop-mode="keep_aspect"
+                title="${escapeHtml(t('toolOptions.cropKeepAspectTitle'))}"
+                aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
+                aria-pressed="${keepActive ? 'true' : 'false'}"
               >
-                ${escapeHtml(t('toolOptions.generateButton'))}
+                ${SVG_KEEP_ASPECT}
+                <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
+              </button>
+              ${presetButtonsHtml}
+              <button
+                type="button"
+                class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
+                data-crop-mode="custom"
+                title="${escapeHtml(t('toolOptions.cropCustomTitle'))}"
+                aria-label="${escapeHtml(t('toolOptions.custom'))}"
+                aria-pressed="${customActive ? 'true' : 'false'}"
+              >
+                ${SVG_CUSTOM_CROP}
+                <span>${escapeHtml(t('toolOptions.custom'))}</span>
               </button>
             </div>
-          </div>
-          <div class="gen-prompt-wrap">
-            <div class="gen-prompt-header">
-              <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
-              <span class="badge badge-subtle gen-prompt-req">${escapeHtml(t('toolOptions.promptRequiredBadge'))}</span>
+            <div class="resize-dims-group">
+              <input id="input-crop-w" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.width}"` : ''} placeholder="W" value="${escapeHtml(controller.cropWidth)}" aria-label="${escapeHtml(t('toolOptions.cropWidthAria'))}" />
+              <span class="muted-meta">×</span>
+              <input id="input-crop-h" class="glass-input num" type="number" min="1" ${srcDims ? `max="${srcDims.height}"` : ''} placeholder="H" value="${escapeHtml(controller.cropHeight)}" aria-label="${escapeHtml(t('toolOptions.cropHeightAria'))}" />
             </div>
-            <textarea
-              id="input-gen-prompt"
-              class="glass-input gen-prompt-input"
-              rows="1"
-              placeholder="${escapeHtml(t('toolOptions.generatePromptPlaceholder'))}"
-              aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
-              ${controller.isBusy ? 'disabled' : ''}
-            >${escapeHtml(controller.generatePrompt)}</textarea>
+          </div>
+        `;
+
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-crop-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const nextMode = btn.dataset.cropMode as CropMode | undefined;
+            if (nextMode) {
+              controller.setCropMode(nextMode);
+            }
+          });
+        });
+
+        const wInput = document.getElementById('input-crop-w') as HTMLInputElement;
+        const hInput = document.getElementById('input-crop-h') as HTMLInputElement;
+        wInput.addEventListener('input', () => {
+          controller.setCropWidthInput(wInput.value);
+        });
+        hInput.addEventListener('input', () => {
+          controller.setCropHeightInput(hInput.value);
+        });
+        wInput.addEventListener('blur', () => {
+          controller.normalizeCropInputs();
+          wInput.value = controller.cropWidth;
+          hInput.value = controller.cropHeight;
+        });
+        hInput.addEventListener('blur', () => {
+          controller.normalizeCropInputs();
+          wInput.value = controller.cropWidth;
+          hInput.value = controller.cropHeight;
+        });
+        return;
+      }
+
+      if (controller.tool === 'magic_eraser') {
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">${escapeHtml(t('tool.magic_eraser.label'))}</span>
+        `;
+        return;
+      }
+
+      if (controller.tool === 'watermark_remover') {
+        toolOptionsEl.innerHTML = `
+          <span class="field-label">${escapeHtml(t('tool.watermark_remover.label'))}</span>
+        `;
+        return;
+      }
+
+      if (controller.tool === 'color_correction') {
+        const slidersHtml = COLOR_SLIDER_DEFS.map((def) => {
+          const val = controller.colorAdjustments[def.key];
+          const modified = Math.abs(val) > 1e-6;
+          const readout = def.min < 0 ? formatSignedVal(val) : String(val);
+          const localizedLabel = tDynamic(`color.slider.${def.key}`, undefined, def.label);
+          return `
+            <label class="color-slider-card ${modified ? 'is-modified' : ''}" title="${escapeHtml(localizedLabel)}">
+              <span class="color-slider-top">
+                <span class="color-slider-label">${escapeHtml(localizedLabel)}</span>
+                <span class="color-slider-val" data-color-readout="${escapeHtml(def.key)}">${escapeHtml(readout)}</span>
+              </span>
+              <input
+                class="color-slider-input"
+                type="range"
+                min="${def.min}"
+                max="${def.max}"
+                step="${def.step}"
+                value="${val}"
+                data-color-slider="${escapeHtml(def.key)}"
+                aria-label="${escapeHtml(localizedLabel)}"
+              />
+            </label>
+          `;
+        }).join('');
+
+        toolOptionsEl.innerHTML = `
+          <div class="color-correction-panel">
+            <div class="color-panel-header">
+              <div class="color-panel-meta">
+                <span class="field-label">${escapeHtml(t('toolOptions.colorTitle'))}</span>
+              </div>
+            </div>
+            <div class="color-sliders-grid">
+              ${slidersHtml}
+            </div>
+          </div>
+        `;
+
+        toolOptionsEl.querySelectorAll<HTMLInputElement>('[data-color-slider]').forEach((inputEl) => {
+          inputEl.addEventListener('input', () => {
+            const key = inputEl.dataset.colorSlider as ColorCorrectionKey | undefined;
+            if (key) {
+              controller.setColorAdjustment(key, Number(inputEl.value));
+            }
+          });
+        });
+        return;
+      }
+
+      if (controller.tool === 'presets') {
+        const selectedDef = getPresetDefinition(controller.selectedPresetId);
+        const getPresetName = (pid: string, fallback: string) =>
+          tDynamic(`preset.${pid}.name`, undefined, fallback);
+        const getPresetDesc = (pid: string, fallback: string) =>
+          tDynamic(`preset.${pid}.description`, undefined, fallback);
+        const chipsHtml = CURATED_PRESETS.map((preset) => {
+          const isAct = controller.selectedPresetId === preset.id;
+          const [c1, c2, c3] = preset.swatchColors;
+          const pName = getPresetName(preset.id, preset.name);
+          const pDesc = getPresetDesc(preset.id, preset.description);
+          return `
+            <button
+              type="button"
+              class="preset-chip ${isAct ? 'active' : ''}"
+              data-preset-id="${escapeHtml(preset.id)}"
+              title="${escapeHtml(pName)} — ${escapeHtml(pDesc)}"
+              aria-pressed="${isAct ? 'true' : 'false'}"
+            >
+              <span class="preset-swatch" style="background:linear-gradient(135deg, ${escapeHtml(c1)} 0%, ${escapeHtml(c2)} 55%, ${escapeHtml(c3)} 100%);"></span>
+              <span>${escapeHtml(pName)}</span>
+            </button>
+          `;
+        }).join('');
+
+        let specificOptionsHtml = `<span class="muted-meta">${escapeHtml(t('toolOptions.presetsSelectPrompt'))}</span>`;
+        if (selectedDef) {
+          const currentOpts = controller.getSelectedPresetOptions();
+          specificOptionsHtml = selectedDef.options
+            .map((opt) => {
+              const val = currentOpts[opt.key] ?? opt.defaultValue;
+              const optLabel = tDynamic(`preset.option.${opt.key}`, undefined, opt.label);
+              if (opt.kind === 'range') {
+                return `
+                  <label class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
+                    <span class="field-label">${escapeHtml(optLabel)}</span>
+                    <input
+                      type="range"
+                      min="${opt.min}"
+                      max="${opt.max}"
+                      step="${opt.step}"
+                      value="${Number(val)}"
+                      data-preset-opt-range="${escapeHtml(opt.key)}"
+                      aria-label="${escapeHtml(optLabel)}"
+                    />
+                    <span class="badge badge-subtle preset-opt-val" data-preset-opt-val="${escapeHtml(opt.key)}">${escapeHtml(String(val))}</span>
+                  </label>
+                `;
+              }
+              const choicesHtml = opt.choices
+                .map((ch) => {
+                  const isCh = String(val) === ch.value;
+                  const chLabel = tDynamic(
+                    `preset.choice.${opt.key}.${ch.value}`,
+                    undefined,
+                    ch.label
+                  );
+                  return `
+                    <button
+                      type="button"
+                      class="seg-btn ${isCh ? 'active' : ''}"
+                      data-preset-opt-enum="${escapeHtml(opt.key)}"
+                      data-preset-opt-val="${escapeHtml(ch.value)}"
+                      aria-pressed="${isCh ? 'true' : 'false'}"
+                    >${escapeHtml(chLabel)}</button>
+                  `;
+                })
+                .join('');
+              return `
+                <div class="preset-slider-control" data-preset-opt-wrap="${escapeHtml(opt.key)}">
+                  <span class="field-label">${escapeHtml(optLabel)}</span>
+                  <div class="segmented" role="group" aria-label="${escapeHtml(optLabel)}">
+                    ${choicesHtml}
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+        }
+
+        const previewOn = Boolean(selectedDef && controller.presetPreviewActive);
+        const selectedSummary = selectedDef
+          ? `${escapeHtml(getPresetName(selectedDef.id, selectedDef.name))} — ${escapeHtml(
+              getPresetDesc(selectedDef.id, selectedDef.description)
+            )}`
+          : '';
+        toolOptionsEl.innerHTML = `
+          <div class="presets-panel">
+            <div class="presets-header">
+              <div class="presets-header-meta">
+                <span class="field-label">${escapeHtml(t('toolOptions.presetsTitle'))}</span>
+                ${selectedSummary ? `<span class="muted-meta">${selectedSummary}</span>` : ''}
+              </div>
+              <div class="presets-header-actions">
+                <button
+                  id="btn-preset-preview"
+                  type="button"
+                  class="btn btn-ghost btn-toolbar-action btn-preset-preview ${previewOn ? 'active' : ''}"
+                  aria-pressed="${previewOn ? 'true' : 'false'}"
+                  ${!selectedDef || controller.isBusy ? 'disabled' : ''}
+                  title="${escapeHtml(t('toolOptions.presetPreviewTitle'))}"
+                >
+                  ${escapeHtml(t('toolOptions.presetPreview'))}
+                </button>
+              </div>
+            </div>
+            <div class="presets-catalog" role="listbox" aria-label="${escapeHtml(t('toolOptions.presetsCatalogAria'))}">
+              ${chipsHtml}
+            </div>
+            <div class="preset-controls-row">
+              ${
+                selectedDef
+                  ? `
+                    <label class="preset-slider-control">
+                      <span class="field-label">${escapeHtml(t('toolOptions.presetIntensity'))}</span>
+                      <input
+                        id="input-preset-intensity"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value="${controller.presetIntensity}"
+                        aria-label="${escapeHtml(t('toolOptions.presetIntensityAria'))}"
+                      />
+                      <span id="preset-intensity-val" class="badge badge-subtle preset-opt-val">${controller.presetIntensity}%</span>
+                    </label>
+                  `
+                  : ''
+              }
+              <div id="preset-specific-options" class="preset-specific-options">
+                ${specificOptionsHtml}
+              </div>
+            </div>
+          </div>
+        `;
+
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const pid = btn.dataset.presetId as PresetId | undefined;
+            if (pid) {
+              controller.selectPreset(pid);
+            }
+          });
+        });
+
+        const intensityEl = document.getElementById('input-preset-intensity') as HTMLInputElement | null;
+        intensityEl?.addEventListener('input', () => {
+          controller.setPresetIntensity(Number(intensityEl.value));
+        });
+
+        toolOptionsEl.querySelectorAll<HTMLInputElement>('[data-preset-opt-range]').forEach((slider) => {
+          slider.addEventListener('input', () => {
+            const key = slider.dataset.presetOptRange;
+            if (key) {
+              controller.setPresetOption(key, Number(slider.value));
+            }
+          });
+        });
+
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-preset-opt-enum]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const key = btn.dataset.presetOptEnum;
+            const val = btn.dataset.presetOptVal;
+            if (key && val !== undefined) {
+              controller.setPresetOption(key, val);
+            }
+          });
+        });
+
+        document.getElementById('btn-preset-preview')?.addEventListener('click', () => {
+          controller.togglePresetPreview();
+        });
+        return;
+      }
+
+      if (controller.tool === 'generate_image') {
+        const keepActive = controller.generateSizeMode === 'keep_aspect';
+        const customActive = controller.generateSizeMode === 'custom';
+        const dims = controller.getParsedGenerateDimensions();
+        const sizeHint = dims
+          ? `${dims.width}×${dims.height}`
+          : `${controller.generateWidth || '?'}×${controller.generateHeight || '?'}`;
+        const selectedModel =
+          GENERATE_MODELS.find((m) => m.id === controller.generateModelId) ?? GENERATE_MODELS[0];
+        const modelOptionsHtml = GENERATE_MODELS.map((m) => {
+          const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
+          return `<option value="${escapeHtml(m.id)}" ${m.id === controller.generateModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        }).join('');
+
+        toolOptionsEl.innerHTML = `
+          <div class="gen-tool-panel" data-gen-panel="generate_image">
+            <div class="gen-tool-header">
+              <div class="gen-tool-title-meta">
+                <span class="field-label">${escapeHtml(t('toolOptions.generateTitle'))}</span>
+                <span id="generate-size-label" class="muted-meta">${escapeHtml(t('toolOptions.generateSizeLabel', { hint: sizeHint }))}</span>
+              </div>
+              <div class="gen-tool-controls-row">
+                <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.resizeModesAria'))}">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
+                    data-generate-mode="keep_aspect"
+                    title="${escapeHtml(t('toolOptions.resizeKeepAspectTitle'))}"
+                    aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
+                    aria-pressed="${keepActive ? 'true' : 'false'}"
+                  >
+                    ${SVG_KEEP_ASPECT}
+                    <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
+                    data-generate-mode="custom"
+                    title="${escapeHtml(t('toolOptions.resizeCustomTitle'))}"
+                    aria-label="${escapeHtml(t('toolOptions.custom'))}"
+                    aria-pressed="${customActive ? 'true' : 'false'}"
+                  >
+                    ${SVG_CUSTOM_CROP}
+                    <span>${escapeHtml(t('toolOptions.custom'))}</span>
+                  </button>
+                </div>
+                <div class="resize-dims-group">
+                  <input id="input-gen-w" class="glass-input num" type="number" min="${GEN_MIN_DIM}" max="${GEN_MAX_DIM}" placeholder="W" value="${escapeHtml(controller.generateWidth)}" aria-label="${escapeHtml(t('toolOptions.generateWidthAria'))}" />
+                  <span class="muted-meta">×</span>
+                  <input id="input-gen-h" class="glass-input num" type="number" min="${GEN_MIN_DIM}" max="${GEN_MAX_DIM}" placeholder="H" value="${escapeHtml(controller.generateHeight)}" aria-label="${escapeHtml(t('toolOptions.generateHeightAria'))}" />
+                </div>
+                <div class="gen-model-wrap">
+                  <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
+                  <select id="select-gen-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
+                    ${modelOptionsHtml}
+                  </select>
+                  <span id="gen-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
+                </div>
+              </div>
+            </div>
+            <div class="gen-prompt-wrap">
+              <div class="gen-prompt-header">
+                <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
+                <span class="badge badge-subtle gen-prompt-req">${escapeHtml(t('toolOptions.promptRequiredBadge'))}</span>
+              </div>
+              <textarea
+                id="input-gen-prompt"
+                class="glass-input gen-prompt-input"
+                rows="1"
+                placeholder="${escapeHtml(t('toolOptions.generatePromptPlaceholder'))}"
+                aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
+                ${controller.isBusy ? 'disabled' : ''}
+              >${escapeHtml(controller.generatePrompt)}</textarea>
+            </div>
+          </div>
+        `;
+
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-generate-mode]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const nextMode = btn.dataset.generateMode as ResizeMode | undefined;
+            if (nextMode) {
+              controller.setGenerateSizeMode(nextMode);
+            }
+          });
+        });
+
+        const wInput = document.getElementById('input-gen-w') as HTMLInputElement;
+        const hInput = document.getElementById('input-gen-h') as HTMLInputElement;
+        wInput.addEventListener('input', () => {
+          controller.setGenerateWidthInput(wInput.value);
+        });
+        hInput.addEventListener('input', () => {
+          controller.setGenerateHeightInput(hInput.value);
+        });
+        wInput.addEventListener('blur', () => {
+          controller.normalizeGenerateDimensions();
+        });
+        hInput.addEventListener('blur', () => {
+          controller.normalizeGenerateDimensions();
+        });
+
+        const modelSelect = document.getElementById('select-gen-model') as HTMLSelectElement;
+        modelSelect.addEventListener('change', () => {
+          controller.setGenerateModelId(modelSelect.value as GenerativeGenerateModelId);
+        });
+
+        const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
+        promptInput.addEventListener('input', () => {
+          controller.setGeneratePrompt(promptInput.value);
+        });
+        return;
+      }
+
+      if (controller.tool === 'ai_edit') {
+        const selectedModel =
+          INPAINT_GEN_MODELS.find((m) => m.id === controller.aiEditModelId) ?? INPAINT_GEN_MODELS[0];
+        const modelOptionsHtml = INPAINT_GEN_MODELS.map((m) => {
+          const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
+          return `<option value="${escapeHtml(m.id)}" ${m.id === controller.aiEditModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        }).join('');
+
+        toolOptionsEl.innerHTML = `
+          <div class="gen-tool-panel" data-gen-panel="ai_edit">
+            <div class="gen-tool-header">
+              <div class="gen-tool-title-meta">
+                <span class="field-label">${escapeHtml(t('toolOptions.aiEditTitle'))}</span>
+              </div>
+              <div class="gen-tool-controls-row">
+                <div class="gen-model-wrap">
+                  <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
+                  <select id="select-ai-edit-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
+                    ${modelOptionsHtml}
+                  </select>
+                  <span id="ai-edit-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
+                </div>
+              </div>
+            </div>
+            <div class="gen-prompt-wrap">
+              <div class="gen-prompt-header">
+                <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
+                <span class="badge badge-subtle gen-prompt-req">${escapeHtml(t('toolOptions.promptRequiredBadge'))}</span>
+              </div>
+              <textarea
+                id="input-gen-prompt"
+                class="glass-input gen-prompt-input"
+                rows="1"
+                placeholder="${escapeHtml(t('toolOptions.aiEditPromptPlaceholder'))}"
+                aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
+                ${controller.isBusy ? 'disabled' : ''}
+              >${escapeHtml(controller.aiEditPrompt)}</textarea>
+            </div>
+          </div>
+        `;
+
+        syncAiEditControls();
+
+        const modelSelect = document.getElementById('select-ai-edit-model') as HTMLSelectElement;
+        modelSelect.addEventListener('change', () => {
+          controller.setAiEditModelId(modelSelect.value as GenerativeInpaintModelId);
+        });
+
+        const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
+        promptInput.addEventListener('input', () => {
+          controller.setAiEditPrompt(promptInput.value);
+        });
+        return;
+      }
+
+      if (controller.tool === 'image_extend') {
+        const selectedModel =
+          INPAINT_GEN_MODELS.find((m) => m.id === controller.extendModelId) ?? INPAINT_GEN_MODELS[0];
+        const modelOptionsHtml = INPAINT_GEN_MODELS.map((m) => {
+          const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
+          return `<option value="${escapeHtml(m.id)}" ${m.id === controller.extendModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+        }).join('');
+        const dirButtonsHtml = EXTEND_DIRECTIONS.map((dir) => {
+          const isAct = controller.extendDirection === dir;
+          const dirLabel = tDynamic(`toolOptions.extendDirection.${dir}`, undefined, dir);
+          return `
+            <button
+              type="button"
+              class="btn btn-ghost btn-preset ${isAct ? 'active' : ''}"
+              data-extend-dir="${escapeHtml(dir)}"
+              aria-pressed="${isAct ? 'true' : 'false'}"
+              title="${escapeHtml(dirLabel)}"
+            >
+              ${renderExtendDirIcon(dir)}
+              <span>${escapeHtml(dirLabel)}</span>
+            </button>
+          `;
+        }).join('');
+        const parsedPx = controller.getParsedExtendPx() ?? 256;
+
+        toolOptionsEl.innerHTML = `
+          <div class="gen-tool-panel" data-gen-panel="image_extend">
+            <div class="gen-tool-header">
+              <div class="gen-tool-title-meta">
+                <span class="field-label">${escapeHtml(t('toolOptions.extendTitle'))}</span>
+              </div>
+              <div class="gen-tool-controls-row">
+                <div class="btn-group extend-directions-group" role="group" aria-label="${escapeHtml(t('toolOptions.extendDirectionAria'))}">
+                  ${dirButtonsHtml}
+                </div>
+                <div class="extend-size-group">
+                  <span class="field-label">${escapeHtml(t('toolOptions.extendSizeLabel'))}</span>
+                  <input
+                    id="input-extend-px"
+                    class="glass-input num"
+                    type="number"
+                    min="${EXTEND_MIN_PX}"
+                    max="${EXTEND_MAX_PX}"
+                    value="${escapeHtml(controller.extendPx)}"
+                    aria-label="${escapeHtml(t('toolOptions.extendSizeAria'))}"
+                  />
+                  <input
+                    id="input-extend-slider"
+                    class="extend-size-slider"
+                    type="range"
+                    min="${EXTEND_MIN_PX}"
+                    max="${EXTEND_MAX_PX}"
+                    step="8"
+                    value="${parsedPx}"
+                    aria-label="${escapeHtml(t('toolOptions.extendSizeAria'))}"
+                  />
+                  <span id="extend-target-readout" class="badge badge-subtle extend-target-readout">—</span>
+                </div>
+                <div class="gen-model-wrap">
+                  <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
+                  <select id="select-extend-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
+                    ${modelOptionsHtml}
+                  </select>
+                  <span id="extend-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
+                </div>
+              </div>
+            </div>
+            <div class="gen-prompt-wrap">
+              <div class="gen-prompt-header">
+                <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
+                <span class="badge badge-subtle gen-prompt-opt">${escapeHtml(t('toolOptions.promptOptionalBadge'))}</span>
+              </div>
+              <textarea
+                id="input-gen-prompt"
+                class="glass-input gen-prompt-input"
+                rows="1"
+                placeholder="${escapeHtml(t('toolOptions.extendPromptPlaceholder'))}"
+                aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
+                ${controller.isBusy ? 'disabled' : ''}
+              >${escapeHtml(controller.extendPrompt)}</textarea>
+            </div>
+          </div>
+        `;
+
+        syncImageExtendControls();
+
+        toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-extend-dir]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const dir = btn.dataset.extendDir as ExtendDirection | undefined;
+            if (dir) {
+              controller.setExtendDirection(dir);
+            }
+          });
+        });
+
+        const pxInput = document.getElementById('input-extend-px') as HTMLInputElement;
+        const sliderInput = document.getElementById('input-extend-slider') as HTMLInputElement;
+        pxInput.addEventListener('input', () => {
+          controller.setExtendPxInput(pxInput.value);
+        });
+        pxInput.addEventListener('blur', () => {
+          controller.normalizeExtendPxInput();
+        });
+        sliderInput.addEventListener('input', () => {
+          controller.setExtendPxInput(sliderInput.value);
+        });
+
+        const modelSelect = document.getElementById('select-extend-model') as HTMLSelectElement;
+        modelSelect.addEventListener('change', () => {
+          controller.setExtendModelId(modelSelect.value as GenerativeInpaintModelId);
+        });
+
+        const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
+        promptInput.addEventListener('input', () => {
+          controller.setExtendPrompt(promptInput.value);
+        });
+        return;
+      }
+
+      // resize: mutually exclusive [Keep aspect, Custom] + inline W × H inputs
+      const keepActive = controller.resizeMode === 'keep_aspect';
+      const customActive = controller.resizeMode === 'custom';
+      toolOptionsEl.innerHTML = `
+        <span class="field-label">${escapeHtml(t('toolOptions.resizeLabel', { hint: srcHint }))}</span>
+        <div class="option-row resize-options-row">
+          <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.resizeModesAria'))}">
+            <button
+              type="button"
+              class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
+              data-resize-mode="keep_aspect"
+              title="${escapeHtml(t('toolOptions.resizeKeepAspectTitle'))}"
+              aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
+              aria-pressed="${keepActive ? 'true' : 'false'}"
+            >
+              ${SVG_KEEP_ASPECT}
+              <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
+              data-resize-mode="custom"
+              title="${escapeHtml(t('toolOptions.resizeCustomTitle'))}"
+              aria-label="${escapeHtml(t('toolOptions.custom'))}"
+              aria-pressed="${customActive ? 'true' : 'false'}"
+            >
+              ${SVG_CUSTOM_CROP}
+              <span>${escapeHtml(t('toolOptions.custom'))}</span>
+            </button>
+          </div>
+          <div class="resize-dims-group">
+            <input id="input-resize-w" class="glass-input num" type="number" min="1" placeholder="W" value="${escapeHtml(controller.resizeWidth)}" aria-label="${escapeHtml(t('toolOptions.resizeWidthAria'))}" />
+            <span class="muted-meta">×</span>
+            <input id="input-resize-h" class="glass-input num" type="number" min="1" placeholder="H" value="${escapeHtml(controller.resizeHeight)}" aria-label="${escapeHtml(t('toolOptions.resizeHeightAria'))}" />
           </div>
         </div>
       `;
 
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-generate-mode]').forEach((btn) => {
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-resize-mode]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const nextMode = btn.dataset.generateMode as ResizeMode | undefined;
+          const nextMode = btn.dataset.resizeMode as ResizeMode | undefined;
           if (nextMode) {
-            controller.setGenerateSizeMode(nextMode);
+            controller.setResizeMode(nextMode);
           }
         });
       });
 
-      const wInput = document.getElementById('input-gen-w') as HTMLInputElement;
-      const hInput = document.getElementById('input-gen-h') as HTMLInputElement;
+      const wInput = document.getElementById('input-resize-w') as HTMLInputElement;
+      const hInput = document.getElementById('input-resize-h') as HTMLInputElement;
       wInput.addEventListener('input', () => {
-        controller.setGenerateWidthInput(wInput.value);
+        controller.setResizeWidthInput(wInput.value);
       });
       hInput.addEventListener('input', () => {
-        controller.setGenerateHeightInput(hInput.value);
+        controller.setResizeHeightInput(hInput.value);
       });
-      wInput.addEventListener('blur', () => {
-        controller.normalizeGenerateDimensions();
-      });
-      hInput.addEventListener('blur', () => {
-        controller.normalizeGenerateDimensions();
-      });
+    };
 
-      const modelSelect = document.getElementById('select-gen-model') as HTMLSelectElement;
-      modelSelect.addEventListener('change', () => {
-        controller.setGenerateModelId(modelSelect.value as GenerativeGenerateModelId);
-      });
-
-      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
-      promptInput.addEventListener('input', () => {
-        controller.setGeneratePrompt(promptInput.value);
-      });
-
-      document.getElementById('btn-gen-run')?.addEventListener('click', async () => {
-        try {
-          await controller.generateImage();
-        } catch (err: any) {
-          showToast(err?.message || String(err), true);
-        }
-      });
-      return;
-    }
-
-    if (controller.tool === 'ai_edit') {
-      const selectedModel =
-        INPAINT_GEN_MODELS.find((m) => m.id === controller.aiEditModelId) ?? INPAINT_GEN_MODELS[0];
-      const modelOptionsHtml = INPAINT_GEN_MODELS.map((m) => {
-        const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
-        return `<option value="${escapeHtml(m.id)}" ${m.id === controller.aiEditModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-      }).join('');
-
-      toolOptionsEl.innerHTML = `
-        <div class="gen-tool-panel" data-gen-panel="ai_edit">
-          <div class="gen-tool-header">
-            <div class="gen-tool-title-meta">
-              <span class="field-label">${escapeHtml(t('toolOptions.aiEditTitle'))}</span>
-              <span class="muted-meta">${escapeHtml(t('toolOptions.aiEditPromptHint'))}</span>
-            </div>
-            <div class="gen-tool-controls-row">
-              <div class="gen-model-wrap">
-                <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
-                <select id="select-ai-edit-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
-                  ${modelOptionsHtml}
-                </select>
-                <span id="ai-edit-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
-              </div>
-              <button
-                id="btn-ai-edit-apply"
-                type="button"
-                class="btn btn-process-primary btn-toolbar-action"
-                ${!controller.canApplyAiEdit ? 'disabled' : ''}
-                title="${escapeHtml(t('toolOptions.aiEditApplyTitle'))}"
-              >
-                ${escapeHtml(t('toolOptions.apply'))}
-              </button>
-            </div>
-          </div>
-          <div id="ai-edit-mask-banner" class="gen-mask-banner" role="status">
-            <svg class="gen-mask-banner-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" />
-              <circle cx="12" cy="12" r="3" />
-            </svg>
-            <span id="ai-edit-mask-text" class="gen-mask-banner-text"></span>
-            <button id="btn-ai-edit-mask-action" type="button" class="btn btn-open-mask-tab"></button>
-          </div>
-          <div class="gen-prompt-wrap">
-            <div class="gen-prompt-header">
-              <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
-              <span class="badge badge-subtle gen-prompt-req">${escapeHtml(t('toolOptions.promptRequiredBadge'))}</span>
-            </div>
-            <textarea
-              id="input-gen-prompt"
-              class="glass-input gen-prompt-input"
-              rows="1"
-              placeholder="${escapeHtml(t('toolOptions.aiEditPromptPlaceholder'))}"
-              aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
-              ${controller.isBusy ? 'disabled' : ''}
-            >${escapeHtml(controller.aiEditPrompt)}</textarea>
-          </div>
-        </div>
-      `;
-
-      syncAiEditControls();
-
-      document.getElementById('btn-ai-edit-mask-action')?.addEventListener('click', () => {
-        controller.setSecondaryTab('mask');
-        if (controller.activeFile && !controller.isMaskEnabled()) {
-          controller.setMaskEnabled(true);
-        }
-      });
-
-      const modelSelect = document.getElementById('select-ai-edit-model') as HTMLSelectElement;
-      modelSelect.addEventListener('change', () => {
-        controller.setAiEditModelId(modelSelect.value as GenerativeInpaintModelId);
-      });
-
-      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
-      promptInput.addEventListener('input', () => {
-        controller.setAiEditPrompt(promptInput.value);
-      });
-
-      document.getElementById('btn-ai-edit-apply')?.addEventListener('click', async () => {
-        try {
-          await controller.processCurrent();
-        } catch (err: any) {
-          showToast(err?.message || String(err), true);
-        }
-      });
-      return;
-    }
-
-    if (controller.tool === 'image_extend') {
-      const selectedModel =
-        INPAINT_GEN_MODELS.find((m) => m.id === controller.extendModelId) ?? INPAINT_GEN_MODELS[0];
-      const modelOptionsHtml = INPAINT_GEN_MODELS.map((m) => {
-        const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
-        return `<option value="${escapeHtml(m.id)}" ${m.id === controller.extendModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
-      }).join('');
-      const dirButtonsHtml = EXTEND_DIRECTIONS.map((dir) => {
-        const isAct = controller.extendDirection === dir;
-        const dirLabel = tDynamic(`toolOptions.extendDirection.${dir}`, undefined, dir);
-        return `
-          <button
-            type="button"
-            class="btn btn-ghost btn-preset ${isAct ? 'active' : ''}"
-            data-extend-dir="${escapeHtml(dir)}"
-            aria-pressed="${isAct ? 'true' : 'false'}"
-            title="${escapeHtml(dirLabel)}"
-          >
-            ${renderExtendDirIcon(dir)}
-            <span>${escapeHtml(dirLabel)}</span>
-          </button>
-        `;
-      }).join('');
-      const parsedPx = controller.getParsedExtendPx() ?? 256;
-
-      toolOptionsEl.innerHTML = `
-        <div class="gen-tool-panel" data-gen-panel="image_extend">
-          <div class="gen-tool-header">
-            <div class="gen-tool-title-meta">
-              <span class="field-label">${escapeHtml(t('toolOptions.extendTitle'))}</span>
-              <span class="muted-meta">${escapeHtml(t('toolOptions.extendAutoMaskHint'))}</span>
-            </div>
-            <div class="gen-tool-controls-row">
-              <div class="btn-group extend-directions-group" role="group" aria-label="${escapeHtml(t('toolOptions.extendDirectionAria'))}">
-                ${dirButtonsHtml}
-              </div>
-              <div class="extend-size-group">
-                <span class="field-label">${escapeHtml(t('toolOptions.extendSizeLabel'))}</span>
-                <input
-                  id="input-extend-px"
-                  class="glass-input num"
-                  type="number"
-                  min="${EXTEND_MIN_PX}"
-                  max="${EXTEND_MAX_PX}"
-                  value="${escapeHtml(controller.extendPx)}"
-                  aria-label="${escapeHtml(t('toolOptions.extendSizeAria'))}"
-                />
-                <input
-                  id="input-extend-slider"
-                  class="extend-size-slider"
-                  type="range"
-                  min="${EXTEND_MIN_PX}"
-                  max="${EXTEND_MAX_PX}"
-                  step="8"
-                  value="${parsedPx}"
-                  aria-label="${escapeHtml(t('toolOptions.extendSizeAria'))}"
-                />
-                <span id="extend-target-readout" class="badge badge-subtle extend-target-readout">—</span>
-              </div>
-              <div class="gen-model-wrap">
-                <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
-                <select id="select-extend-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
-                  ${modelOptionsHtml}
-                </select>
-                <span id="extend-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
-              </div>
-              <button
-                id="btn-extend-apply"
-                type="button"
-                class="btn btn-process-primary btn-toolbar-action"
-                ${!controller.canApplyImageExtend ? 'disabled' : ''}
-                title="${escapeHtml(t('toolOptions.extendApplyTitle'))}"
-              >
-                ${escapeHtml(t('toolOptions.apply'))}
-              </button>
-            </div>
-          </div>
-          <div class="gen-prompt-wrap">
-            <div class="gen-prompt-header">
-              <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
-              <span class="badge badge-subtle gen-prompt-opt">${escapeHtml(t('toolOptions.promptOptionalBadge'))}</span>
-            </div>
-            <textarea
-              id="input-gen-prompt"
-              class="glass-input gen-prompt-input"
-              rows="1"
-              placeholder="${escapeHtml(t('toolOptions.extendPromptPlaceholder'))}"
-              aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
-              ${controller.isBusy ? 'disabled' : ''}
-            >${escapeHtml(controller.extendPrompt)}</textarea>
-          </div>
-        </div>
-      `;
-
-      syncImageExtendControls();
-
-      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-extend-dir]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const dir = btn.dataset.extendDir as ExtendDirection | undefined;
-          if (dir) {
-            controller.setExtendDirection(dir);
-          }
-        });
-      });
-
-      const pxInput = document.getElementById('input-extend-px') as HTMLInputElement;
-      const sliderInput = document.getElementById('input-extend-slider') as HTMLInputElement;
-      pxInput.addEventListener('input', () => {
-        controller.setExtendPxInput(pxInput.value);
-      });
-      pxInput.addEventListener('blur', () => {
-        controller.normalizeExtendPxInput();
-      });
-      sliderInput.addEventListener('input', () => {
-        controller.setExtendPxInput(sliderInput.value);
-      });
-
-      const modelSelect = document.getElementById('select-extend-model') as HTMLSelectElement;
-      modelSelect.addEventListener('change', () => {
-        controller.setExtendModelId(modelSelect.value as GenerativeInpaintModelId);
-      });
-
-      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
-      promptInput.addEventListener('input', () => {
-        controller.setExtendPrompt(promptInput.value);
-      });
-
-      document.getElementById('btn-extend-apply')?.addEventListener('click', async () => {
-        try {
-          await controller.processCurrent();
-        } catch (err: any) {
-          showToast(err?.message || String(err), true);
-        }
-      });
-      return;
-    }
-
-    // resize: mutually exclusive [Keep aspect, Custom] + inline W × H inputs
-    const keepActive = controller.resizeMode === 'keep_aspect';
-    const customActive = controller.resizeMode === 'custom';
-    toolOptionsEl.innerHTML = `
-      <span class="field-label">${escapeHtml(t('toolOptions.resizeLabel', { hint: srcHint }))}</span>
-      <div class="option-row resize-options-row">
-        <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.resizeModesAria'))}">
-          <button
-            type="button"
-            class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
-            data-resize-mode="keep_aspect"
-            title="${escapeHtml(t('toolOptions.resizeKeepAspectTitle'))}"
-            aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
-            aria-pressed="${keepActive ? 'true' : 'false'}"
-          >
-            ${SVG_KEEP_ASPECT}
-            <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
-            data-resize-mode="custom"
-            title="${escapeHtml(t('toolOptions.resizeCustomTitle'))}"
-            aria-label="${escapeHtml(t('toolOptions.custom'))}"
-            aria-pressed="${customActive ? 'true' : 'false'}"
-          >
-            ${SVG_CUSTOM_CROP}
-            <span>${escapeHtml(t('toolOptions.custom'))}</span>
-          </button>
-        </div>
-        <div class="resize-dims-group">
-          <input id="input-resize-w" class="glass-input num" type="number" min="1" placeholder="W" value="${escapeHtml(controller.resizeWidth)}" aria-label="${escapeHtml(t('toolOptions.resizeWidthAria'))}" />
-          <span class="muted-meta">×</span>
-          <input id="input-resize-h" class="glass-input num" type="number" min="1" placeholder="H" value="${escapeHtml(controller.resizeHeight)}" aria-label="${escapeHtml(t('toolOptions.resizeHeightAria'))}" />
-        </div>
-      </div>
-    `;
-
-    toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-resize-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextMode = btn.dataset.resizeMode as ResizeMode | undefined;
-        if (nextMode) {
-          controller.setResizeMode(nextMode);
-        }
-      });
-    });
-
-    const wInput = document.getElementById('input-resize-w') as HTMLInputElement;
-    const hInput = document.getElementById('input-resize-h') as HTMLInputElement;
-    wInput.addEventListener('input', () => {
-      controller.setResizeWidthInput(wInput.value);
-    });
-    hInput.addEventListener('input', () => {
-      controller.setResizeHeightInput(hInput.value);
-    });
+    renderToolSpecificOptions();
+    mountToolFooter();
+    syncToolFooter();
+    refreshHorizontalScrollShells();
   };
 
   const getViewportAndContentRects = (): { vpVisibleRect: RectBox; contentRect: RectBox } | null => {
@@ -2419,7 +2609,7 @@ function bootstrapStudioApp(): void {
     if (
       !active ||
       !controller.isManualMaskAllowed() ||
-      !controller.isMaskEnabled(active.filename) ||
+      !controller.isMaskPaintingEnabled(active.filename) ||
       spaceKeyDown ||
       isDraggingCropOverlay ||
       isPanningViewer ||
@@ -2450,18 +2640,21 @@ function bootstrapStudioApp(): void {
     }
 
     const active = controller.activeFile;
-    const enabled = Boolean(
+    const overlayVisible = Boolean(
       active &&
         controller.isManualMaskAllowed() &&
-        controller.isMaskEnabled(active.filename) &&
+        controller.isMaskOverlayVisible(active.filename) &&
         currentNaturalWidth > 0 &&
         currentNaturalHeight > 0
     );
-    const paintReady = enabled && !spaceKeyDown;
+    const paintReady =
+      overlayVisible &&
+      Boolean(active && controller.isMaskPaintingEnabled(active.filename)) &&
+      !spaceKeyDown;
     viewer.classList.toggle('is-mask-active', paintReady);
     viewer.classList.toggle('is-mask-rect', paintReady && controller.maskShape === 'rect');
 
-    if (!enabled || !active) {
+    if (!overlayVisible || !active) {
       maskCanvas.hidden = true;
       hideMaskCursorPreview();
       return;
@@ -3074,7 +3267,7 @@ function bootstrapStudioApp(): void {
           spaceKeyDown ||
           !currentActive ||
           !controller.isManualMaskAllowed() ||
-          !controller.isMaskEnabled(currentActive.filename);
+          !controller.isMaskPaintingEnabled(currentActive.filename);
 
         if (!shouldPanInstead && ev.button === 0 && currentActive && currentNaturalWidth > 0 && currentNaturalHeight > 0) {
           const coords = clientToImageCoords(ev.clientX, ev.clientY);
@@ -3222,6 +3415,7 @@ function bootstrapStudioApp(): void {
   const render = (): void => {
     // View mode toggle state
     const isGrid = controller.projectViewMode === 'grid';
+    btnScrollActive.disabled = !controller.activeFilename || controller.files.length === 0;
     btnViewList.classList.toggle('active', !isGrid);
     btnViewGrid.classList.toggle('active', isGrid);
     btnViewList.setAttribute('aria-pressed', String(!isGrid));
@@ -3367,6 +3561,13 @@ function bootstrapStudioApp(): void {
       });
     });
 
+    const showPreloader = controller.shouldShowProjectPreloader;
+    projectPreloader.hidden = !showPreloader;
+    projectPreloaderLabel.textContent = controller.isProjectOpening
+      ? t('projectFolder.openingProject')
+      : t('projectFolder.loadingFiles');
+    emptyDropHint.hidden =
+      showPreloader || (controller.files.length === 0 && !controller.shouldShowEmptyDropHint);
     emptyDropHint.classList.toggle('compact', controller.files.length > 0);
     workspaceSummary.textContent = t('projectFolder.summary', {
       total: controller.files.length,
@@ -3408,42 +3609,13 @@ function bootstrapStudioApp(): void {
         ext: controller.outputFormat.toUpperCase(),
       });
     }
-    const unsupportedActive = controller.getUnsupportedToolFormatInfo();
-    const maskGuidanceActive = controller.getToolMaskGuidanceInfo();
     const neutralColorActive =
       controller.tool === 'color_correction' && !controller.hasColorAdjustments();
     const noPresetSelected = controller.tool === 'presets' && !controller.selectedPresetId;
-    const genPromptMissing =
-      controller.tool === 'generate_image' && !controller.generatePrompt.trim();
-    const genDimsInvalid =
-      controller.tool === 'generate_image' && controller.getParsedGenerateDimensions() === null;
     const aiEditPromptMissing =
       controller.tool === 'ai_edit' && !controller.aiEditPrompt.trim();
     const extendSizeInvalid =
       controller.tool === 'image_extend' && controller.getParsedExtendPx() === null;
-
-    btnProcess.disabled = !controller.canProcessCurrent;
-    btnProcess.title = unsupportedActive
-      ? t('tooltip.processUnsupported', {
-          format: unsupportedActive.activeFormat.toUpperCase(),
-        })
-      : genPromptMissing
-        ? t('tooltip.processGeneratePrompt')
-        : genDimsInvalid
-          ? t('tooltip.processGenerateDims', { min: GEN_MIN_DIM, max: GEN_MAX_DIM })
-          : maskGuidanceActive.status === 'required_missing'
-            ? controller.tool === 'ai_edit'
-              ? t('tooltip.processAiEditMask')
-              : t('tooltip.processMask')
-            : aiEditPromptMissing
-              ? t('tooltip.processAiEditPrompt')
-              : extendSizeInvalid
-                ? t('tooltip.processExtendSize', { min: EXTEND_MIN_PX, max: EXTEND_MAX_PX })
-                : neutralColorActive
-                  ? t('tooltip.processColor')
-                  : noPresetSelected
-                    ? t('tooltip.processPreset')
-                    : t('controlStrip.processTitle');
 
     btnProcessAll.disabled = !controller.canProcessAll;
     const unsupportedSelected = controller.selectedFiles
@@ -3470,18 +3642,19 @@ function bootstrapStudioApp(): void {
               : noPresetSelected
                 ? t('tooltip.processAllPreset')
                 : t('controlStrip.processAllTitle');
-    btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;
     btnOpenFolder.disabled = !controller.isWorkerRunning;
 
     if (controller.isProcessing && controller.progress) {
       progressOverlay.hidden = false;
-      progressTitle.textContent = t('progress.title', {
-        index: controller.progress.index + 1,
-        total: controller.progress.total,
-        filename: controller.progress.filename,
-      });
+      progressTitle.textContent = controller.isCancelling
+        ? t('progress.cancelling')
+        : t('progress.title', {
+            index: controller.progress.index + 1,
+            total: controller.progress.total,
+            filename: controller.progress.filename,
+          });
       progressPercent.textContent = `${Math.round(controller.progress.percent)}%`;
       progressBar.style.width = `${Math.min(100, Math.max(0, controller.progress.percent))}%`;
       const stageLabel = tDynamic(
@@ -3489,9 +3662,17 @@ function bootstrapStudioApp(): void {
         undefined,
         controller.progress.stage
       );
-      progressSub.textContent = t('progress.stageLine', { stage: stageLabel });
+      progressSub.textContent = controller.isCancelling
+        ? t('progress.cancellingSub')
+        : t('progress.stageLine', { stage: stageLabel });
+      btnProgressCancel.disabled = !controller.canCancelJob;
+      btnProgressCancel.textContent = controller.isCancelling
+        ? t('progress.cancelling')
+        : t('progress.cancel');
     } else {
       progressOverlay.hidden = true;
+      btnProgressCancel.disabled = true;
+      btnProgressCancel.textContent = t('progress.cancel');
     }
 
     const activeVerId = controller.activeFile?.active_version_id;
@@ -3552,14 +3733,21 @@ function bootstrapStudioApp(): void {
   const syncMaskUi = (): void => {
     const hasFile = Boolean(controller.activeFile);
     const maskAllowed = controller.isManualMaskAllowed();
-    const maskEnabled = controller.isMaskEnabled();
+    const isHidden = controller.isMaskHidden();
     const hasContent = controller.hasMaskContent();
     const controlsDisabled = !hasFile || !maskAllowed || controller.isBusy;
 
     maskLockedNote.hidden = maskAllowed;
-    btnMaskToggle.disabled = controlsDisabled;
-    btnMaskToggle.classList.toggle('active', maskAllowed && maskEnabled);
-    btnMaskToggle.setAttribute('aria-pressed', maskAllowed && maskEnabled ? 'true' : 'false');
+    maskHiddenNote.hidden = !maskAllowed || !isHidden;
+
+    btnMaskHide.disabled = controlsDisabled || (!hasContent && !isHidden);
+    btnMaskHide.classList.toggle('active', maskAllowed && hasFile && isHidden);
+    btnMaskHide.setAttribute('aria-pressed', maskAllowed && hasFile && isHidden ? 'true' : 'false');
+    if (btnMaskHideLabel) {
+      btnMaskHideLabel.textContent = isHidden ? t('mask.show') : t('mask.hide');
+    }
+    btnMaskHide.title = isHidden ? t('mask.showTitle') : t('mask.hideTitle');
+    btnMaskHide.setAttribute('aria-label', isHidden ? t('mask.showAria') : t('mask.hideAria'));
 
     btnMaskClear.disabled = !hasFile || !maskAllowed || !hasContent || controller.isBusy;
 
@@ -3614,10 +3802,7 @@ function bootstrapStudioApp(): void {
 
     selectLoupePrev.disabled = controlsDisabled;
     selectLoupeNext.disabled = controlsDisabled;
-    btnLoupeToggle.disabled = controlsDisabled;
 
-    loupeMagLabel.textContent = `${controller.loupeMagnification}x`;
-    btnLoupeToggle.title = t('loupe.toggleTitle', { mag: controller.loupeMagnification });
     loupeMagGroup.querySelectorAll<HTMLButtonElement>('[data-loupe-mag]').forEach((btn) => {
       const magVal = Number(btn.dataset.loupeMag);
       const isAct = magVal === controller.loupeMagnification;
@@ -3627,9 +3812,6 @@ function bootstrapStudioApp(): void {
     });
 
     const isLoupeOn = canUse && controller.loupeEnabled;
-    btnLoupeToggle.classList.toggle('active', isLoupeOn);
-    btnLoupeToggle.setAttribute('aria-pressed', isLoupeOn ? 'true' : 'false');
-
     const frame = canvasContent.querySelector<HTMLElement>('.viewer-frame');
     frame?.classList.toggle('is-loupe-active', isLoupeOn);
 
@@ -3694,7 +3876,14 @@ function bootstrapStudioApp(): void {
 
   // Left panel clicks & Drag&Drop
   dropzoneArea.addEventListener('click', (ev) => {
-    if ((ev.target as HTMLElement).closest('.file-item')) return;
+    const target = ev.target as HTMLElement;
+    if (
+      controller.shouldShowProjectPreloader ||
+      target.closest('.file-item') ||
+      target.closest('#project-preloader')
+    ) {
+      return;
+    }
     fileInputMulti.click();
   });
   dropzoneArea.addEventListener('scroll', closeFileInfoPopover);
@@ -3727,7 +3916,15 @@ function bootstrapStudioApp(): void {
     await handleSelectedBrowserFiles(files);
   });
 
-  // View mode & Selection mode toggles
+  // View mode, Scroll-to-active & Selection mode toggles
+  btnScrollActive.addEventListener('click', () => {
+    const active = controller.activeFilename;
+    if (!active) return;
+    const item = Array.from(fileListEl.querySelectorAll<HTMLElement>('.file-item')).find(
+      (el) => el.dataset.filename === active
+    );
+    item?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  });
   btnViewList.addEventListener('click', () => controller.setProjectViewMode('list'));
   btnViewGrid.addEventListener('click', () => controller.setProjectViewMode('grid'));
   btnSelectCycle.addEventListener('click', () => controller.cycleSelectionMode());
@@ -3765,9 +3962,6 @@ function bootstrapStudioApp(): void {
       }
     });
   });
-  btnLoupeToggle.addEventListener('click', () => {
-    controller.toggleLoupe();
-  });
   loupeMagGroup.querySelectorAll<HTMLButtonElement>('[data-loupe-mag]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mag = Number(btn.dataset.loupeMag);
@@ -3796,8 +3990,8 @@ function bootstrapStudioApp(): void {
       updateLoupePositionAndZoom(lastLoupePointer.clientX, lastLoupePointer.clientY);
     }
   });
-  btnMaskToggle.addEventListener('click', () => {
-    controller.toggleMask();
+  btnMaskHide.addEventListener('click', () => {
+    controller.toggleMaskHidden();
   });
   btnMaskClear.addEventListener('click', () => {
     controller.clearMask();
@@ -3814,17 +4008,7 @@ function bootstrapStudioApp(): void {
     });
   });
 
-  // Process, Undo & Open Folder buttons (Control Strip)
-  btnProcess.addEventListener('click', async () => {
-    try {
-      await controller.processCurrent();
-      if (openVersionFilename) {
-        void controller.loadVersionThumbnails(openVersionFilename, true);
-      }
-    } catch (err: any) {
-      showToast(err?.message || String(err), true);
-    }
-  });
+  // Batch Process, Progress Cancel & Open Folder buttons
   btnProcessAll.addEventListener('click', async () => {
     try {
       await controller.processSelected();
@@ -3835,15 +4019,8 @@ function bootstrapStudioApp(): void {
       showToast(err?.message || String(err), true);
     }
   });
-  btnUndo.addEventListener('click', async () => {
-    try {
-      await controller.undoLastAction();
-      if (openVersionFilename) {
-        void controller.loadVersionThumbnails(openVersionFilename, true);
-      }
-    } catch (err: any) {
-      showToast(err?.message || String(err), true);
-    }
+  btnProgressCancel.addEventListener('click', () => {
+    void controller.cancelActiveJob();
   });
   btnOpenFolder.addEventListener('click', async () => {
     try {
@@ -4056,10 +4233,12 @@ function bootstrapStudioApp(): void {
     cleanupClientEvents?.();
     cleanupClientEvents = null;
     connectionStatusNote = { kind: 'i18n', key: 'status.connecting' };
+    controller.setProjectOpening(true);
     render();
 
     const handleWorkerStopped = (reason: string): void => {
       const wasRunning = controller.isWorkerRunning;
+      controller.setProjectOpening(false);
       controller.setWorkerRunning(false, reason);
       if (reason === 'idle_timeout') {
         connectionStatusNote = { kind: 'i18n', key: 'status.stoppedIdle' };
@@ -4102,6 +4281,7 @@ function bootstrapStudioApp(): void {
         },
         onLaunch: async () => {
           connectionStatusNote = { kind: 'i18n', key: 'status.launching' };
+          controller.setProjectOpening(true);
           render();
         },
         onAfterStop: () => {
@@ -4119,7 +4299,9 @@ function bootstrapStudioApp(): void {
           connectionStatusNote = null;
           controller.setClient(appClient);
           controller.setWorkerRunning(true);
-          void controller.refreshFiles();
+          void controller.refreshFiles().finally(() => {
+            controller.setProjectOpening(false);
+          });
         },
         onDaemonReconnect: async (reconnectedClient) => {
           appClient = reconnectedClient;
@@ -4127,7 +4309,11 @@ function bootstrapStudioApp(): void {
           connectionStatusNote = null;
           controller.setClient(reconnectedClient);
           controller.setWorkerRunning(true);
-          await controller.refreshFiles();
+          try {
+            await controller.refreshFiles();
+          } finally {
+            controller.setProjectOpening(false);
+          }
         },
         onLanguageChanged: (nextLang) => {
           syncAppLanguage(nextLang);
@@ -4139,8 +4325,13 @@ function bootstrapStudioApp(): void {
       syncAppLanguage(getClientLanguage(client));
       connectionStatusNote = null;
       controller.setClient(appClient);
-      await controller.refreshFiles();
+      try {
+        await controller.refreshFiles();
+      } finally {
+        controller.setProjectOpening(false);
+      }
     } catch (err: unknown) {
+      controller.setProjectOpening(false);
       const diag = formatClientErrorDiagnostics(err);
       if (isClientErrorCode(err, 'DAEMON_NOT_RUNNING')) {
         console.warn('[AI Photo Studio] JetPack daemon unreachable:', diag.summary, {

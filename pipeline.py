@@ -192,6 +192,10 @@ class PipelineError(ValueError):
     """Domain error raised for invalid paths, formats, or processing options."""
 
 
+class JobCancelledError(PipelineError):
+    """Raised when an active processing or generation job is cooperatively cancelled."""
+
+
 WORKER_MESSAGES: Dict[str, Dict[str, str]] = {
     "en": {
         "invalid_hex_color": "Invalid hex color '{raw}'. Expected '#RRGGBB'.",
@@ -257,6 +261,9 @@ WORKER_MESSAGES: Dict[str, Dict[str, str]] = {
         "invalid_extend_px": "extend_px must be an integer between {lo} and {hi}.",
         "undo_blocked_derived_versions": "Cannot undo generated original '{filename}' while derived versions exist. Undo or delete those versions first.",
         "diffusers_unavailable": "Local diffusers runtime is unavailable ({exc}).",
+        "job_cancelled": "Processing cancelled.",
+        "undo_tool_mismatch": "Latest action belongs to '{actual_tool}', not '{expected_tool}'.",
+        "undo_filename_mismatch": "Latest action does not apply to '{filename}'.",
     },
     "uk": {
         "invalid_hex_color": "Некоректний hex-колір '{raw}'. Очікується '#RRGGBB'.",
@@ -322,6 +329,9 @@ WORKER_MESSAGES: Dict[str, Dict[str, str]] = {
         "invalid_extend_px": "extend_px має бути цілим числом від {lo} до {hi}.",
         "undo_blocked_derived_versions": "Неможливо скасувати згенерований оригінал '{filename}', поки існують похідні версії. Спершу скасуйте або видаліть їх.",
         "diffusers_unavailable": "Локальне середовище diffusers недоступне ({exc}).",
+        "job_cancelled": "Обробку скасовано.",
+        "undo_tool_mismatch": "Остання дія належить '{actual_tool}', а не '{expected_tool}'.",
+        "undo_filename_mismatch": "Остання дія не стосується '{filename}'.",
     },
 }
 
@@ -732,6 +742,8 @@ class StudioPipeline:
         self._version_lock = threading.RLock()
         self._undo_lock = threading.Lock()
         self._undo_stack: List[UndoAction] = []
+        self._job_lock = threading.Lock()
+        self._active_jobs: Dict[str, threading.Event] = {}
         self._cpu_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_cpu_workers or min(4, os.cpu_count() or 2),
             thread_name_prefix="studio-cpu",
@@ -777,6 +789,133 @@ class StudioPipeline:
     def can_undo(self) -> bool:
         with self._undo_lock:
             return len(self._undo_stack) > 0
+
+    @property
+    def last_undo_meta(self) -> Tuple[Optional[str], List[str]]:
+        with self._undo_lock:
+            if not self._undo_stack:
+                return None, []
+            top = self._undo_stack[-1]
+            seen: List[str] = []
+            for item in top.items:
+                if item.filename not in seen:
+                    seen.append(item.filename)
+            return top.tool, seen
+
+    def register_job(self, job_id: Optional[str] = None) -> Tuple[str, threading.Event]:
+        jid = (job_id or "").strip() or uuid.uuid4().hex
+        with self._job_lock:
+            ev = self._active_jobs.get(jid)
+            if ev is None:
+                ev = threading.Event()
+                self._active_jobs[jid] = ev
+            return jid, ev
+
+    def cancel_job(self, job_id: Optional[str] = None) -> List[str]:
+        with self._job_lock:
+            if job_id is not None and job_id.strip():
+                jid = job_id.strip()
+                ev = self._active_jobs.get(jid)
+                if ev is None:
+                    return []
+                ev.set()
+                return [jid]
+            cancelled: List[str] = []
+            for jid, ev in self._active_jobs.items():
+                ev.set()
+                cancelled.append(jid)
+            return cancelled
+
+    def unregister_job(self, job_id: Optional[str]) -> None:
+        if not job_id:
+            return
+        with self._job_lock:
+            self._active_jobs.pop(job_id.strip(), None)
+
+    def _check_cancelled(self, cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError(self._msg("job_cancelled"))
+
+    def _cleanup_model_cache_partials(self) -> int:
+        """Removes temporary or incomplete model download files under model_cache_dir."""
+        removed = 0
+        if not self.model_cache_dir.is_dir():
+            return 0
+        try:
+            for entry in list(self.model_cache_dir.rglob("*")):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                name = entry.name
+                if (
+                    name.startswith(".tmp_")
+                    or name.endswith(".incomplete")
+                    or name.endswith(".tmp")
+                    or name.endswith(".part")
+                ):
+                    try:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
+
+    def _cleanup_working_temp_files(self) -> int:
+        """Removes orphaned .tmp_* artifacts in working_dir and output/ subfolders."""
+        removed = 0
+        for root in (self.working_dir, self.output_dir):
+            if not root.is_dir():
+                continue
+            try:
+                for entry in list(root.rglob(".tmp_*")):
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    try:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        return removed
+
+    def _rollback_cancelled_items(self, items: Iterable[UndoItem]) -> None:
+        """Deletes any output files already created during a cancelled batch and restores active metadata."""
+        item_list = list(items)
+        if not item_list:
+            return
+        with self._version_lock:
+            for item in item_list:
+                try:
+                    if item.created_path.exists():
+                        item.created_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                stem = Path(item.filename).stem
+                if item.is_new_original:
+                    try:
+                        self._cleanup_empty_version_dir(stem)
+                    except PipelineError:
+                        pass
+                    continue
+                try:
+                    orig_path = self.validate_filename(item.filename, allow_missing=False)
+                except PipelineError:
+                    continue
+                remaining = self._list_output_versions(orig_path.stem)
+                if not remaining:
+                    self._cleanup_empty_version_dir(orig_path.stem)
+                else:
+                    valid_ids = {vid for _, vid, _ in remaining}
+                    if (
+                        item.previous_active_version_id == "original"
+                        or item.previous_active_version_id in valid_ids
+                    ):
+                        restored_active = item.previous_active_version_id
+                    else:
+                        restored_active = remaining[-1][1]
+                    self._write_active_version_id(orig_path.stem, restored_active)
 
     def close(self) -> None:
         self._cpu_pool.shutdown(wait=False, cancel_futures=False)
@@ -1345,14 +1484,43 @@ class StudioPipeline:
 
         return self._build_file_record(orig_path)
 
-    def undo_last_action(self) -> Dict[str, Any]:
+    def undo_last_action(
+        self,
+        *,
+        expected_tool: Optional[str] = None,
+        expected_filename: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Reverts the latest processing action, deleting created file(s) from disk."""
         removed: List[Dict[str, str]] = []
+        norm_expected_tool = (
+            expected_tool.strip().lower()
+            if isinstance(expected_tool, str) and expected_tool.strip()
+            else None
+        )
+        norm_expected_file = (
+            expected_filename.strip()
+            if isinstance(expected_filename, str) and expected_filename.strip()
+            else None
+        )
         with self._version_lock:
             with self._undo_lock:
                 if not self._undo_stack:
                     raise PipelineError(self._msg("nothing_to_undo"))
                 top_action = self._undo_stack[-1]
+                if norm_expected_tool is not None and top_action.tool != norm_expected_tool:
+                    raise PipelineError(
+                        self._msg(
+                            "undo_tool_mismatch",
+                            actual_tool=top_action.tool,
+                            expected_tool=norm_expected_tool,
+                        )
+                    )
+                if norm_expected_file is not None and not any(
+                    item.filename == norm_expected_file for item in top_action.items
+                ):
+                    raise PipelineError(
+                        self._msg("undo_filename_mismatch", filename=norm_expected_file)
+                    )
                 for item in top_action.items:
                     if item.is_new_original:
                         try:
@@ -1646,6 +1814,7 @@ class StudioPipeline:
         output_format: str,
         *,
         force_alpha_if_auto: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[Path, str]:
         ext = self._resolve_output_extension(
             orig_path,
@@ -1657,6 +1826,7 @@ class StudioPipeline:
         img_to_save, pil_format, save_kwargs = self._prepare_image_for_save(image, ext)
 
         with self._version_lock:
+            self._check_cancelled(cancel_event)
             vdir = self._version_dir(orig_path.stem)
             vdir.mkdir(parents=True, exist_ok=True)
             existing = self._list_output_versions(orig_path.stem)
@@ -1667,10 +1837,12 @@ class StudioPipeline:
             tmp_path = vdir / f".tmp_{uuid.uuid4().hex}.{ext}"
             try:
                 img_to_save.save(tmp_path, format=pil_format, **save_kwargs)
+                self._check_cancelled(cancel_event)
                 os.replace(tmp_path, target)
             finally:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
+                self._cleanup_empty_version_dir(orig_path.stem)
 
             self._write_active_version_id(orig_path.stem, version_id)
 
@@ -1682,14 +1854,18 @@ class StudioPipeline:
         self,
         model_key: str,
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Path:
         spec = SPANDREL_MODEL_SPECS[model_key]
         spandrel_dir = self.model_cache_dir / "spandrel"
         spandrel_dir.mkdir(parents=True, exist_ok=True)
         dest = spandrel_dir / spec["filename"]
         if dest.is_file() and dest.stat().st_size > 0:
+            self._check_cancelled(cancel_event)
             return dest
 
+        self._check_cancelled(cancel_event)
         emit_progress("downloading_model", 5.0)
         tmp_dest = spandrel_dir / f".tmp_{uuid.uuid4().hex}_{spec['filename']}"
         req = urllib.request.Request(
@@ -1703,15 +1879,21 @@ class StudioPipeline:
                 downloaded = 0
                 with open(tmp_dest, "wb") as out_f:
                     while True:
+                        self._check_cancelled(cancel_event)
                         chunk = resp.read(256 * 1024)
                         if not chunk:
                             break
                         out_f.write(chunk)
                         downloaded += len(chunk)
+                        self._check_cancelled(cancel_event)
                         if total > 0:
                             pct = min(35.0, 5.0 + 30.0 * (downloaded / total))
                             emit_progress("downloading_model", pct)
+            self._check_cancelled(cancel_event)
             os.replace(tmp_dest, dest)
+        except JobCancelledError:
+            self._cleanup_model_cache_partials()
+            raise
         finally:
             if tmp_dest.exists():
                 tmp_dest.unlink(missing_ok=True)
@@ -1723,29 +1905,38 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[Any, str]:
         device = "cpu" if force_cpu else get_torch_device()
         cache_key = f"{model_key}:{device}"
         with self._model_lock:
+            self._check_cancelled(cancel_event)
             cached = self._spandrel_models.get(cache_key)
             if cached is not None:
                 return cached, device
 
-            model_path = self._download_model_if_needed(model_key, emit_progress)
+            model_path = self._download_model_if_needed(
+                model_key, emit_progress, cancel_event=cancel_event
+            )
+            self._check_cancelled(cancel_event)
             emit_progress("loading_model", 40.0)
             import spandrel  # type: ignore
 
             try:
                 model = spandrel.ModelLoader(device=device).load_from_file(str(model_path))
                 model.eval()
+                self._check_cancelled(cancel_event)
                 self._spandrel_models[cache_key] = model
                 return model, device
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 if device != "cpu":
                     print(
                         f"[PhotoStudio] Spandrel load on {device} failed ({exc}); falling back to cpu.",
                         flush=True,
                     )
+                    self._check_cancelled(cancel_event)
                     cpu_key = f"{model_key}:cpu"
                     cached_cpu = self._spandrel_models.get(cpu_key)
                     if cached_cpu is None:
@@ -1762,15 +1953,21 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         if self._spandrel_runner is not None:
-            return self._spandrel_runner(image, model_key, emit_progress)
+            res = self._spandrel_runner(image, model_key, emit_progress)
+            self._check_cancelled(cancel_event)
+            return res
 
         import numpy as np  # type: ignore
         import torch  # type: ignore
         import torch.nn.functional as F  # type: ignore
 
-        model, device = self._get_spandrel_model(model_key, emit_progress, force_cpu=force_cpu)
+        model, device = self._get_spandrel_model(
+            model_key, emit_progress, force_cpu=force_cpu, cancel_event=cancel_event
+        )
         scale = int(getattr(model, "scale", 1) or 1)
 
         has_alpha = image.mode in ("RGBA", "LA")
@@ -1796,6 +1993,7 @@ class StudioPipeline:
                 tile_idx = 0
                 for y in range(tiles_y):
                     for x in range(tiles_x):
+                        self._check_cancelled(cancel_event)
                         ofs_x = x * tile_size
                         ofs_y = y * tile_size
                         in_start_x = max(ofs_x - tile_pad, 0)
@@ -1836,15 +2034,20 @@ class StudioPipeline:
 
                         tile_idx += 1
                         emit_progress("processing", 45.0 + 45.0 * (tile_idx / total_tiles))
+        except JobCancelledError:
+            raise
         except Exception as exc:
             if device != "cpu" and not force_cpu:
                 print(
                     f"[PhotoStudio] Spandrel inference on {device} failed ({exc}); retrying on cpu.",
                     flush=True,
                 )
-                return self._run_spandrel_tiled(image, model_key, emit_progress, force_cpu=True)
+                return self._run_spandrel_tiled(
+                    image, model_key, emit_progress, force_cpu=True, cancel_event=cancel_event
+                )
             raise
 
+        self._check_cancelled(cancel_event)
         out_u8 = (np.clip(out_np, 0.0, 1.0) * 255.0).round().astype(np.uint8)
         out_rgb = Image.fromarray(out_u8, mode="RGB")
 
@@ -1860,8 +2063,10 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Any:
         with self._model_lock:
+            self._check_cancelled(cancel_event)
             if self._rembg_session is not None and not force_cpu:
                 return self._rembg_session
             if self._rembg_session is not None and force_cpu and self._rembg_providers == ["CPUExecutionProvider"]:
@@ -1872,14 +2077,26 @@ class StudioPipeline:
             providers = ["CPUExecutionProvider"] if force_cpu else get_onnx_providers()
             emit_progress("loading_model", 35.0)
             try:
-                self._rembg_session = rembg.new_session("isnet-general-use", providers=providers)
+                self._check_cancelled(cancel_event)
+                session = rembg.new_session("isnet-general-use", providers=providers)
+                if cancel_event is not None and cancel_event.is_set():
+                    self._cleanup_model_cache_partials()
+                    raise JobCancelledError(self._msg("job_cancelled"))
+                self._rembg_session = session
                 self._rembg_providers = list(providers)
+            except JobCancelledError:
+                self._cleanup_model_cache_partials()
+                raise
             except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._cleanup_model_cache_partials()
+                    raise JobCancelledError(self._msg("job_cancelled")) from exc
                 if providers != ["CPUExecutionProvider"]:
                     print(
                         f"[PhotoStudio] ONNX providers {providers} failed ({exc}); falling back to CPUExecutionProvider.",
                         flush=True,
                     )
+                    self._check_cancelled(cancel_event)
                     self._rembg_session = rembg.new_session(
                         "isnet-general-use", providers=["CPUExecutionProvider"]
                     )
@@ -1894,24 +2111,35 @@ class StudioPipeline:
         *,
         only_mask: bool,
         emit_progress: Callable[[str, float], None],
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         if self._rembg_runner is not None:
-            return self._rembg_runner(image, only_mask, emit_progress)
+            res = self._rembg_runner(image, only_mask, emit_progress)
+            self._check_cancelled(cancel_event)
+            return res
 
         import rembg  # type: ignore
 
-        session = self._get_rembg_session(emit_progress)
+        session = self._get_rembg_session(emit_progress, cancel_event=cancel_event)
+        self._check_cancelled(cancel_event)
         emit_progress("processing", 60.0)
         try:
             result = rembg.remove(image, session=session, only_mask=only_mask)
+            self._check_cancelled(cancel_event)
+        except JobCancelledError:
+            raise
         except Exception as exc:
             if self._rembg_providers != ["CPUExecutionProvider"]:
                 print(
                     f"[PhotoStudio] ONNX inference on {self._rembg_providers} failed ({exc}); retrying on CPUExecutionProvider.",
                     flush=True,
                 )
-                session = self._get_rembg_session(emit_progress, force_cpu=True)
+                session = self._get_rembg_session(
+                    emit_progress, force_cpu=True, cancel_event=cancel_event
+                )
                 result = rembg.remove(image, session=session, only_mask=only_mask)
+                self._check_cancelled(cancel_event)
             else:
                 raise
         if not isinstance(result, Image.Image):
@@ -1922,14 +2150,18 @@ class StudioPipeline:
         self,
         model_key: str,
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Path:
         spec = INPAINT_MODEL_SPECS[model_key]
         lama_dir = self.model_cache_dir / "lama"
         lama_dir.mkdir(parents=True, exist_ok=True)
         dest = lama_dir / spec["filename"]
         if dest.is_file() and dest.stat().st_size > 0:
+            self._check_cancelled(cancel_event)
             return dest
 
+        self._check_cancelled(cancel_event)
         emit_progress("downloading_model", 5.0)
         tmp_dest = lama_dir / f".tmp_{uuid.uuid4().hex}_{spec['filename']}"
         req = urllib.request.Request(
@@ -1943,15 +2175,21 @@ class StudioPipeline:
                 downloaded = 0
                 with open(tmp_dest, "wb") as out_f:
                     while True:
+                        self._check_cancelled(cancel_event)
                         chunk = resp.read(256 * 1024)
                         if not chunk:
                             break
                         out_f.write(chunk)
                         downloaded += len(chunk)
+                        self._check_cancelled(cancel_event)
                         if total > 0:
                             pct = min(35.0, 5.0 + 30.0 * (downloaded / total))
                             emit_progress("downloading_model", pct)
+            self._check_cancelled(cancel_event)
             os.replace(tmp_dest, dest)
+        except JobCancelledError:
+            self._cleanup_model_cache_partials()
+            raise
         finally:
             if tmp_dest.exists():
                 tmp_dest.unlink(missing_ok=True)
@@ -1962,29 +2200,38 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[Any, str]:
         device = "cpu" if force_cpu else get_torch_device()
         cache_key = f"lama:{device}"
         with self._model_lock:
+            self._check_cancelled(cancel_event)
             cached = self._inpaint_models.get(cache_key)
             if cached is not None:
                 return cached, device
 
-            model_path = self._download_inpaint_model_if_needed("lama", emit_progress)
+            model_path = self._download_inpaint_model_if_needed(
+                "lama", emit_progress, cancel_event=cancel_event
+            )
+            self._check_cancelled(cancel_event)
             emit_progress("loading_model", 40.0)
             import torch  # type: ignore
 
             try:
                 model = torch.jit.load(str(model_path), map_location=device)
                 model.eval()
+                self._check_cancelled(cancel_event)
                 self._inpaint_models[cache_key] = model
                 return model, device
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 if device != "cpu":
                     print(
                         f"[PhotoStudio] LaMa load on {device} failed ({exc}); falling back to cpu.",
                         flush=True,
                     )
+                    self._check_cancelled(cancel_event)
                     cpu_key = "lama:cpu"
                     cached_cpu = self._inpaint_models.get(cpu_key)
                     if cached_cpu is None:
@@ -2030,6 +2277,86 @@ class StudioPipeline:
         return Image.fromarray(mask_arr, mode="L")
 
     @staticmethod
+    def _group_mask_rois(
+        mask_bin_arr: Any,
+        w: int,
+        h: int,
+        *,
+        pad_scale: float = 0.6,
+        min_pad: int = 64,
+    ) -> List[Tuple[int, int, int, int]]:
+        """Computes padded ROI bounding boxes per connected component, merging overlapping ROIs."""
+        import numpy as np  # type: ignore
+
+        mask_bool = mask_bin_arr > 0
+        if not mask_bool.any():
+            return []
+
+        try:
+            from scipy.ndimage import label  # type: ignore
+
+            labeled, num_comp = label(mask_bool, structure=np.ones((3, 3), dtype=np.uint8))
+        except Exception:
+            num_comp = 0
+            labeled = None
+
+        boxes: List[List[int]] = []
+        if labeled is not None and num_comp > 1:
+            for comp_idx in range(1, num_comp + 1):
+                ys, xs = np.where(labeled == comp_idx)
+                if ys.size == 0:
+                    continue
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+                pad = max(min_pad, int(round(max(x1 - x0, y1 - y0) * pad_scale)))
+                boxes.append(
+                    [
+                        max(0, x0 - pad),
+                        max(0, y0 - pad),
+                        min(w, x1 + pad),
+                        min(h, y1 + pad),
+                    ]
+                )
+            # Merge overlapping boxes iteratively until disjoint
+            merged = True
+            while merged and len(boxes) > 1:
+                merged = False
+                next_boxes: List[List[int]] = []
+                while boxes:
+                    cur = boxes.pop(0)
+                    did_merge = False
+                    for idx, other in enumerate(next_boxes):
+                        if not (
+                            cur[2] <= other[0]
+                            or cur[0] >= other[2]
+                            or cur[3] <= other[1]
+                            or cur[1] >= other[3]
+                        ):
+                            next_boxes[idx] = [
+                                min(cur[0], other[0]),
+                                min(cur[1], other[1]),
+                                max(cur[2], other[2]),
+                                max(cur[3], other[3]),
+                            ]
+                            did_merge = True
+                            merged = True
+                            break
+                    if not did_merge:
+                        next_boxes.append(cur)
+                boxes = next_boxes
+        else:
+            ys, xs = np.where(mask_bool)
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            pad = max(min_pad, int(round(max(x1 - x0, y1 - y0) * pad_scale)))
+            boxes = [[max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)]]
+
+        total_roi_area = sum((bx1 - bx0) * (by1 - by0) for bx0, by0, bx1, by1 in boxes)
+        if total_roi_area >= 0.72 * w * h:
+            return [(0, 0, w, h)]
+        return [(bx0, by0, bx1, by1) for bx0, by0, bx1, by1 in boxes]
+
+    @staticmethod
     def _cv_harmonic_inpaint(image_rgb: Image.Image, mask_l: Image.Image) -> Image.Image:
         """Pure NumPy/SciPy multi-scale harmonic diffusion fallback when LaMa weights are unavailable."""
         import numpy as np  # type: ignore
@@ -2064,10 +2391,12 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
         """Runs local inpainting strictly inside non-zero pixels of mask while preserving outside pixels and alpha."""
         import numpy as np  # type: ignore
 
+        self._check_cancelled(cancel_event)
         mask_l = mask.convert("L")
         if mask_l.size != image.size:
             mask_l = mask_l.resize(image.size, Image.Resampling.BILINEAR)
@@ -2082,6 +2411,7 @@ class StudioPipeline:
 
         if self._inpaint_runner is not None:
             runner_res = self._inpaint_runner(image, strict_mask, emit_progress)
+            self._check_cancelled(cancel_event)
             if not isinstance(runner_res, Image.Image):
                 runner_res = Image.open(io.BytesIO(runner_res))
             pred_rgb = runner_res.convert("RGB")
@@ -2095,84 +2425,92 @@ class StudioPipeline:
             return composited_rgb
 
         w, h = orig_rgb.size
-        ys, xs = np.where(mask_bin_arr > 0)
-        y0, y1 = int(ys.min()), int(ys.max()) + 1
-        x0, x1 = int(xs.min()), int(xs.max()) + 1
-        bh = y1 - y0
-        bw = x1 - x0
-        pad = max(64, int(round(max(bw, bh) * 0.6)))
-        roi_x0 = max(0, x0 - pad)
-        roi_y0 = max(0, y0 - pad)
-        roi_x1 = min(w, x1 + pad)
-        roi_y1 = min(h, y1 + pad)
-        if (roi_x1 - roi_x0) * (roi_y1 - roi_y0) >= 0.72 * w * h:
-            roi_x0, roi_y0, roi_x1, roi_y1 = 0, 0, w, h
-
-        roi_rgb = orig_rgb.crop((roi_x0, roi_y0, roi_x1, roi_y1))
-        roi_mask = strict_mask.crop((roi_x0, roi_y0, roi_x1, roi_y1))
-
-        # Downscale huge ROIs cleanly to avoid excessive VRAM/RAM spikes during inference
-        rw, rh = roi_rgb.size
-        max_infer_side = 1536
-        scale_down = min(1.0, max_infer_side / max(rw, rh))
-        if scale_down < 1.0:
-            infer_w = max(8, int(round(rw * scale_down)))
-            infer_h = max(8, int(round(rh * scale_down)))
-            infer_rgb = roi_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
-            infer_mask = roi_mask.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
-        else:
-            infer_rgb = roi_rgb
-            infer_mask = roi_mask
-
-        # Slightly dilate input mask inside inference ROI so edge halos are cleanly covered
-        infer_mask_dilated = infer_mask.filter(ImageFilter.MaxFilter(3))
-
-        try:
-            import torch  # type: ignore
-            import torch.nn.functional as F  # type: ignore
-
-            model, device = self._get_lama_model(emit_progress, force_cpu=force_cpu)
-            emit_progress("processing", 60.0)
-
-            np_img = np.asarray(infer_rgb, dtype=np.float32) / 255.0
-            np_mask = (np.asarray(infer_mask_dilated, dtype=np.uint8) > 16).astype(np.float32)
-
-            img_t = torch.from_numpy(np.transpose(np_img, (2, 0, 1))).unsqueeze(0)
-            mask_t = torch.from_numpy(np_mask).unsqueeze(0).unsqueeze(0)
-
-            ih, iw = img_t.shape[2], img_t.shape[3]
-            pad_h = (8 - (ih % 8)) % 8
-            pad_w = (8 - (iw % 8)) % 8
-            if pad_h > 0 or pad_w > 0:
-                img_t = F.pad(img_t, (0, pad_w, 0, pad_h), mode="reflect")
-                mask_t = F.pad(mask_t, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
-
-            with torch.inference_mode():
-                pred_t = model(img_t.to(device), mask_t.to(device))
-            pred_t = pred_t[:, :, :ih, :iw].squeeze(0).detach().cpu()
-            pred_hwc = np.transpose(pred_t.numpy(), (1, 2, 0))
-            if float(pred_hwc.max()) <= 1.5 and float(np_img.max()) > 0.02:
-                pred_hwc = pred_hwc * 255.0
-            pred_u8 = np.clip(np.round(pred_hwc), 0, 255).astype(np.uint8)
-            pred_roi = Image.fromarray(pred_u8, mode="RGB")
-            if pred_roi.size != (rw, rh):
-                pred_roi = pred_roi.resize((rw, rh), Image.Resampling.LANCZOS)
-        except Exception as exc:
-            if not force_cpu:
-                try:
-                    return self._run_inpaint(image, strict_mask, emit_progress, force_cpu=True)
-                except Exception as cpu_exc:
-                    exc = cpu_exc
-            print(
-                f"[PhotoStudio] LaMa inference unavailable ({exc}); falling back to local harmonic inpaint.",
-                flush=True,
-            )
-            emit_progress("processing", 65.0)
-            pred_roi = self._cv_harmonic_inpaint(roi_rgb, roi_mask)
-
-        emit_progress("compositing", 85.0)
+        roi_groups = self._group_mask_rois(mask_bin_arr, w, h)
         full_pred_rgb = orig_rgb.copy()
-        full_pred_rgb.paste(pred_roi, (roi_x0, roi_y0))
+
+        for roi_idx, (roi_x0, roi_y0, roi_x1, roi_y1) in enumerate(roi_groups):
+            self._check_cancelled(cancel_event)
+            roi_rgb = orig_rgb.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+            roi_mask = strict_mask.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+
+            # Downscale huge ROIs cleanly to avoid excessive VRAM/RAM spikes during inference
+            rw, rh = roi_rgb.size
+            max_infer_side = 1536
+            scale_down = min(1.0, max_infer_side / max(rw, rh))
+            if scale_down < 1.0:
+                infer_w = max(8, int(round(rw * scale_down)))
+                infer_h = max(8, int(round(rh * scale_down)))
+                infer_rgb = roi_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
+                infer_mask = roi_mask.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
+            else:
+                infer_rgb = roi_rgb
+                infer_mask = roi_mask
+
+            # Slightly dilate input mask inside inference ROI so edge halos are cleanly covered
+            infer_mask_dilated = infer_mask.filter(ImageFilter.MaxFilter(3))
+
+            try:
+                import torch  # type: ignore
+                import torch.nn.functional as F  # type: ignore
+
+                model, device = self._get_lama_model(
+                    emit_progress, force_cpu=force_cpu, cancel_event=cancel_event
+                )
+                self._check_cancelled(cancel_event)
+                roi_pct = 55.0 + 25.0 * (roi_idx / max(1, len(roi_groups)))
+                emit_progress("processing", roi_pct)
+
+                np_img = np.asarray(infer_rgb, dtype=np.float32) / 255.0
+                np_mask = (np.asarray(infer_mask_dilated, dtype=np.uint8) > 16).astype(np.float32)
+
+                img_t = torch.from_numpy(np.transpose(np_img, (2, 0, 1))).unsqueeze(0)
+                mask_t = torch.from_numpy(np_mask).unsqueeze(0).unsqueeze(0)
+
+                ih, iw = img_t.shape[2], img_t.shape[3]
+                pad_h = (8 - (ih % 8)) % 8
+                pad_w = (8 - (iw % 8)) % 8
+                if pad_h > 0 or pad_w > 0:
+                    img_t = F.pad(img_t, (0, pad_w, 0, pad_h), mode="reflect")
+                    mask_t = F.pad(mask_t, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+
+                with torch.inference_mode():
+                    pred_t = model(img_t.to(device), mask_t.to(device))
+                self._check_cancelled(cancel_event)
+                pred_t = pred_t[:, :, :ih, :iw].squeeze(0).detach().cpu()
+                pred_hwc = np.transpose(pred_t.numpy(), (1, 2, 0))
+                if float(pred_hwc.max()) <= 1.5 and float(np_img.max()) > 0.02:
+                    pred_hwc = pred_hwc * 255.0
+                pred_u8 = np.clip(np.round(pred_hwc), 0, 255).astype(np.uint8)
+                pred_roi = Image.fromarray(pred_u8, mode="RGB")
+                if pred_roi.size != (rw, rh):
+                    pred_roi = pred_roi.resize((rw, rh), Image.Resampling.LANCZOS)
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                if not force_cpu:
+                    try:
+                        return self._run_inpaint(
+                            image,
+                            strict_mask,
+                            emit_progress,
+                            force_cpu=True,
+                            cancel_event=cancel_event,
+                        )
+                    except JobCancelledError:
+                        raise
+                    except Exception as cpu_exc:
+                        exc = cpu_exc
+                print(
+                    f"[PhotoStudio] LaMa inference unavailable ({exc}); falling back to local harmonic inpaint.",
+                    flush=True,
+                )
+                emit_progress("processing", 65.0)
+                pred_roi = self._cv_harmonic_inpaint(roi_rgb, roi_mask)
+
+            full_pred_rgb.paste(pred_roi, (roi_x0, roi_y0))
+
+        self._check_cancelled(cancel_event)
+        emit_progress("compositing", 85.0)
         composited_rgb = Image.composite(full_pred_rgb, orig_rgb, strict_mask)
 
         if orig_alpha is not None:
@@ -2223,14 +2561,24 @@ class StudioPipeline:
                 return Image.new("L", (w, h), 0)
 
             stroke_score = (res_fine * 0.65 + res_med * 0.35 + grad * 0.25) * (1.0 - np.clip(sat * 0.6, 0.0, 0.5))
-            roi_vals = stroke_score[roi_bin]
-            thresh = max(0.025, float(np.percentile(roi_vals, 55)) if roi_vals.size > 0 else 0.025)
-            cand = roi_bin & ((stroke_score > thresh) | (res_fine > 0.03) | (np.abs(lum - float(np.median(lum[roi_bin]))) > 0.04))
-            if int(cand.sum()) < max(4, int(roi_bin.sum() * 0.03)):
-                # User painted a tight mask over a low-contrast watermark -> treat entire ROI as watermark
-                cand = roi_bin
-            else:
-                cand = binary_dilation(binary_closing(cand, iterations=1), iterations=2) & roi_bin
+            labeled_roi, num_comp = label(roi_bin, structure=np.ones((3, 3), dtype=np.uint8))
+            cand = np.zeros((h, w), dtype=bool)
+            for comp_idx in range(1, num_comp + 1):
+                comp = labeled_roi == comp_idx
+                comp_vals = stroke_score[comp]
+                thresh = max(0.025, float(np.percentile(comp_vals, 55)) if comp_vals.size > 0 else 0.025)
+                comp_med_lum = float(np.median(lum[comp]))
+                comp_cand = comp & (
+                    (stroke_score > thresh)
+                    | (res_fine > 0.03)
+                    | (np.abs(lum - comp_med_lum) > 0.04)
+                )
+                if int(comp_cand.sum()) < max(4, int(comp.sum() * 0.03)):
+                    # User painted a tight mask over a low-contrast watermark -> treat entire component as watermark
+                    comp_cand = comp
+                else:
+                    comp_cand = binary_dilation(binary_closing(comp_cand, iterations=1), iterations=2) & comp
+                cand |= comp_cand
             return Image.fromarray((cand.astype(np.uint8) * 255), mode="L")
 
         # Auto detection mode (no user mask provided)
@@ -2316,6 +2664,7 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[Any, Dict[str, Any], str]:
         specs = GENERATE_MODEL_SPECS if task_kind == "generate" else INPAINT_GEN_MODEL_SPECS
         if model_id not in specs:
@@ -2331,6 +2680,7 @@ class StudioPipeline:
         cache_key = f"{task_kind}:{model_id}:{device}"
 
         with self._model_lock:
+            self._check_cancelled(cancel_event)
             cached = self._diffusers_pipelines.get(cache_key)
             if cached is not None:
                 return cached, spec, device
@@ -2373,6 +2723,7 @@ class StudioPipeline:
             torch_dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
 
             def _load_for(target_device: str, target_dtype: Any) -> Any:
+                self._check_cancelled(cancel_event)
                 try:
                     loaded = pipe_cls.from_pretrained(
                         spec["repo_id"],
@@ -2387,6 +2738,9 @@ class StudioPipeline:
                         torch_dtype=target_dtype,
                         cache_dir=cache_dir,
                     )
+                if cancel_event is not None and cancel_event.is_set():
+                    self._cleanup_model_cache_partials()
+                    raise JobCancelledError(self._msg("job_cancelled"))
                 emit_progress("loading_model", 32.0)
                 if ptype == "sd15_t2i" and hasattr(loaded, "scheduler"):
                     try:
@@ -2401,18 +2755,26 @@ class StudioPipeline:
                         loaded.enable_attention_slicing()
                     except Exception:
                         pass
+                self._check_cancelled(cancel_event)
                 return loaded
 
             try:
                 pipe = _load_for(device, torch_dtype)
                 self._diffusers_pipelines[cache_key] = pipe
                 return pipe, spec, device
+            except JobCancelledError:
+                self._cleanup_model_cache_partials()
+                raise
             except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    self._cleanup_model_cache_partials()
+                    raise JobCancelledError(self._msg("job_cancelled")) from exc
                 if device != "cpu":
                     print(
                         f"[PhotoStudio] Diffusers load on {device} failed ({exc}); falling back to cpu.",
                         flush=True,
                     )
+                    self._check_cancelled(cancel_event)
                     cpu_key = f"{task_kind}:{model_id}:cpu"
                     pipe = _load_for("cpu", torch.float32)
                     self._diffusers_pipelines[cpu_key] = pipe
@@ -2428,20 +2790,28 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         pipe, spec, device = self._get_diffusers_pipeline(
-            "generate", model_id, emit_progress, force_cpu=force_cpu
+            "generate",
+            model_id,
+            emit_progress,
+            force_cpu=force_cpu,
+            cancel_event=cancel_event,
         )
         steps = int(spec["num_inference_steps"])
         guidance = float(spec["guidance_scale"])
         emit_progress("generating", 45.0)
 
         def _step_cb(_pipe: Any, step_idx: int, _ts: Any, callback_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+            self._check_cancelled(cancel_event)
             pct = 45.0 + 45.0 * min(1.0, float(step_idx + 1) / max(1, steps))
             emit_progress("generating", pct)
             return callback_kwargs
 
         try:
+            self._check_cancelled(cancel_event)
             kwargs: Dict[str, Any] = {
                 "prompt": prompt,
                 "width": width,
@@ -2453,10 +2823,13 @@ class StudioPipeline:
                 out = pipe(**kwargs, callback_on_step_end=_step_cb)
             except TypeError:
                 out = pipe(**kwargs)
+            self._check_cancelled(cancel_event)
             result = out.images[0].convert("RGB")
             if self._is_invalid_diffusers_frame(result):
                 raise RuntimeError("Generated frame was invalid (NaN or blank).")
             return result
+        except JobCancelledError:
+            raise
         except Exception as exc:
             if device != "cpu" and not force_cpu:
                 print(
@@ -2464,7 +2837,13 @@ class StudioPipeline:
                     flush=True,
                 )
                 return self._run_diffusers_t2i(
-                    prompt, model_id, width, height, emit_progress, force_cpu=True
+                    prompt,
+                    model_id,
+                    width,
+                    height,
+                    emit_progress,
+                    force_cpu=True,
+                    cancel_event=cancel_event,
                 )
             raise
 
@@ -2477,20 +2856,28 @@ class StudioPipeline:
         emit_progress: Callable[[str, float], None],
         *,
         force_cpu: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         pipe, spec, device = self._get_diffusers_pipeline(
-            "inpaint", model_id, emit_progress, force_cpu=force_cpu
+            "inpaint",
+            model_id,
+            emit_progress,
+            force_cpu=force_cpu,
+            cancel_event=cancel_event,
         )
         steps = int(spec["num_inference_steps"])
         guidance = float(spec["guidance_scale"])
         emit_progress("generating", 45.0)
 
         def _step_cb(_pipe: Any, step_idx: int, _ts: Any, callback_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+            self._check_cancelled(cancel_event)
             pct = 45.0 + 42.0 * min(1.0, float(step_idx + 1) / max(1, steps))
             emit_progress("generating", pct)
             return callback_kwargs
 
         try:
+            self._check_cancelled(cancel_event)
             kwargs: Dict[str, Any] = {
                 "prompt": prompt,
                 "image": image_rgb,
@@ -2504,10 +2891,13 @@ class StudioPipeline:
                 out = pipe(**kwargs, callback_on_step_end=_step_cb)
             except TypeError:
                 out = pipe(**kwargs)
+            self._check_cancelled(cancel_event)
             result = out.images[0].convert("RGB")
             if self._is_invalid_diffusers_frame(result):
                 raise RuntimeError("Inpainted frame was invalid (NaN or blank).")
             return result
+        except JobCancelledError:
+            raise
         except Exception as exc:
             if device != "cpu" and not force_cpu:
                 print(
@@ -2515,7 +2905,13 @@ class StudioPipeline:
                     flush=True,
                 )
                 return self._run_diffusers_inpaint(
-                    image_rgb, mask_l, prompt, model_id, emit_progress, force_cpu=True
+                    image_rgb,
+                    mask_l,
+                    prompt,
+                    model_id,
+                    emit_progress,
+                    force_cpu=True,
+                    cancel_event=cancel_event,
                 )
             raise
 
@@ -2550,6 +2946,8 @@ class StudioPipeline:
         height: int = 512,
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, float], None]] = None,
+        job_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> StudioFileRecord:
         """Generates a new root-level original image from a text prompt using a local AI model."""
         emit = on_progress or (lambda _stage, _pct: None)
@@ -2575,57 +2973,80 @@ class StudioPipeline:
         )
         ext = self._resolve_generate_extension(output_format)
 
-        emit("preparing", 5.0)
-        infer_w, infer_h = self._align_diffusers_size(target_w, target_h, max_side=1024, min_side=64)
+        own_job_id: Optional[str] = None
+        if cancel_event is None:
+            own_job_id, cancel_event = self.register_job(job_id)
 
-        with self._gpu_semaphore:
-            if self._generate_runner is not None:
-                raw_out = self._generate_runner(clean_prompt, clean_model, target_w, target_h, emit)
-                if not isinstance(raw_out, Image.Image):
-                    raw_out = Image.open(io.BytesIO(raw_out))
-                generated = raw_out.convert("RGB")
-            else:
-                generated = self._run_diffusers_t2i(
-                    clean_prompt, clean_model, infer_w, infer_h, emit
-                )
+        try:
+            self._check_cancelled(cancel_event)
+            emit("preparing", 5.0)
+            infer_w, infer_h = self._align_diffusers_size(target_w, target_h, max_side=1024, min_side=64)
 
-        if generated.size != (target_w, target_h):
-            generated = generated.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            with self._gpu_semaphore:
+                self._check_cancelled(cancel_event)
+                if self._generate_runner is not None:
+                    raw_out = self._generate_runner(clean_prompt, clean_model, target_w, target_h, emit)
+                    self._check_cancelled(cancel_event)
+                    if not isinstance(raw_out, Image.Image):
+                        raw_out = Image.open(io.BytesIO(raw_out))
+                    generated = raw_out.convert("RGB")
+                else:
+                    generated = self._run_diffusers_t2i(
+                        clean_prompt,
+                        clean_model,
+                        infer_w,
+                        infer_h,
+                        emit,
+                        cancel_event=cancel_event,
+                    )
 
-        emit("saving", 95.0)
-        slug = re.sub(r"[^a-z0-9]+", "-", clean_prompt.lower()).strip("-")[:24] or "image"
-        filename = f"gen-{slug}-{uuid.uuid4().hex[:6]}.{ext}"
-        target = self.validate_filename(filename, allow_missing=True)
+            self._check_cancelled(cancel_event)
+            if generated.size != (target_w, target_h):
+                generated = generated.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
-        img_to_save, pil_format, save_kwargs = self._prepare_image_for_save(generated, ext)
-        with self._version_lock:
-            tmp_path = self.working_dir / f".tmp_gen_{uuid.uuid4().hex}.{ext}"
-            try:
-                img_to_save.save(tmp_path, format=pil_format, **save_kwargs)
-                os.replace(tmp_path, target)
-            finally:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
+            emit("saving", 95.0)
+            slug = re.sub(r"[^a-z0-9]+", "-", clean_prompt.lower()).strip("-")[:24] or "image"
+            filename = f"gen-{slug}-{uuid.uuid4().hex[:6]}.{ext}"
+            target = self.validate_filename(filename, allow_missing=True)
 
-        with self._undo_lock:
-            self._undo_stack.append(
-                UndoAction(
-                    tool="generate_image",
-                    items=(
-                        UndoItem(
-                            filename=target.name,
-                            created_version_id="original",
-                            created_path=target,
-                            previous_active_version_id="original",
-                            is_new_original=True,
+            img_to_save, pil_format, save_kwargs = self._prepare_image_for_save(generated, ext)
+            with self._version_lock:
+                self._check_cancelled(cancel_event)
+                tmp_path = self.working_dir / f".tmp_gen_{uuid.uuid4().hex}.{ext}"
+                try:
+                    img_to_save.save(tmp_path, format=pil_format, **save_kwargs)
+                    self._check_cancelled(cancel_event)
+                    os.replace(tmp_path, target)
+                finally:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+
+            with self._undo_lock:
+                self._undo_stack.append(
+                    UndoAction(
+                        tool="generate_image",
+                        items=(
+                            UndoItem(
+                                filename=target.name,
+                                created_version_id="original",
+                                created_path=target,
+                                previous_active_version_id="original",
+                                is_new_original=True,
+                            ),
                         ),
-                    ),
+                    )
                 )
-            )
 
-        record = self._build_file_record(target)
-        emit("complete", 100.0)
-        return record
+            record = self._build_file_record(target)
+            emit("complete", 100.0)
+            return record
+        except JobCancelledError:
+            self._cleanup_model_cache_partials()
+            self._cleanup_working_temp_files()
+            raise
+        finally:
+            if own_job_id is not None:
+                self.unregister_job(own_job_id)
 
     # --- Tool Implementations ---
 
@@ -2635,9 +3056,12 @@ class StudioPipeline:
         mask_bytes: Optional[bytes | bytearray | memoryview],
         params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
         import numpy as np  # type: ignore
 
+        self._check_cancelled(cancel_event)
         clean_prompt = str(params.get("prompt") or "").strip()
         if not clean_prompt:
             raise PipelineError(self._msg("prompt_required"))
@@ -2663,10 +3087,12 @@ class StudioPipeline:
         orig_rgb = image.convert("RGB")
 
         with self._gpu_semaphore:
+            self._check_cancelled(cancel_event)
             if self._generative_inpaint_runner is not None:
                 runner_res = self._generative_inpaint_runner(
                     image, strict_mask, clean_prompt, clean_model, emit_progress
                 )
+                self._check_cancelled(cancel_event)
                 if not isinstance(runner_res, Image.Image):
                     runner_res = Image.open(io.BytesIO(runner_res))
                 pred_rgb = runner_res.convert("RGB")
@@ -2677,40 +3103,48 @@ class StudioPipeline:
             else:
                 mask_arr = np.asarray(strict_mask, dtype=np.uint8)
                 w, h = orig_rgb.size
-                ys, xs = np.where(mask_arr > 0)
-                y0, y1 = int(ys.min()), int(ys.max()) + 1
-                x0, x1 = int(xs.min()), int(xs.max()) + 1
-                bw, bh = x1 - x0, y1 - y0
-                pad = max(64, int(round(max(bw, bh) * 0.6)))
-                roi_x0 = max(0, x0 - pad)
-                roi_y0 = max(0, y0 - pad)
-                roi_x1 = min(w, x1 + pad)
-                roi_y1 = min(h, y1 + pad)
-                if (roi_x1 - roi_x0) * (roi_y1 - roi_y0) >= 0.72 * w * h:
-                    roi_x0, roi_y0, roi_x1, roi_y1 = 0, 0, w, h
-
-                roi_rgb = orig_rgb.crop((roi_x0, roi_y0, roi_x1, roi_y1))
-                roi_mask = strict_mask.crop((roi_x0, roi_y0, roi_x1, roi_y1))
-                rw, rh = roi_rgb.size
-                infer_w, infer_h = self._align_diffusers_size(rw, rh, max_side=1024, min_side=64)
-                infer_rgb = (
-                    roi_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
-                    if (infer_w, infer_h) != (rw, rh)
-                    else roi_rgb
-                )
-                infer_mask = (
-                    roi_mask.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
-                    if (infer_w, infer_h) != (rw, rh)
-                    else roi_mask
-                )
-                pred_roi = self._run_diffusers_inpaint(
-                    infer_rgb, infer_mask, clean_prompt, clean_model, emit_progress
-                )
-                if pred_roi.size != (rw, rh):
-                    pred_roi = pred_roi.resize((rw, rh), Image.Resampling.LANCZOS)
-                emit_progress("compositing", 90.0)
+                roi_groups = self._group_mask_rois(mask_arr, w, h)
                 full_pred_rgb = orig_rgb.copy()
-                full_pred_rgb.paste(pred_roi, (roi_x0, roi_y0))
+                total_rois = max(1, len(roi_groups))
+
+                for roi_idx, (roi_x0, roi_y0, roi_x1, roi_y1) in enumerate(roi_groups):
+                    self._check_cancelled(cancel_event)
+                    roi_rgb = orig_rgb.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+                    roi_mask = strict_mask.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+                    rw, rh = roi_rgb.size
+                    infer_w, infer_h = self._align_diffusers_size(rw, rh, max_side=1024, min_side=64)
+                    infer_rgb = (
+                        roi_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
+                        if (infer_w, infer_h) != (rw, rh)
+                        else roi_rgb
+                    )
+                    infer_mask = (
+                        roi_mask.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
+                        if (infer_w, infer_h) != (rw, rh)
+                        else roi_mask
+                    )
+
+                    def _roi_prog(stage: str, pct: float, _idx: int = roi_idx) -> None:
+                        if total_rois == 1:
+                            emit_progress(stage, pct)
+                        else:
+                            scaled = (_idx * 100.0 + pct) / total_rois
+                            emit_progress(stage, min(88.0, scaled))
+
+                    pred_roi = self._run_diffusers_inpaint(
+                        infer_rgb,
+                        infer_mask,
+                        clean_prompt,
+                        clean_model,
+                        _roi_prog,
+                        cancel_event=cancel_event,
+                    )
+                    if pred_roi.size != (rw, rh):
+                        pred_roi = pred_roi.resize((rw, rh), Image.Resampling.LANCZOS)
+                    full_pred_rgb.paste(pred_roi, (roi_x0, roi_y0))
+
+                self._check_cancelled(cancel_event)
+                emit_progress("compositing", 90.0)
                 composited_rgb = Image.composite(full_pred_rgb, orig_rgb, strict_mask)
 
         if orig_alpha is not None:
@@ -2724,10 +3158,13 @@ class StudioPipeline:
         image: Image.Image,
         params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
         import numpy as np  # type: ignore
         from scipy.ndimage import distance_transform_edt, gaussian_filter  # type: ignore
 
+        self._check_cancelled(cancel_event)
         direction = str(params.get("extend_direction") or "").strip().lower()
         if direction not in EXTEND_DIRECTIONS:
             raise PipelineError(
@@ -2815,6 +3252,7 @@ class StudioPipeline:
         infer_mask_full = Image.fromarray(infer_arr, mode="L")
 
         with self._gpu_semaphore:
+            self._check_cancelled(cancel_event)
             if self._generative_inpaint_runner is not None:
                 runner_input = expanded_rgb
                 if orig_alpha is not None:
@@ -2826,6 +3264,7 @@ class StudioPipeline:
                 runner_res = self._generative_inpaint_runner(
                     runner_input, strict_mask, user_prompt, clean_model, emit_progress
                 )
+                self._check_cancelled(cancel_event)
                 if not isinstance(runner_res, Image.Image):
                     runner_res = Image.open(io.BytesIO(runner_res))
                 pred_rgb = runner_res.convert("RGB")
@@ -2848,11 +3287,17 @@ class StudioPipeline:
                     else infer_mask_full
                 )
                 pred_rgb = self._run_diffusers_inpaint(
-                    infer_rgb, infer_mask, effective_prompt, clean_model, emit_progress
+                    infer_rgb,
+                    infer_mask,
+                    effective_prompt,
+                    clean_model,
+                    emit_progress,
+                    cancel_event=cancel_event,
                 )
                 if pred_rgb.size != (new_w, new_h):
                     pred_rgb = pred_rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
+        self._check_cancelled(cancel_event)
         emit_progress("compositing", 90.0)
         composited_rgb = Image.composite(pred_rgb, expanded_rgb, strict_mask)
 
@@ -2870,14 +3315,20 @@ class StudioPipeline:
         mask_bytes: Optional[bytes | bytearray | memoryview],
         _params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         if not mask_bytes:
             raise PipelineError(self._msg("magic_eraser_requires_mask"))
         mask_img = self._decode_mask_bytes(mask_bytes, image.size, lang=self.language)
         if mask_img.getextrema()[1] == 0:
             raise PipelineError(self._msg("magic_eraser_requires_mask"))
         with self._gpu_semaphore:
-            return self._run_inpaint(image, mask_img, emit_progress)
+            self._check_cancelled(cancel_event)
+            return self._run_inpaint(
+                image, mask_img, emit_progress, cancel_event=cancel_event
+            )
 
     def _tool_watermark_remover(
         self,
@@ -2885,7 +3336,10 @@ class StudioPipeline:
         mask_bytes: Optional[bytes | bytearray | memoryview],
         _params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         user_mask: Optional[Image.Image] = None
         if mask_bytes:
             decoded = self._decode_mask_bytes(mask_bytes, image.size, lang=self.language)
@@ -2893,6 +3347,7 @@ class StudioPipeline:
                 user_mask = decoded
 
         emit_progress("detecting_watermark", 20.0)
+        self._check_cancelled(cancel_event)
         if user_mask is not None:
             wm_mask = self._detect_watermark_mask(image, roi_mask=user_mask)
             if wm_mask.getextrema()[1] == 0:
@@ -2904,38 +3359,58 @@ class StudioPipeline:
                 return image.copy()
 
         with self._gpu_semaphore:
-            return self._run_inpaint(image, wm_mask, emit_progress)
+            self._check_cancelled(cancel_event)
+            return self._run_inpaint(
+                image, wm_mask, emit_progress, cancel_event=cancel_event
+            )
 
     def _tool_upscale(
         self,
         image: Image.Image,
         params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         scale = int(params.get("scale", 2))
         if scale not in (2, 4):
             raise PipelineError(self._msg("unsupported_upscale_scale", scale=scale))
         model_key = "upscale_x4" if scale == 4 else "upscale_x2"
         with self._gpu_semaphore:
-            return self._run_spandrel_tiled(image, model_key, emit_progress)
+            self._check_cancelled(cancel_event)
+            return self._run_spandrel_tiled(
+                image, model_key, emit_progress, cancel_event=cancel_event
+            )
 
     def _tool_enhance(
         self,
         image: Image.Image,
         _params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         orig_size = image.size
         with self._gpu_semaphore:
+            self._check_cancelled(cancel_event)
             try:
-                enhanced = self._run_spandrel_tiled(image, "enhance_1x", emit_progress)
+                enhanced = self._run_spandrel_tiled(
+                    image, "enhance_1x", emit_progress, cancel_event=cancel_event
+                )
+            except JobCancelledError:
+                raise
             except Exception as exc:
                 print(
                     f"[PhotoStudio] enhance_1x failed ({exc}); falling back to upscale_x2 + LANCZOS.",
                     flush=True,
                 )
                 # Fallback to RealESRGAN_x2plus + high-quality LANCZOS downscale back to 1x
-                enhanced = self._run_spandrel_tiled(image, "upscale_x2", emit_progress)
+                enhanced = self._run_spandrel_tiled(
+                    image, "upscale_x2", emit_progress, cancel_event=cancel_event
+                )
+            self._check_cancelled(cancel_event)
             if enhanced.size != orig_size:
                 enhanced = enhanced.resize(orig_size, Image.Resampling.LANCZOS)
             return enhanced
@@ -2945,13 +3420,19 @@ class StudioPipeline:
         image: Image.Image,
         params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[Image.Image, bool]:
+        self._check_cancelled(cancel_event)
         bg_mode = str(params.get("bg_mode", "transparent")).strip().lower()
         if bg_mode not in ("transparent", "color"):
             raise PipelineError(self._msg("invalid_bg_mode", bg_mode=bg_mode))
 
         with self._gpu_semaphore:
-            fg_rgba = self._run_rembg(image, only_mask=False, emit_progress=emit_progress)
+            self._check_cancelled(cancel_event)
+            fg_rgba = self._run_rembg(
+                image, only_mask=False, emit_progress=emit_progress, cancel_event=cancel_event
+            )
 
         if fg_rgba.mode != "RGBA":
             fg_rgba = fg_rgba.convert("RGBA")
@@ -2969,7 +3450,10 @@ class StudioPipeline:
         image: Image.Image,
         params: Dict[str, Any],
         emit_progress: Callable[[str, float], None],
+        *,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Image.Image:
+        self._check_cancelled(cancel_event)
         raw_level = params.get("level", 40)
         try:
             level = int(round(float(raw_level)))
@@ -2978,8 +3462,12 @@ class StudioPipeline:
         level = max(1, min(100, level))
 
         with self._gpu_semaphore:
-            mask_img = self._run_rembg(image, only_mask=True, emit_progress=emit_progress)
+            self._check_cancelled(cancel_event)
+            mask_img = self._run_rembg(
+                image, only_mask=True, emit_progress=emit_progress, cancel_event=cancel_event
+            )
 
+        self._check_cancelled(cancel_event)
         if mask_img.mode == "RGBA":
             alpha_mask = mask_img.getchannel("A")
         else:
@@ -3693,8 +4181,10 @@ class StudioPipeline:
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, float], None]] = None,
         mask_bytes: Optional[bytes | bytearray | memoryview] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[StudioFileRecord, UndoItem]:
         """Processes a single image non-destructively from its active working version."""
+        self._check_cancelled(cancel_event)
         opts = dict(params or {})
         tool_name = (tool or "").strip().lower()
         emit = on_progress or (lambda _stage, _pct: None)
@@ -3735,6 +4225,7 @@ class StudioPipeline:
                 )
             )
 
+        self._check_cancelled(cancel_event)
         emit("loading_image", 5.0)
 
         with Image.open(source_path) as raw_im:
@@ -3742,35 +4233,47 @@ class StudioPipeline:
             image.load()
             image = _normalize_input_image(image)
 
+        self._check_cancelled(cancel_event)
         force_alpha_if_auto = False
         if tool_name == "upscale":
-            result_img = self._tool_upscale(image, opts, emit)
+            result_img = self._tool_upscale(image, opts, emit, cancel_event=cancel_event)
         elif tool_name == "enhance":
-            result_img = self._tool_enhance(image, opts, emit)
+            result_img = self._tool_enhance(image, opts, emit, cancel_event=cancel_event)
         elif tool_name == "remove_bg":
-            result_img, force_alpha_if_auto = self._tool_remove_bg(image, opts, emit)
+            result_img, force_alpha_if_auto = self._tool_remove_bg(
+                image, opts, emit, cancel_event=cancel_event
+            )
         elif tool_name == "blur_bg":
-            result_img = self._tool_blur_bg(image, opts, emit)
+            result_img = self._tool_blur_bg(image, opts, emit, cancel_event=cancel_event)
         elif tool_name == "crop":
             result_img = self._tool_crop(image, opts, emit)
         elif tool_name == "resize":
             result_img = self._tool_resize(image, opts, emit)
         elif tool_name == "magic_eraser":
-            result_img = self._tool_magic_eraser(image, mask_buf, opts, emit)
+            result_img = self._tool_magic_eraser(
+                image, mask_buf, opts, emit, cancel_event=cancel_event
+            )
         elif tool_name == "watermark_remover":
-            result_img = self._tool_watermark_remover(image, mask_buf, opts, emit)
+            result_img = self._tool_watermark_remover(
+                image, mask_buf, opts, emit, cancel_event=cancel_event
+            )
         elif tool_name == "color_correction":
             result_img = self._tool_color_correction(image, opts, emit)
         elif tool_name == "presets":
             result_img = self._tool_presets(image, opts, emit)
         elif tool_name == "ai_edit":
-            result_img = self._tool_ai_edit(image, mask_buf, opts, emit)
+            result_img = self._tool_ai_edit(
+                image, mask_buf, opts, emit, cancel_event=cancel_event
+            )
         elif tool_name == "image_extend":
-            result_img = self._tool_image_extend(image, opts, emit)
+            result_img = self._tool_image_extend(
+                image, opts, emit, cancel_event=cancel_event
+            )
         else:
             emit("converting", 50.0)
             result_img = image.copy()
 
+        self._check_cancelled(cancel_event)
         emit("saving", 95.0)
         target, new_version_id = self._save_output_image(
             orig_path,
@@ -3778,6 +4281,7 @@ class StudioPipeline:
             result_img,
             output_format,
             force_alpha_if_auto=force_alpha_if_auto,
+            cancel_event=cancel_event,
         )
         undo_item = UndoItem(
             filename=orig_path.name,
@@ -3797,6 +4301,7 @@ class StudioPipeline:
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, float], None]] = None,
         mask_bytes: Optional[bytes | bytearray | memoryview] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> StudioFileRecord:
         """Processes a single image non-destructively and records a single Undo action."""
         tool_name = (tool or "").strip().lower()
@@ -3807,6 +4312,7 @@ class StudioPipeline:
             output_format=output_format,
             on_progress=on_progress,
             mask_bytes=mask_bytes,
+            cancel_event=cancel_event,
         )
         with self._undo_lock:
             self._undo_stack.append(UndoAction(tool=tool_name, items=(undo_item,)))
@@ -3820,6 +4326,8 @@ class StudioPipeline:
         output_format: str = "auto",
         on_progress: Optional[Callable[[str, int, int, float, str], None]] = None,
         mask_bytes: Optional[bytes | bytearray | memoryview] = None,
+        job_id: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[StudioFileRecord]:
         """Processes one or more files sequentially or concurrently (CPU) as one Undo batch."""
         file_list = list(filenames)
@@ -3830,77 +4338,124 @@ class StudioPipeline:
         mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None
         results: List[StudioFileRecord] = []
 
-        if tool_name in ("resize", "crop", "convert", "color_correction", "presets") and total > 1:
-            lock = threading.Lock()
-            completed = 0
-            max_overall = 0.0
-            undo_entries: List[Tuple[int, UndoItem]] = []
+        own_job_id: Optional[str] = None
+        if cancel_event is None:
+            own_job_id, cancel_event = self.register_job(job_id)
 
-            def _worker(idx: int, fname: str) -> StudioFileRecord:
-                nonlocal completed, max_overall
-
-                def _item_prog(stage: str, pct: float) -> None:
-                    nonlocal max_overall
-                    if on_progress is None or stage == "complete":
-                        return
-                    with lock:
-                        raw_overall = ((completed + pct / 100.0) / total) * 100.0
-                        max_overall = max(max_overall, min(99.0, raw_overall))
-                        display_idx = min(completed, total - 1)
-                        on_progress(fname, display_idx, total, max_overall, stage)
-
-                rec, undo_item = self._process_file_internal(
-                    fname,
-                    tool_name,
-                    params=params,
-                    output_format=output_format,
-                    on_progress=_item_prog,
-                    mask_bytes=mask_buf,
-                )
-                with lock:
-                    undo_entries.append((idx, undo_item))
-                    completed += 1
-                    raw_overall = (completed / total) * 100.0
-                    max_overall = max(max_overall, min(100.0, raw_overall))
-                    display_idx = completed - 1
-                    if on_progress is not None:
-                        on_progress(fname, display_idx, total, max_overall, "complete")
-                return rec
-
-            futures = [self._cpu_pool.submit(_worker, i, f) for i, f in enumerate(file_list)]
-            try:
-                for fut in futures:
-                    results.append(fut.result())
-            finally:
-                with lock:
-                    ordered_items = tuple(
-                        item for _, item in sorted(undo_entries, key=lambda pair: pair[0])
-                    )
-                if ordered_items:
-                    with self._undo_lock:
-                        self._undo_stack.append(UndoAction(tool=tool_name, items=ordered_items))
-            return results
-
-        undo_items: List[UndoItem] = []
         try:
-            for idx, fname in enumerate(file_list):
-                def _item_prog(stage: str, pct: float, _idx: int = idx, _fname: str = fname) -> None:
-                    if on_progress is not None:
-                        overall = ((_idx + pct / 100.0) / total) * 100.0
-                        on_progress(_fname, _idx, total, min(100.0, overall), stage)
+            self._check_cancelled(cancel_event)
 
-                rec, undo_item = self._process_file_internal(
-                    fname,
-                    tool_name,
-                    params=params,
-                    output_format=output_format,
-                    on_progress=_item_prog,
-                    mask_bytes=mask_buf,
-                )
-                undo_items.append(undo_item)
-                results.append(rec)
+            if tool_name in ("resize", "crop", "convert", "color_correction", "presets") and total > 1:
+                lock = threading.Lock()
+                completed = 0
+                max_overall = 0.0
+                undo_entries: List[Tuple[int, UndoItem]] = []
+                was_cancelled = False
+
+                def _worker(idx: int, fname: str) -> StudioFileRecord:
+                    nonlocal completed, max_overall
+                    self._check_cancelled(cancel_event)
+
+                    def _item_prog(stage: str, pct: float) -> None:
+                        nonlocal max_overall
+                        if on_progress is None or stage == "complete":
+                            return
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        with lock:
+                            raw_overall = ((completed + pct / 100.0) / total) * 100.0
+                            max_overall = max(max_overall, min(99.0, raw_overall))
+                            display_idx = min(completed, total - 1)
+                            on_progress(fname, display_idx, total, max_overall, stage)
+
+                    rec, undo_item = self._process_file_internal(
+                        fname,
+                        tool_name,
+                        params=params,
+                        output_format=output_format,
+                        on_progress=_item_prog,
+                        mask_bytes=mask_buf,
+                        cancel_event=cancel_event,
+                    )
+                    with lock:
+                        undo_entries.append((idx, undo_item))
+                        completed += 1
+                        raw_overall = (completed / total) * 100.0
+                        max_overall = max(max_overall, min(100.0, raw_overall))
+                        display_idx = completed - 1
+                        if on_progress is not None and not (
+                            cancel_event is not None and cancel_event.is_set()
+                        ):
+                            on_progress(fname, display_idx, total, max_overall, "complete")
+                    return rec
+
+                futures = [self._cpu_pool.submit(_worker, i, f) for i, f in enumerate(file_list)]
+                try:
+                    for fut in futures:
+                        results.append(fut.result())
+                    self._check_cancelled(cancel_event)
+                except JobCancelledError:
+                    was_cancelled = True
+                    for pending_fut in futures:
+                        pending_fut.cancel()
+                    # Wait for any still-executing CPU tasks before rolling back disk files
+                    concurrent.futures.wait(futures, timeout=10.0)
+                    with lock:
+                        created_so_far = [
+                            item for _, item in sorted(undo_entries, key=lambda pair: pair[0])
+                        ]
+                    self._rollback_cancelled_items(created_so_far)
+                    self._cleanup_working_temp_files()
+                    raise
+                finally:
+                    if not was_cancelled:
+                        with lock:
+                            ordered_items = tuple(
+                                item for _, item in sorted(undo_entries, key=lambda pair: pair[0])
+                            )
+                        if ordered_items:
+                            with self._undo_lock:
+                                self._undo_stack.append(
+                                    UndoAction(tool=tool_name, items=ordered_items)
+                                )
+                return results
+
+            undo_items: List[UndoItem] = []
+            was_cancelled = False
+            try:
+                for idx, fname in enumerate(file_list):
+                    self._check_cancelled(cancel_event)
+
+                    def _item_prog(stage: str, pct: float, _idx: int = idx, _fname: str = fname) -> None:
+                        if on_progress is not None and not (
+                            cancel_event is not None and cancel_event.is_set()
+                        ):
+                            overall = ((_idx + pct / 100.0) / total) * 100.0
+                            on_progress(_fname, _idx, total, min(100.0, overall), stage)
+
+                    rec, undo_item = self._process_file_internal(
+                        fname,
+                        tool_name,
+                        params=params,
+                        output_format=output_format,
+                        on_progress=_item_prog,
+                        mask_bytes=mask_buf,
+                        cancel_event=cancel_event,
+                    )
+                    undo_items.append(undo_item)
+                    results.append(rec)
+                self._check_cancelled(cancel_event)
+            except JobCancelledError:
+                was_cancelled = True
+                self._rollback_cancelled_items(undo_items)
+                self._cleanup_model_cache_partials()
+                self._cleanup_working_temp_files()
+                raise
+            finally:
+                if not was_cancelled and undo_items:
+                    with self._undo_lock:
+                        self._undo_stack.append(UndoAction(tool=tool_name, items=tuple(undo_items)))
+            return results
         finally:
-            if undo_items:
-                with self._undo_lock:
-                    self._undo_stack.append(UndoAction(tool=tool_name, items=tuple(undo_items)))
-        return results
+            if own_job_id is not None:
+                self.unregister_job(own_job_id)

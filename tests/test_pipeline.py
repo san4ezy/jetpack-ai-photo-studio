@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from pipeline import (  # noqa: E402
     ALL_STUDIO_TOOLS,
     CANONICAL_FORMAT_ORDER,
+    JobCancelledError,
     PipelineError,
     StudioPipeline,
     configure_model_cache,
@@ -1998,6 +1999,248 @@ class TestGenerativeTools(unittest.TestCase):
         # Undo reverts the latest extension cleanly
         undo_res = self.pipeline.undo_last_action()
         self.assertEqual(undo_res["undone_tool"], "image_extend")
+
+
+class TestUi012Improvements(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.work_dir = Path(self.tmp_dir.name) / "workspace"
+        self.cache_dir = Path(self.tmp_dir.name) / "model_cache"
+        self.pipeline = StudioPipeline(
+            working_dir=self.work_dir,
+            model_cache_dir=self.cache_dir,
+        )
+
+    def tearDown(self) -> None:
+        self.pipeline.close()
+        self.tmp_dir.cleanup()
+
+    def test_cancel_job_aborts_batch_and_cleans_temps_partials_and_model_cache(self) -> None:
+        started_second = threading.Event()
+
+        def slow_spandrel(img: Image.Image, model_key: str, emit: Any) -> Image.Image:
+            emit("processing", 50.0)
+            # Simulate second file in-flight when user clicks Cancel
+            if started_second.is_set():
+                time.sleep(0.25)
+            started_second.set()
+            return img.resize((img.width * 2, img.height * 2), Image.Resampling.NEAREST)
+
+        cancel_pipe = StudioPipeline(
+            working_dir=Path(self.tmp_dir.name) / "cancel_ws",
+            model_cache_dir=Path(self.tmp_dir.name) / "cancel_cache",
+            spandrel_runner=slow_spandrel,
+        )
+        try:
+            client = _FakeClient()
+            worker = PhotoStudioWorker(client, pipeline=cancel_pipe)
+            cancel_pipe.save_uploaded_file("first.png", _make_png_bytes(16, 16))
+            cancel_pipe.save_uploaded_file("second.png", _make_png_bytes(16, 16))
+
+            # Seed orphaned temp/partial files as if created during inference or model download
+            tmp_work = cancel_pipe.working_dir / ".tmp_work_artifact.png"
+            tmp_work.write_bytes(b"partial")
+            (cancel_pipe.output_dir).mkdir(parents=True, exist_ok=True)
+            tmp_out = cancel_pipe.output_dir / ".tmp_partial.png"
+            tmp_out.write_bytes(b"partial")
+            inc_model = cancel_pipe.model_cache_dir / "huggingface" / "download.incomplete"
+            inc_model.parent.mkdir(parents=True, exist_ok=True)
+            inc_model.write_bytes(b"incomplete weights")
+            tmp_model = cancel_pipe.model_cache_dir / ".tmp_model.pth.part"
+            tmp_model.write_bytes(b"part weights")
+
+            batch_errors: List[BaseException] = []
+
+            def _run_batch() -> None:
+                try:
+                    cancel_pipe.process_batch(
+                        ["first.png", "second.png"],
+                        "upscale",
+                        {"scale": 2},
+                        job_id="cancel-batch-1",
+                    )
+                except BaseException as exc:
+                    batch_errors.append(exc)
+
+            t = threading.Thread(target=_run_batch, daemon=True)
+            t.start()
+            self.assertTrue(started_second.wait(timeout=3.0))
+
+            # Dispatch studio.cancel via worker
+            worker.dispatch(
+                _FakeFrame(
+                    "studio.cancel",
+                    pack_msgpack({"job_id": "cancel-batch-1"}),
+                    correlation_id=501,
+                )
+            )
+            self.assertEqual(client.sent[-1].opcode, "studio.cancel.ok")
+            cancel_meta, _ = _decode_envelope(client.sent[-1].payload)
+            self.assertTrue(cancel_meta["cancelled"])
+            self.assertEqual(cancel_meta["job_ids"], ["cancel-batch-1"])
+
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(len(batch_errors), 1)
+            self.assertIsInstance(batch_errors[0], JobCancelledError)
+
+            # Rollback removed first.png's intermediate v001 and all temp/partial artifacts
+            self.assertFalse((cancel_pipe.output_dir / "first").exists())
+            self.assertFalse((cancel_pipe.output_dir / "second").exists())
+            self.assertFalse(tmp_work.exists())
+            self.assertFalse(tmp_out.exists())
+            self.assertFalse(inc_model.exists())
+            self.assertFalse(tmp_model.exists())
+            self.assertFalse(cancel_pipe.can_undo)
+        finally:
+            cancel_pipe.close()
+
+    def test_tool_scoped_undo_rejects_mismatched_tool_or_filename_without_popping(self) -> None:
+        self.pipeline.save_uploaded_file("alpha.png", _make_png_bytes(32, 24))
+        self.pipeline.save_uploaded_file("beta.png", _make_png_bytes(32, 24))
+
+        self.pipeline.process_file("alpha.png", "resize", {"width": 16, "height": 12, "keep_aspect": False})
+        self.assertEqual(self.pipeline.last_undo_meta, ("resize", ["alpha.png"]))
+
+        # Mismatched tool does not pop undo stack
+        with self.assertRaises(PipelineError):
+            self.pipeline.undo_last_action(expected_tool="crop", expected_filename="alpha.png")
+        self.assertEqual(self.pipeline.last_undo_meta, ("resize", ["alpha.png"]))
+
+        # Mismatched filename does not pop undo stack
+        with self.assertRaises(PipelineError):
+            self.pipeline.undo_last_action(expected_tool="resize", expected_filename="beta.png")
+        self.assertEqual(self.pipeline.last_undo_meta, ("resize", ["alpha.png"]))
+
+        # Exact matching tool + filename via worker studio.undo succeeds
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+        worker.dispatch(
+            _FakeFrame(
+                "studio.undo",
+                pack_msgpack({"tool": "resize", "filename": "alpha.png"}),
+                correlation_id=601,
+            )
+        )
+        self.assertEqual(client.sent[-1].opcode, "studio.undo.ok")
+        meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(meta["undone_tool"], "resize")
+        self.assertEqual(meta["removed"], [{"filename": "alpha.png", "version_id": "v001"}])
+        self.assertFalse(meta["can_undo"])
+        self.assertIsNone(meta["last_undo_tool"])
+        self.assertEqual(meta["last_undo_filenames"], [])
+
+    def test_disconnected_multi_region_mask_watermark_and_eraser(self) -> None:
+        # 64x48 canvas with two spatially separated painted ROIs:
+        # ROI 1 (top-left bright text-like box on medium-dark bg) & ROI 2 (bottom-right dark box on light bg)
+        img = Image.new("RGBA", (64, 48), (60, 80, 110, 255))
+        for y in range(48):
+            for x in range(64):
+                if x >= 32:
+                    img.putpixel((x, y), (205, 210, 215, 255))
+        # Mark in ROI 1: (6..14, 6..12)
+        for y in range(7, 11):
+            for x in range(7, 13):
+                img.putpixel((x, y), (245, 245, 245, 255))
+        # Disconnected mark in ROI 2: (48..56, 34..40)
+        for y in range(35, 39):
+            for x in range(49, 55):
+                img.putpixel((x, y), (25, 25, 30, 255))
+
+        img_buf = io.BytesIO()
+        img.save(img_buf, format="PNG")
+        (self.work_dir / "dual_roi.png").write_bytes(img_buf.getvalue())
+
+        # Single combined mask containing two disconnected filled regions separated by wide clean gap
+        mask = Image.new("L", (64, 48), 0)
+        for y in range(5, 13):
+            for x in range(5, 15):
+                mask.putpixel((x, y), 255)
+        for y in range(33, 41):
+            for x in range(47, 57):
+                mask.putpixel((x, y), 255)
+        mask_buf = io.BytesIO()
+        mask.save(mask_buf, format="PNG")
+
+        # 1. _detect_watermark_mask captures BOTH disconnected ROI components independently
+        detected = StudioPipeline._detect_watermark_mask(img, roi_mask=mask)
+        roi1_hits = sum(
+            1 for y in range(7, 11) for x in range(7, 13) if detected.getpixel((x, y)) > 0
+        )
+        roi2_hits = sum(
+            1 for y in range(35, 39) for x in range(49, 55) if detected.getpixel((x, y)) > 0
+        )
+        self.assertGreater(roi1_hits, 0)
+        self.assertGreater(roi2_hits, 0)
+        self.assertEqual(detected.getpixel((30, 22)), 0)
+
+        # 2. _tool_watermark_remover modifies BOTH disconnected marks and leaves gap/outside untouched
+        rec_wm = self.pipeline.process_file(
+            "dual_roi.png",
+            "watermark_remover",
+            mask_bytes=mask_buf.getvalue(),
+            output_format="png",
+        )
+        wm_out = self.work_dir / "output" / "dual_roi" / str(rec_wm.output_filename)
+        with Image.open(wm_out) as out_wm:
+            self.assertNotEqual(out_wm.getpixel((10, 9)), img.getpixel((10, 9)))
+            self.assertNotEqual(out_wm.getpixel((52, 37)), img.getpixel((52, 37)))
+            self.assertEqual(out_wm.getpixel((30, 22)), img.getpixel((30, 22)))
+            self.assertEqual(out_wm.getpixel((1, 1)), img.getpixel((1, 1)))
+
+        # 3. _tool_magic_eraser on original image inpaints BOTH disconnected ROIs via harmonic fallback/multi-ROI
+        self.pipeline.select_version("dual_roi.png", "original")
+        rec_me = self.pipeline.process_file(
+            "dual_roi.png",
+            "magic_eraser",
+            mask_bytes=mask_buf.getvalue(),
+            output_format="png",
+        )
+        me_out = self.work_dir / "output" / "dual_roi" / str(rec_me.output_filename)
+        with Image.open(me_out) as out_me:
+            self.assertNotEqual(out_me.getpixel((10, 9)), img.getpixel((10, 9)))
+            self.assertNotEqual(out_me.getpixel((52, 37)), img.getpixel((52, 37)))
+            self.assertEqual(out_me.getpixel((30, 22)), img.getpixel((30, 22)))
+            self.assertEqual(out_me.getpixel((1, 1)), img.getpixel((1, 1)))
+
+    def test_disconnected_multi_region_mask_ai_edit(self) -> None:
+        gen_pipe = StudioPipeline(
+            working_dir=Path(self.tmp_dir.name) / "ai_ws",
+            model_cache_dir=Path(self.tmp_dir.name) / "ai_cache",
+            generative_inpaint_runner=lambda image, _m, _p, _mid, emit: Image.new(
+                "RGB", image.size, (10, 230, 90)
+            ),
+        )
+        try:
+            src = Image.new("RGBA", (48, 36), (120, 40, 200, 255))
+            src_buf = io.BytesIO()
+            src.save(src_buf, format="PNG")
+            gen_pipe.save_uploaded_file("multi_edit.png", src_buf.getvalue())
+
+            mask = Image.new("L", (48, 36), 0)
+            for y in range(4, 10):
+                for x in range(4, 10):
+                    mask.putpixel((x, y), 255)
+            for y in range(26, 32):
+                for x in range(38, 44):
+                    mask.putpixel((x, y), 255)
+            mask_buf = io.BytesIO()
+            mask.save(mask_buf, format="PNG")
+
+            rec = gen_pipe.process_file(
+                "multi_edit.png",
+                "ai_edit",
+                {"prompt": "emerald accents", "model_id": "sd_15_inpaint"},
+                mask_bytes=mask_buf.getvalue(),
+                output_format="png",
+            )
+            out_path = gen_pipe.working_dir / "output" / "multi_edit" / str(rec.output_filename)
+            with Image.open(out_path) as out_im:
+                self.assertEqual(out_im.getpixel((6, 6)), (10, 230, 90, 255))
+                self.assertEqual(out_im.getpixel((40, 28)), (10, 230, 90, 255))
+                self.assertEqual(out_im.getpixel((24, 18)), (120, 40, 200, 255))
+        finally:
+            gen_pipe.close()
 
 
 if __name__ == "__main__":

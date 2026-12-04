@@ -18,6 +18,7 @@ import {
 } from './color-engine.js';
 import type {
   JetPackOpcodeMap,
+  StudioCancelResult,
   StudioDeleteVersionResult,
   StudioDownloadZipResult,
   StudioFileEntry,
@@ -102,12 +103,19 @@ export type SecondaryPanelTab = 'file_type' | 'loupe' | 'mask';
 export type LoupeMagnification = 2 | 4 | 8;
 export type MaskBrushShape = 'circle' | 'square' | 'rect';
 
+export const SECONDARY_TAB_CONFIG: Record<SecondaryPanelTab, { toggleMode: boolean }> = {
+  file_type: { toggleMode: false },
+  loupe: { toggleMode: true },
+  mask: { toggleMode: true },
+};
+
 export function isMaskAwareTool(tool: StudioTool | StudioProcessMeta['tool']): boolean {
   return tool === 'magic_eraser' || tool === 'watermark_remover' || tool === 'ai_edit';
 }
 
 export interface StudioFileMaskState {
   enabled: boolean;
+  hidden: boolean;
   hasContent: boolean;
   width: number;
   height: number;
@@ -118,6 +126,7 @@ export interface StudioFileMaskState {
 export interface ToolMaskGuidanceInfo {
   status: 'required_missing' | 'active' | 'auto' | 'none';
   enabled: boolean;
+  hidden?: boolean;
   hasContent: boolean;
 }
 
@@ -890,10 +899,12 @@ export type StudioControllerMessageKey =
   | 'toast.generated'
   | 'toast.converted'
   | 'toast.processed'
+  | 'toast.jobCancelled'
   | 'toast.restoredSingle'
   | 'toast.restoredAll'
   | 'toast.versionDeleted'
   | 'toast.undone'
+  | 'toast.undoneNoMatch'
   | 'toast.folderOpened'
   | 'toast.folderCopied'
   | 'toast.folderPath';
@@ -910,7 +921,7 @@ const DEFAULT_STUDIO_MESSAGES: Record<StudioControllerMessageKey, string> = {
   'error.colorAdjustRequired': 'Adjust at least one color correction slider before applying.',
   'error.presetSelectRequired': 'Select a preset before applying.',
   'error.promptRequired': 'Enter a prompt before continuing.',
-  'error.aiEditMaskRequired': 'Enable Mask and paint the area to edit before applying.',
+  'error.aiEditMaskRequired': 'Paint a mask on the area to edit before applying.',
   'error.extendSizeInvalid': 'Extension size must be between {min} and {max} pixels.',
   'error.generateDimsInvalid': 'Dimensions must be between {min} and {max} pixels.',
   'error.noProcessedOutput': "No processed output available for '{filename}'.",
@@ -923,10 +934,12 @@ const DEFAULT_STUDIO_MESSAGES: Record<StudioControllerMessageKey, string> = {
   'toast.generated': "Generated '{filename}' in project folder.",
   'toast.converted': 'Converted {count} image(s) to {format}.',
   'toast.processed': 'Processed {count} image(s) with {tool}.',
+  'toast.jobCancelled': 'Processing cancelled.',
   'toast.restoredSingle': "Restored '{filename}' to original.",
   'toast.restoredAll': 'Restored {count} image(s) to original.',
   'toast.versionDeleted': "Deleted version {version} of '{filename}'.",
   'toast.undone': 'Undid action ({tool}): removed {count} file(s).',
+  'toast.undoneNoMatch': 'Nothing to reset for {tool}.',
   'toast.folderOpened': 'Opened project folder: {path}',
   'toast.folderCopied':
     'Copied path to clipboard: {path} — press Cmd+Shift+G in Finder and paste (Cmd+V).',
@@ -1025,7 +1038,7 @@ export class StudioController {
   public activeFilename: string | null = null;
   public selectionMode: 'none' | 'selecting' = 'none';
   public selectedOrder: string[] = [];
-  public projectViewMode: ProjectViewMode = 'list';
+  public projectViewMode: ProjectViewMode = 'grid';
 
   public tool: StudioTool = 'upscale';
   public upscaleScale: 2 | 4 = 2;
@@ -1070,9 +1083,16 @@ export class StudioController {
 
   public isWorkerRunning: boolean = false;
   public workerStopReason: string | null = null;
+  public isProjectOpening: boolean = false;
+  public isLoadingFiles: boolean = false;
+  public hasLoadedInitialFiles: boolean = false;
   public isUploading: boolean = false;
   public isProcessing: boolean = false;
+  public activeJobId: string | null = null;
+  public isCancelling: boolean = false;
   public canUndo: boolean = false;
+  public lastUndoTool: string | null = null;
+  public lastUndoFilenames: string[] = [];
   public totalOutputVersions: number = 0;
   public progress: StudioProcessProgress | null = null;
   public canvasZoomMode: CanvasZoomMode = 'auto';
@@ -1084,6 +1104,8 @@ export class StudioController {
   public maskBrushSize: number = 28;
   public maskShape: MaskBrushShape = 'circle';
 
+  private cancelRequested: boolean = false;
+  private lastAppliedToolSnapshot = new Map<StudioTool, string>();
   private fileMasks = new Map<string, StudioFileMaskState>();
   private activePreview: StudioPreviewUrls | null = null;
   private previewCache = new Map<string, StudioPreviewUrls>();
@@ -1110,6 +1132,20 @@ export class StudioController {
     return this.translator(key, params);
   }
 
+  public setProjectOpening(opening: boolean): void {
+    const next = Boolean(opening);
+    if (this.isProjectOpening === next) return;
+    this.isProjectOpening = next;
+    this.notify();
+  }
+
+  public setLoadingFiles(loading: boolean): void {
+    const next = Boolean(loading);
+    if (this.isLoadingFiles === next) return;
+    this.isLoadingFiles = next;
+    this.notify();
+  }
+
   public setClient(client: StudioRpcClient | null): void {
     if (this.unsubscribeProgress) {
       this.unsubscribeProgress();
@@ -1130,8 +1166,14 @@ export class StudioController {
       });
     } else {
       this.isProcessing = false;
+      this.isCancelling = false;
+      this.cancelRequested = false;
+      this.activeJobId = null;
       this.isUploading = false;
+      this.isLoadingFiles = false;
       this.canUndo = false;
+      this.lastUndoTool = null;
+      this.lastUndoFilenames = [];
       this.totalOutputVersions = 0;
       this.toolSupportedFormats = {};
       this.progress = null;
@@ -1144,7 +1186,11 @@ export class StudioController {
     this.workerStopReason = running ? null : reason;
     if (!running) {
       this.isProcessing = false;
+      this.isCancelling = false;
+      this.cancelRequested = false;
+      this.activeJobId = null;
       this.isUploading = false;
+      this.isLoadingFiles = false;
       this.progress = null;
     }
     this.notify();
@@ -1258,6 +1304,23 @@ export class StudioController {
     return this.isProcessing || this.isUploading;
   }
 
+  public get shouldShowProjectPreloader(): boolean {
+    return this.isProjectOpening || this.isLoadingFiles || this.isUploading;
+  }
+
+  public get shouldShowEmptyDropHint(): boolean {
+    return (
+      this.files.length === 0 &&
+      this.hasLoadedInitialFiles &&
+      !this.isProjectOpening &&
+      !this.isLoadingFiles
+    );
+  }
+
+  public get canCancelJob(): boolean {
+    return this.isProcessing && !this.isCancelling && Boolean(this.activeJobId);
+  }
+
   public get processedCount(): number {
     return this.files.filter((f) => f.has_outputs ?? f.is_processed).length;
   }
@@ -1315,22 +1378,26 @@ export class StudioController {
   ): ToolMaskGuidanceInfo {
     const fname = file?.filename ?? null;
     const enabled = this.isMaskEnabled(fname);
+    const hidden = this.isMaskHidden(fname);
     const hasContent = this.hasMaskContent(fname);
+    const active = enabled && !hidden && hasContent;
     if (tool === 'magic_eraser' || tool === 'ai_edit') {
       return {
-        status: enabled && hasContent ? 'active' : 'required_missing',
+        status: active ? 'active' : 'required_missing',
         enabled,
+        hidden,
         hasContent,
       };
     }
     if (tool === 'watermark_remover') {
       return {
-        status: enabled && hasContent ? 'active' : 'auto',
+        status: active ? 'active' : 'auto',
         enabled,
+        hidden,
         hasContent,
       };
     }
-    return { status: 'none', enabled, hasContent };
+    return { status: 'none', enabled, hidden, hasContent };
   }
 
   public getParsedGenerateDimensions(): { width: number; height: number } | null {
@@ -1515,6 +1582,171 @@ export class StudioController {
 
   public get canUndoAction(): boolean {
     return this.isWorkerRunning && !this.isBusy && this.canUndo;
+  }
+
+  private getToolParamSnapshot(tool: StudioTool): string {
+    switch (tool) {
+      case 'upscale':
+        return JSON.stringify({ scale: this.upscaleScale });
+      case 'remove_bg':
+        return JSON.stringify({
+          mode: this.removeBgMode,
+          color: this.removeBgColor.toLowerCase(),
+        });
+      case 'blur_bg':
+        return JSON.stringify({ level: this.blurLevel });
+      case 'crop':
+        return JSON.stringify({
+          mode: this.cropMode,
+          w: this.cropWidth,
+          h: this.cropHeight,
+          moved: this.cropCustomMoved,
+          rect: this.cropRect,
+        });
+      case 'resize':
+        return JSON.stringify({
+          mode: this.resizeMode,
+          w: this.resizeWidth,
+          h: this.resizeHeight,
+        });
+      case 'color_correction':
+        return JSON.stringify(this.colorAdjustments);
+      case 'presets':
+        return JSON.stringify({
+          id: this.selectedPresetId,
+          intensity: this.presetIntensity,
+          preview: this.presetPreviewActive,
+          opts: this.getSelectedPresetOptions(),
+        });
+      case 'generate_image':
+        return JSON.stringify({
+          prompt: this.generatePrompt.trim(),
+          model: this.generateModelId,
+          sizeMode: this.generateSizeMode,
+          w: this.generateWidth,
+          h: this.generateHeight,
+        });
+      case 'ai_edit':
+        return JSON.stringify({
+          prompt: this.aiEditPrompt.trim(),
+          model: this.aiEditModelId,
+        });
+      case 'image_extend':
+        return JSON.stringify({
+          dir: this.extendDirection,
+          px: this.extendPx.trim(),
+          model: this.extendModelId,
+          prompt: this.extendPrompt.trim(),
+        });
+      case 'enhance':
+      case 'magic_eraser':
+      case 'watermark_remover':
+        return '';
+    }
+  }
+
+  public hasToolDirtyState(tool: StudioTool = this.tool): boolean {
+    switch (tool) {
+      case 'upscale':
+        return this.upscaleScale !== 2;
+      case 'remove_bg':
+        return (
+          this.removeBgMode !== 'transparent' || this.removeBgColor.toLowerCase() !== '#0a84ff'
+        );
+      case 'blur_bg':
+        return this.blurLevel !== 40;
+      case 'crop': {
+        const src = this.getActiveSourceDimensions();
+        const baseCrop = src
+          ? computeMaxCropPixelDimensions(src.width, src.height, 'keep_aspect')
+          : null;
+        const cw = parseInt(this.cropWidth, 10);
+        const ch = parseInt(this.cropHeight, 10);
+        const dimsChanged = baseCrop
+          ? (Number.isFinite(cw) && cw !== baseCrop.width) ||
+            (Number.isFinite(ch) && ch !== baseCrop.height)
+          : false;
+        return (
+          this.cropMode !== 'keep_aspect' ||
+          this.cropCustomMoved ||
+          this.cropRect !== null ||
+          dimsChanged
+        );
+      }
+      case 'resize': {
+        const src = this.getActiveSourceDimensions();
+        if (!src) {
+          return (
+            this.resizeMode !== 'keep_aspect' ||
+            this.resizeWidth.trim() !== '1024' ||
+            this.resizeHeight.trim() !== ''
+          );
+        }
+        return (
+          this.resizeMode !== 'keep_aspect' ||
+          this.resizeWidth.trim() !== String(src.width) ||
+          this.resizeHeight.trim() !== String(src.height)
+        );
+      }
+      case 'color_correction':
+        return this.hasColorAdjustments();
+      case 'presets':
+        return (
+          this.presetPreviewActive ||
+          (this.selectedPresetId !== null &&
+            !this.canUndoLastToolAction('presets', this.activeFilename))
+        );
+      case 'generate_image':
+        return (
+          Boolean(this.generatePrompt.trim()) ||
+          this.generateModelId !== 'sd_turbo' ||
+          this.generateSizeMode !== 'keep_aspect' ||
+          this.generateWidth.trim() !== '512' ||
+          this.generateHeight.trim() !== '512'
+        );
+      case 'ai_edit':
+        return Boolean(this.aiEditPrompt.trim()) || this.aiEditModelId !== 'sd_15_inpaint';
+      case 'image_extend':
+        return (
+          this.extendDirection !== 'right' ||
+          this.extendPx.trim() !== '256' ||
+          this.extendModelId !== 'sd_15_inpaint' ||
+          Boolean(this.extendPrompt.trim())
+        );
+      case 'enhance':
+      case 'magic_eraser':
+      case 'watermark_remover':
+        return false;
+    }
+  }
+
+  public canUndoLastToolAction(
+    tool: StudioTool = this.tool,
+    filename: string | null = this.activeFilename
+  ): boolean {
+    if (!this.isWorkerRunning || this.isBusy || !this.canUndo || !this.lastUndoTool) {
+      return false;
+    }
+    if (this.lastUndoTool !== tool) {
+      return false;
+    }
+    if (tool === 'generate_image') {
+      return true;
+    }
+    if (!filename) return false;
+    return this.lastUndoFilenames.includes(filename);
+  }
+
+  public canResetActiveTool(): boolean {
+    if (this.isBusy) return false;
+    return (
+      this.hasToolDirtyState(this.tool) ||
+      this.canUndoLastToolAction(this.tool, this.activeFilename)
+    );
+  }
+
+  public get canApplyActiveTool(): boolean {
+    return this.canProcessCurrent;
   }
 
   public get canDownloadAll(): boolean {
@@ -1810,9 +2042,19 @@ export class StudioController {
   }
 
   public setSecondaryTab(tab: SecondaryPanelTab): void {
-    if (this.activeSecondaryTab === tab) return;
+    const nextLoupe = SECONDARY_TAB_CONFIG[tab].toggleMode && tab === 'loupe';
+    const tabChanged = this.activeSecondaryTab !== tab;
+    const loupeChanged = this.loupeEnabled !== nextLoupe;
+    if (!tabChanged && !loupeChanged) return;
     this.activeSecondaryTab = tab;
+    this.loupeEnabled = nextLoupe;
+    if (this.loupeEnabled) {
+      this.syncLoupeVersionsForActiveFile(false);
+    }
     this.notify();
+    if (this.loupeEnabled && this.canUseLoupe) {
+      void this.ensureLoupeVersionsLoaded();
+    }
   }
 
   public getSecondaryTabFileTypeBadge(): string {
@@ -1829,7 +2071,10 @@ export class StudioController {
   }
 
   public getSecondaryTabMaskBadge(): string | null {
-    return this.isManualMaskAllowed() && this.isMaskEnabled() ? 'ON' : null;
+    if (!this.isManualMaskAllowed()) return null;
+    if (this.isMaskActiveAndNonEmpty()) return 'ON';
+    if (this.activeSecondaryTab === 'mask' && !this.isMaskHidden()) return 'ON';
+    return null;
   }
 
   public setLoupeMagnification(mag: LoupeMagnification): void {
@@ -1861,9 +2106,16 @@ export class StudioController {
     return this.fileMasks.get(filename) ?? null;
   }
 
+  public isMaskHidden(filename: string | null = this.activeFilename): boolean {
+    if (!filename) return false;
+    return this.fileMasks.get(filename)?.hidden ?? false;
+  }
+
   public isMaskEnabled(filename: string | null = this.activeFilename): boolean {
     if (!filename) return false;
-    return this.fileMasks.get(filename)?.enabled ?? false;
+    const st = this.fileMasks.get(filename);
+    if (!st) return false;
+    return Boolean(st.enabled && !st.hidden);
   }
 
   public hasMaskContent(filename: string | null = this.activeFilename): boolean {
@@ -1871,10 +2123,21 @@ export class StudioController {
     return this.fileMasks.get(filename)?.hasContent ?? false;
   }
 
+  public isMaskOverlayVisible(filename: string | null = this.activeFilename): boolean {
+    if (this.activeSecondaryTab !== 'mask') return false;
+    if (!this.isManualMaskAllowed()) return false;
+    if (!filename || !this.files.some((f) => f.filename === filename)) return false;
+    return !this.isMaskHidden(filename);
+  }
+
+  public isMaskPaintingEnabled(filename: string | null = this.activeFilename): boolean {
+    return this.isMaskOverlayVisible(filename);
+  }
+
   public isMaskActiveAndNonEmpty(filename: string | null = this.activeFilename): boolean {
     if (!filename) return false;
     const st = this.fileMasks.get(filename);
-    if (!st || !st.enabled || !st.hasContent) return false;
+    if (!st || st.hidden || !st.enabled || !st.hasContent) return false;
     if (st.maskPngBytes && st.maskPngBytes.byteLength > 0) return true;
     if (st.alphaBuffer) {
       for (let i = 0; i < st.alphaBuffer.byteLength; i += 1) {
@@ -1884,16 +2147,65 @@ export class StudioController {
     return false;
   }
 
-  public setMaskEnabled(enabled: boolean, filename: string | null = this.activeFilename): void {
-    if (!filename) return;
+  public willToolApplyMask(
+    tool: StudioTool = this.tool,
+    file: StudioFileEntry | null = this.activeFile
+  ): boolean {
+    if (!file) return false;
+    if (!isMaskAwareTool(tool) || !this.isManualMaskAllowed(tool)) return false;
+    return this.isMaskActiveAndNonEmpty(file.filename);
+  }
+
+  public hasApplicableMaskForTool(
+    tool: StudioTool = this.tool,
+    file: StudioFileEntry | null = this.activeFile
+  ): boolean {
+    return this.willToolApplyMask(tool, file);
+  }
+
+  public setMaskHidden(hidden: boolean, filename: string | null = this.activeFilename): void {
+    if (!filename || !this.isManualMaskAllowed()) return;
+    const nextHidden = Boolean(hidden);
+    const nextEnabled = !nextHidden;
     const existing = this.fileMasks.get(filename);
     if (existing) {
-      if (existing.enabled === enabled) return;
-      existing.enabled = enabled;
+      if (existing.hidden === nextHidden && existing.enabled === nextEnabled) return;
+      existing.hidden = nextHidden;
+      existing.enabled = nextEnabled;
     } else {
       const dims = this.getActiveSourceDimensionsForFile(filename) ?? { width: 0, height: 0 };
       this.fileMasks.set(filename, {
-        enabled,
+        enabled: nextEnabled,
+        hidden: nextHidden,
+        hasContent: false,
+        width: dims.width,
+        height: dims.height,
+        alphaBuffer: null,
+        maskPngBytes: null,
+      });
+    }
+    this.notify();
+  }
+
+  public toggleMaskHidden(filename: string | null = this.activeFilename): void {
+    if (!this.isManualMaskAllowed()) return;
+    this.setMaskHidden(!this.isMaskHidden(filename), filename);
+  }
+
+  public setMaskEnabled(enabled: boolean, filename: string | null = this.activeFilename): void {
+    if (!filename) return;
+    const nextEnabled = Boolean(enabled);
+    const nextHidden = !nextEnabled;
+    const existing = this.fileMasks.get(filename);
+    if (existing) {
+      if (existing.enabled === nextEnabled && existing.hidden === nextHidden) return;
+      existing.enabled = nextEnabled;
+      existing.hidden = nextHidden;
+    } else {
+      const dims = this.getActiveSourceDimensionsForFile(filename) ?? { width: 0, height: 0 };
+      this.fileMasks.set(filename, {
+        enabled: nextEnabled,
+        hidden: nextHidden,
         hasContent: false,
         width: dims.width,
         height: dims.height,
@@ -1931,6 +2243,7 @@ export class StudioController {
       maskPngBytes?: Uint8Array | null;
       hasContent?: boolean;
       enabled?: boolean;
+      hidden?: boolean;
     }
   ): void {
     const existing = this.fileMasks.get(filename);
@@ -1951,16 +2264,33 @@ export class StudioController {
         hasContent = Boolean(data.maskPngBytes && data.maskPngBytes.byteLength > 0);
       }
     }
+    // Invalidate stale cached maskPngBytes whenever alphaBuffer is updated without an explicit PNG buffer
+    // so multiple strokes and disconnected regions always re-encode cleanly into a single combined mask.
     let maskPngBytes =
-      data.maskPngBytes !== undefined ? data.maskPngBytes : existing?.maskPngBytes ?? null;
+      data.maskPngBytes !== undefined
+        ? data.maskPngBytes
+        : data.alphaBuffer !== undefined
+          ? null
+          : existing?.maskPngBytes ?? null;
     if (hasContent && (!maskPngBytes || maskPngBytes.byteLength === 0) && alphaBuffer) {
       maskPngBytes = this.encodeMaskPngHook(alphaBuffer, width, height);
     }
     if (!hasContent) {
       maskPngBytes = null;
     }
+    const hidden =
+      data.hidden !== undefined
+        ? Boolean(data.hidden)
+        : data.enabled !== undefined
+          ? !data.enabled
+          : (existing?.hidden ?? false);
+    const enabled =
+      data.enabled !== undefined
+        ? Boolean(data.enabled)
+        : !hidden;
     this.fileMasks.set(filename, {
-      enabled: data.enabled !== undefined ? data.enabled : existing?.enabled ?? false,
+      enabled,
+      hidden,
       hasContent,
       width,
       height,
@@ -1974,10 +2304,13 @@ export class StudioController {
     if (!filename || !this.isManualMaskAllowed()) return;
     const existing = this.fileMasks.get(filename);
     if (!existing) return;
-    if (!existing.hasContent && !existing.alphaBuffer && !existing.maskPngBytes) return;
+    if (!existing.hasContent && !existing.alphaBuffer && !existing.maskPngBytes && !existing.hidden) {
+      return;
+    }
     const dims = this.getActiveSourceDimensionsForFile(filename);
     this.fileMasks.set(filename, {
-      enabled: existing.enabled,
+      enabled: true,
+      hidden: false,
       hasContent: false,
       width: dims?.width ?? existing.width,
       height: dims?.height ?? existing.height,
@@ -2831,11 +3164,39 @@ export class StudioController {
 
   // --- Worker RPC Operations ---
 
+  private syncUndoMeta(meta: {
+    can_undo?: boolean;
+    last_undo_tool?: string | null;
+    last_undo_filenames?: string[];
+  }): void {
+    if (typeof meta.can_undo === 'boolean') {
+      this.canUndo = meta.can_undo;
+    }
+    if (meta.last_undo_tool !== undefined) {
+      this.lastUndoTool = meta.last_undo_tool ?? null;
+    } else if (!this.canUndo) {
+      this.lastUndoTool = null;
+    }
+    if (Array.isArray(meta.last_undo_filenames)) {
+      this.lastUndoFilenames = [...meta.last_undo_filenames];
+    } else if (!this.canUndo) {
+      this.lastUndoFilenames = [];
+    }
+  }
+
+  private isCancellationError(err: unknown): boolean {
+    if (this.cancelRequested) return true;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /cancel|aborted|скас/i.test(msg);
+  }
+
   private applyFileListEntries(
     entries: StudioFileEntry[],
     binary: Uint8Array,
     totalOutputVersions?: number,
-    canUndo?: boolean
+    canUndo?: boolean,
+    lastUndoTool?: string | null,
+    lastUndoFilenames?: string[]
   ): void {
     const prevActive = this.activeFilename;
     this.revokeAllThumbUrls();
@@ -2876,9 +3237,11 @@ export class StudioController {
         0
       );
     }
-    if (typeof canUndo === 'boolean') {
-      this.canUndo = canUndo;
-    }
+    this.syncUndoMeta({
+      can_undo: canUndo,
+      last_undo_tool: lastUndoTool,
+      last_undo_filenames: lastUndoFilenames,
+    });
 
     this.selectedOrder = this.selectedOrder.filter((name) => validSet.has(name));
     if (!this.activeFilename || !validSet.has(this.activeFilename)) {
@@ -2915,21 +3278,39 @@ export class StudioController {
 
   public async refreshFiles(skipPreviewLoad = false): Promise<void> {
     if (!this.client || !this.client.isConnected()) return;
-    const reply = await this.client.request('studio.list_files', null);
-    const { meta, binary } = decodeEnvelope<StudioListFilesResult>(reply.payload);
-
-    this.workingDir = meta.working_dir;
-    this.accelerator = meta.accelerator;
-    this.onnxProviders = meta.onnx_providers;
-    this.toolSupportedFormats = meta.tool_supported_formats ?? {};
-    this.applyFileListEntries(meta.files, binary, meta.total_output_versions, meta.can_undo);
-
+    this.isLoadingFiles = true;
     this.notify();
-    if (!skipPreviewLoad) {
-      if (this.activeFilename) {
-        await this.loadPreview(this.activeFilename);
-      } else {
-        this.clearPreviewCache();
+    try {
+      const reply = await this.client.request('studio.list_files', null);
+      const { meta, binary } = decodeEnvelope<StudioListFilesResult>(reply.payload);
+
+      this.workingDir = meta.working_dir;
+      this.accelerator = meta.accelerator;
+      this.onnxProviders = meta.onnx_providers;
+      this.toolSupportedFormats = meta.tool_supported_formats ?? {};
+      this.applyFileListEntries(
+        meta.files,
+        binary,
+        meta.total_output_versions,
+        meta.can_undo,
+        meta.last_undo_tool,
+        meta.last_undo_filenames
+      );
+      this.hasLoadedInitialFiles = true;
+      this.isLoadingFiles = false;
+      this.notify();
+
+      if (!skipPreviewLoad) {
+        if (this.activeFilename) {
+          await this.loadPreview(this.activeFilename);
+        } else {
+          this.clearPreviewCache();
+        }
+      }
+    } finally {
+      if (this.isLoadingFiles) {
+        this.isLoadingFiles = false;
+        this.notify();
       }
     }
   }
@@ -3088,6 +3469,27 @@ export class StudioController {
     }
   }
 
+  public async cancelActiveJob(): Promise<boolean> {
+    if (!this.isProcessing || this.isCancelling || !this.activeJobId) {
+      return false;
+    }
+    this.cancelRequested = true;
+    this.isCancelling = true;
+    this.notify();
+    if (!this.client || !this.client.isConnected()) {
+      return true;
+    }
+    try {
+      const reply = await this.client.request('studio.cancel', {
+        job_id: this.activeJobId,
+      });
+      const { meta } = decodeEnvelope<StudioCancelResult>(reply.payload);
+      return Boolean(meta.cancelled);
+    } catch {
+      return false;
+    }
+  }
+
   public async generateImage(): Promise<StudioFileEntry | null> {
     if (!this.client || !this.client.isConnected()) {
       throw new Error(this.tr('error.workerNotConnected'));
@@ -3104,6 +3506,9 @@ export class StudioController {
     }
 
     const jobId = `job-${Date.now()}`;
+    this.activeJobId = jobId;
+    this.cancelRequested = false;
+    this.isCancelling = false;
     this.isProcessing = true;
     this.progress = {
       job_id: jobId,
@@ -3124,8 +3529,18 @@ export class StudioController {
         output_format: this.outputFormat,
         job_id: jobId,
       });
+      if (this.cancelRequested) {
+        await this.refreshFiles(true);
+        if (this.activeFilename) {
+          await this.loadPreview(this.activeFilename, true);
+        } else {
+          this.clearPreviewCache();
+        }
+        this.toast(this.tr('toast.jobCancelled'));
+        return null;
+      }
       const { meta } = decodeEnvelope<StudioGenerateResult>(reply.payload);
-      this.canUndo = Boolean(meta.can_undo);
+      this.syncUndoMeta(meta);
       if (this.selectionMode === 'selecting') {
         this.selectionMode = 'none';
         this.selectedOrder = [];
@@ -3139,13 +3554,40 @@ export class StudioController {
       if (this.loupeEnabled && this.canUseLoupe) {
         await this.ensureLoupeVersionsLoaded();
       }
+      this.lastAppliedToolSnapshot.set(
+        'generate_image',
+        this.getToolParamSnapshot('generate_image')
+      );
       this.toast(this.tr('toast.generated', { filename: meta.file.filename }));
       return meta.file;
+    } catch (err) {
+      if (this.isCancellationError(err)) {
+        try {
+          await this.refreshFiles(true);
+          if (this.activeFilename) {
+            await this.loadPreview(this.activeFilename, true);
+          } else {
+            this.clearPreviewCache();
+          }
+        } catch {
+          // Ignore refresh error while recovering from cancellation
+        }
+        this.toast(this.tr('toast.jobCancelled'));
+        return null;
+      }
+      throw err;
     } finally {
       this.isProcessing = false;
+      this.isCancelling = false;
+      this.cancelRequested = false;
+      this.activeJobId = null;
       this.progress = null;
       this.notify();
     }
+  }
+
+  public async applyActiveTool(): Promise<void> {
+    await this.processCurrent();
   }
 
   public async processCurrent(): Promise<void> {
@@ -3212,6 +3654,9 @@ export class StudioController {
     const runPerFileWithMasks =
       filenames.length > 1 && toolToRun !== 'convert' && isMaskAwareTool(toolToRun) && hasAnyMask;
 
+    this.activeJobId = jobId;
+    this.cancelRequested = false;
+    this.isCancelling = false;
     this.isProcessing = true;
     this.progress = {
       job_id: jobId,
@@ -3226,14 +3671,18 @@ export class StudioController {
     try {
       const processedFiles: StudioFileEntry[] = [];
       let latestCanUndo: boolean | undefined;
+      let latestLastUndoTool: string | null | undefined;
+      let latestLastUndoFilenames: string[] | undefined;
       let latestTotalVersions: number | undefined;
 
       if (runPerFileWithMasks) {
         for (let i = 0; i < filenames.length; i += 1) {
+          if (this.cancelRequested) break;
           const fname = filenames[i];
           const maskBytes = maskPayloads[i];
           const hasMask = Boolean(maskBytes && maskBytes.byteLength > 0);
           const itemJobId = `${jobId}-${i}`;
+          this.activeJobId = itemJobId;
           this.progress = {
             job_id: itemJobId,
             filename: fname,
@@ -3261,6 +3710,10 @@ export class StudioController {
           const { meta } = decodeEnvelope<StudioProcessResult>(reply.payload);
           processedFiles.push(...meta.processed_files);
           if (typeof meta.can_undo === 'boolean') latestCanUndo = meta.can_undo;
+          if (meta.last_undo_tool !== undefined) latestLastUndoTool = meta.last_undo_tool;
+          if (Array.isArray(meta.last_undo_filenames)) {
+            latestLastUndoFilenames = meta.last_undo_filenames;
+          }
           if (typeof meta.total_output_versions === 'number') {
             latestTotalVersions = meta.total_output_versions;
           }
@@ -3285,18 +3738,35 @@ export class StudioController {
         const { meta } = decodeEnvelope<StudioProcessResult>(reply.payload);
         processedFiles.push(...meta.processed_files);
         if (typeof meta.can_undo === 'boolean') latestCanUndo = meta.can_undo;
+        if (meta.last_undo_tool !== undefined) latestLastUndoTool = meta.last_undo_tool;
+        if (Array.isArray(meta.last_undo_filenames)) {
+          latestLastUndoFilenames = meta.last_undo_filenames;
+        }
         if (typeof meta.total_output_versions === 'number') {
           latestTotalVersions = meta.total_output_versions;
         }
+      }
+
+      if (this.cancelRequested) {
+        await this.refreshFiles(true);
+        if (this.activeFilename) {
+          await this.loadPreview(this.activeFilename, true);
+        } else {
+          this.clearPreviewCache();
+        }
+        this.toast(this.tr('toast.jobCancelled'));
+        return;
       }
 
       for (const f of processedFiles) {
         this.invalidatePreview(f.filename);
         this.clearVersionThumbCache(f.filename);
       }
-      if (typeof latestCanUndo === 'boolean') {
-        this.canUndo = latestCanUndo;
-      }
+      this.syncUndoMeta({
+        can_undo: latestCanUndo,
+        last_undo_tool: latestLastUndoTool,
+        last_undo_filenames: latestLastUndoFilenames,
+      });
       if (typeof latestTotalVersions === 'number') {
         this.totalOutputVersions = latestTotalVersions;
       }
@@ -3317,6 +3787,12 @@ export class StudioController {
       if (this.selectionMode === 'selecting' && this.selectedOrder.length > 1) {
         await this.preloadSelectedPreviews();
       }
+      if (toolToRun !== 'convert') {
+        this.lastAppliedToolSnapshot.set(
+          toolToRun as StudioTool,
+          this.getToolParamSnapshot(toolToRun as StudioTool)
+        );
+      }
       this.toast(
         toolToRun === 'convert'
           ? this.tr('toast.converted', {
@@ -3328,10 +3804,129 @@ export class StudioController {
               tool: toolToRun,
             })
       );
+    } catch (err) {
+      if (this.isCancellationError(err)) {
+        try {
+          await this.refreshFiles(true);
+          if (this.activeFilename) {
+            await this.loadPreview(this.activeFilename, true);
+          } else {
+            this.clearPreviewCache();
+          }
+        } catch {
+          // Ignore refresh error while recovering from cancellation
+        }
+        this.toast(this.tr('toast.jobCancelled'));
+        return;
+      }
+      throw err;
     } finally {
       this.isProcessing = false;
+      this.isCancelling = false;
+      this.cancelRequested = false;
+      this.activeJobId = null;
       this.progress = null;
       this.notify();
+    }
+  }
+
+  public resetToolParameters(tool: StudioTool = this.tool): void {
+    switch (tool) {
+      case 'upscale':
+        this.upscaleScale = 2;
+        break;
+      case 'remove_bg':
+        this.removeBgMode = 'transparent';
+        this.removeBgColor = '#0a84ff';
+        break;
+      case 'blur_bg':
+        this.blurLevel = 40;
+        break;
+      case 'crop': {
+        this.cropMode = 'keep_aspect';
+        this.cropAspectPreset = null;
+        this.cropRect = null;
+        this.cropCustomMoved = false;
+        const src = this.getActiveSourceDimensions();
+        if (src) {
+          const dims = computeMaxCropPixelDimensions(src.width, src.height, 'keep_aspect');
+          this.cropWidth = String(dims.width);
+          this.cropHeight = String(dims.height);
+        } else {
+          this.cropWidth = '';
+          this.cropHeight = '';
+        }
+        break;
+      }
+      case 'resize': {
+        this.resizeMode = 'keep_aspect';
+        const src = this.getActiveSourceDimensions();
+        if (src) {
+          this.resizeWidth = String(src.width);
+          this.resizeHeight = String(src.height);
+        } else {
+          this.resizeWidth = '1024';
+          this.resizeHeight = '';
+        }
+        break;
+      }
+      case 'color_correction':
+        this.colorAdjustments = createDefaultColorAdjustments();
+        break;
+      case 'presets':
+        this.selectedPresetId = null;
+        this.presetIntensity = 100;
+        this.presetPreviewActive = false;
+        break;
+      case 'generate_image':
+        this.generatePrompt = '';
+        this.generateModelId = 'sd_turbo';
+        this.generateSizeMode = 'keep_aspect';
+        this.generateWidth = '512';
+        this.generateHeight = '512';
+        this.generateAspectRatio = 1;
+        break;
+      case 'ai_edit':
+        this.aiEditPrompt = '';
+        this.aiEditModelId = 'sd_15_inpaint';
+        break;
+      case 'image_extend':
+        this.extendDirection = 'right';
+        this.extendPx = '256';
+        this.extendModelId = 'sd_15_inpaint';
+        this.extendPrompt = '';
+        break;
+      case 'enhance':
+      case 'magic_eraser':
+      case 'watermark_remover':
+        break;
+    }
+    this.lastAppliedToolSnapshot.delete(tool);
+    this.notify();
+  }
+
+  public async resetActiveTool(): Promise<void> {
+    if (this.isBusy) return;
+    const tool = this.tool;
+    const undoMatch = this.canUndoLastToolAction(tool, this.activeFilename);
+    const dirty = this.hasToolDirtyState(tool);
+    const matchesLastApplied =
+      this.lastAppliedToolSnapshot.get(tool) === this.getToolParamSnapshot(tool);
+
+    if (undoMatch && (!dirty || matchesLastApplied)) {
+      if (tool === 'presets') {
+        this.presetPreviewActive = false;
+      }
+      this.lastAppliedToolSnapshot.delete(tool);
+      await this.undoLastAction({
+        tool,
+        filename: tool === 'generate_image' ? null : this.activeFilename,
+      });
+      return;
+    }
+
+    if (dirty) {
+      this.resetToolParameters(tool);
     }
   }
 
@@ -3344,9 +3939,7 @@ export class StudioController {
     const { meta } = decodeEnvelope<StudioRestoreResult>(reply.payload);
     this.invalidatePreview(filename);
     this.clearVersionThumbCache(filename);
-    if (typeof meta.can_undo === 'boolean') {
-      this.canUndo = meta.can_undo;
-    }
+    this.syncUndoMeta(meta);
     if (typeof meta.total_output_versions === 'number') {
       this.totalOutputVersions = meta.total_output_versions;
     }
@@ -3372,9 +3965,7 @@ export class StudioController {
     const { meta } = decodeEnvelope<StudioRestoreResult>(reply.payload);
     this.clearPreviewCache();
     this.clearVersionThumbCache();
-    if (typeof meta.can_undo === 'boolean') {
-      this.canUndo = meta.can_undo;
-    }
+    this.syncUndoMeta(meta);
     if (typeof meta.total_output_versions === 'number') {
       this.totalOutputVersions = meta.total_output_versions;
     }
@@ -3448,7 +4039,7 @@ export class StudioController {
     });
     const { meta, binary } = decodeEnvelope<StudioSelectVersionResult>(reply.payload);
     this.replaceFileEntry(meta.file, binary);
-    this.canUndo = Boolean(meta.can_undo);
+    this.syncUndoMeta(meta);
     this.totalOutputVersions = meta.total_output_versions;
     this.invalidatePreview(filename);
     this.syncTransformDefaultsForActiveFile(true);
@@ -3475,7 +4066,7 @@ export class StudioController {
     this.clearVersionThumbCache(filename);
     this.invalidatePreview(filename);
     this.replaceFileEntry(meta.file, binary);
-    this.canUndo = Boolean(meta.can_undo);
+    this.syncUndoMeta(meta);
     this.totalOutputVersions = meta.total_output_versions;
     this.syncTransformDefaultsForActiveFile(true);
     this.syncLoupeVersionsForActiveFile(true);
@@ -3494,20 +4085,42 @@ export class StudioController {
     );
   }
 
-  public async undoLastAction(): Promise<void> {
+  public async undoLastAction(expected?: {
+    tool?: string | null;
+    filename?: string | null;
+  }): Promise<void> {
     if (!this.client || !this.client.isConnected() || this.isBusy || !this.canUndo) {
       return;
     }
     this.isProcessing = true;
     this.notify();
     try {
-      const reply = await this.client.request('studio.undo', null);
+      const undoPayload =
+        expected && (expected.tool || expected.filename)
+          ? {
+              tool: expected.tool ?? null,
+              filename: expected.filename ?? null,
+            }
+          : {};
+      const reply = await this.client.request('studio.undo', undoPayload);
       const { meta, binary } = decodeEnvelope<StudioUndoResult>(reply.payload);
+      if (meta.removed.length === 0 && !meta.undone_tool && expected?.tool) {
+        this.syncUndoMeta(meta);
+        this.toast(this.tr('toast.undoneNoMatch', { tool: expected.tool }));
+        return;
+      }
       for (const item of meta.removed) {
         this.invalidatePreview(item.filename);
         this.clearVersionThumbCache(item.filename);
       }
-      this.applyFileListEntries(meta.files, binary, meta.total_output_versions, meta.can_undo);
+      this.applyFileListEntries(
+        meta.files,
+        binary,
+        meta.total_output_versions,
+        meta.can_undo,
+        meta.last_undo_tool,
+        meta.last_undo_filenames
+      );
       this.syncTransformDefaultsForActiveFile(true);
       this.syncLoupeVersionsForActiveFile(true);
       this.notify();

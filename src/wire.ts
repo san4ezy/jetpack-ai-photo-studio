@@ -142,7 +142,6 @@ export async function connectStudioClient(
     stopConfirmTitle: options.stopConfirmTitle,
     stopConfirmMessage: options.stopConfirmMessage,
     onBeforeStop: options.onBeforeStop,
-    onRelaunch: options.onLaunch,
     onAfterStop: options.onAfterStop,
     onStopError: options.onStopError,
   };
