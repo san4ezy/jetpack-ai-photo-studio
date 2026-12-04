@@ -267,33 +267,6 @@
           "install_size_approximate": true
         }
       ]
-    },
-
-    {
-      "version": "0.4.0",
-      "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.0",
-      "manifest_sha256": "sha256:2c7de708b7744fa4b2e103522f73d6afc9bbabc250f1a368a2f375552c1cfc26",
-      "published_at": "2026-12-04T18:33:01Z",
-      "install_size_bytes": 28534568,
-      "platform_install_sizes": {
-        "darwin/arm64": 28534568,
-        "linux/amd64": 28534568,
-        "windows/amd64": 28534568
-      },
-      "install_size_approximate": true
-    },
-    {
-      "version": "0.4.1",
-      "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.1",
-      "manifest_sha256": "sha256:e4ec0537b2cb1341f50c8f76066423eb8233259b9634a421c17dfc850b08cdf4",
-      "published_at": "2026-12-04T18:48:42Z",
-      "install_size_bytes": 28533597,
-      "platform_install_sizes": {
-        "darwin/arm64": 28533597,
-        "linux/amd64": 28533597,
-        "windows/amd64": 28533597
-      },
-      "install_size_approximate": true
     }
   ]
 }
