@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - fallback when pydantic is absent on ho
 
 from jetpack_sdk import JetPackClient, opcode
 from pipeline import (
+    JobCancelledError,
     PipelineError,
     StudioFileRecord,
     StudioPipeline,
@@ -100,6 +101,8 @@ class StudioListFilesResult(BaseModel):
     processed_count: int
     total_output_versions: int
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
     accelerator: str
     onnx_providers: List[str]
     tool_supported_formats: Dict[str, List[str]]
@@ -162,6 +165,8 @@ class StudioSelectVersionResult(BaseModel):
     processed_count: int
     total_output_versions: int
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
 
 
 class StudioDeleteVersionMeta(BaseModel):
@@ -175,6 +180,13 @@ class StudioDeleteVersionResult(BaseModel):
     processed_count: int
     total_output_versions: int
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
+
+
+class StudioUndoMeta(BaseModel):
+    tool: Optional[str] = None
+    filename: Optional[str] = None
 
 
 class StudioUndoRemovedItem(BaseModel):
@@ -189,6 +201,17 @@ class StudioUndoResult(BaseModel):
     processed_count: int
     total_output_versions: int
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
+
+
+class StudioCancelMeta(BaseModel):
+    job_id: Optional[str] = None
+
+
+class StudioCancelResult(BaseModel):
+    cancelled: bool
+    job_ids: List[str] = []
 
 
 class StudioProcessParams(BaseModel):
@@ -275,6 +298,8 @@ class StudioProcessResult(BaseModel):
     processed_count: int
     total_output_versions: int
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
 
 
 class StudioGenerateMeta(BaseModel):
@@ -303,6 +328,8 @@ class StudioGenerateResult(BaseModel):
     file: StudioFileEntry
     working_dir: str
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
 
 
 class StudioRestoreMeta(BaseModel):
@@ -315,6 +342,8 @@ class StudioRestoreResult(BaseModel):
     processed_count: int
     total_output_versions: int
     can_undo: bool
+    last_undo_tool: Optional[str] = None
+    last_undo_filenames: List[str] = []
 
 
 class StudioDownloadZipResult(BaseModel):
@@ -511,6 +540,13 @@ class PhotoStudioWorker:
             correlation_id=correlation_id,
         )
 
+    def _undo_summary_fields(self) -> Dict[str, Any]:
+        last_tool, last_filenames = self.pipeline.last_undo_meta
+        return {
+            "last_undo_tool": last_tool,
+            "last_undo_filenames": last_filenames,
+        }
+
     @opcode("studio.list_files", request=None, response=StudioListFilesResult, binary=False)
     def handle_list_files(self, channel_id: int, correlation_id: Optional[int]) -> None:
         records = self.pipeline.list_files()
@@ -522,6 +558,7 @@ class PhotoStudioWorker:
             "processed_count": processed_count,
             "total_output_versions": total_output_versions,
             "can_undo": self.pipeline.can_undo,
+            **self._undo_summary_fields(),
             "accelerator": self.accelerator,
             "onnx_providers": self.onnx_providers,
             "tool_supported_formats": self.pipeline.get_tool_supported_formats(),
@@ -664,6 +701,7 @@ class PhotoStudioWorker:
             "processed_count": processed_count,
             "total_output_versions": total_output_versions,
             "can_undo": self.pipeline.can_undo,
+            **self._undo_summary_fields(),
         }
         self._send_frame(
             opcode="studio.select_version.ok",
@@ -695,6 +733,7 @@ class PhotoStudioWorker:
             "processed_count": processed_count,
             "total_output_versions": total_output_versions,
             "can_undo": self.pipeline.can_undo,
+            **self._undo_summary_fields(),
         }
         self._send_frame(
             opcode="studio.delete_version.ok",
@@ -703,9 +742,26 @@ class PhotoStudioWorker:
             correlation_id=correlation_id,
         )
 
-    @opcode("studio.undo", request=None, response=StudioUndoResult, binary=False)
-    def handle_undo(self, channel_id: int, correlation_id: Optional[int]) -> None:
-        undo_res = self.pipeline.undo_last_action()
+    @opcode("studio.undo", request=StudioUndoMeta, response=StudioUndoResult, binary=False)
+    def handle_undo(
+        self,
+        channel_id: int,
+        correlation_id: Optional[int],
+        raw_payload: bytes = b"",
+    ) -> None:
+        meta: Dict[str, Any] = {}
+        if raw_payload:
+            meta, _ = decode_request_payload(raw_payload)
+        raw_tool = meta.get("tool")
+        raw_filename = meta.get("filename")
+        expected_tool = str(raw_tool) if raw_tool is not None and str(raw_tool).strip() else None
+        expected_filename = (
+            str(raw_filename) if raw_filename is not None and str(raw_filename).strip() else None
+        )
+        undo_res = self.pipeline.undo_last_action(
+            expected_tool=expected_tool,
+            expected_filename=expected_filename,
+        )
         records: List[StudioFileRecord] = undo_res["records"]
         entries, thumb_bytes = pack_records_with_thumbnails(records)
         processed_count = sum(1 for r in records if r.has_outputs)
@@ -717,10 +773,35 @@ class PhotoStudioWorker:
             "processed_count": processed_count,
             "total_output_versions": total_output_versions,
             "can_undo": self.pipeline.can_undo,
+            **self._undo_summary_fields(),
         }
         self._send_frame(
             opcode="studio.undo.ok",
             payload=encode_envelope(resp_meta, thumb_bytes),
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
+    @opcode("studio.cancel", request=StudioCancelMeta, response=StudioCancelResult, binary=False)
+    def handle_cancel(
+        self,
+        channel_id: int,
+        correlation_id: Optional[int],
+        raw_payload: bytes = b"",
+    ) -> None:
+        meta: Dict[str, Any] = {}
+        if raw_payload:
+            meta, _ = decode_request_payload(raw_payload)
+        raw_job_id = meta.get("job_id")
+        job_id = str(raw_job_id).strip() if raw_job_id is not None and str(raw_job_id).strip() else None
+        cancelled_ids = self.pipeline.cancel_job(job_id)
+        resp_meta = {
+            "cancelled": len(cancelled_ids) > 0,
+            "job_ids": cancelled_ids,
+        }
+        self._send_frame(
+            opcode="studio.cancel.ok",
+            payload=encode_envelope(resp_meta),
             channel_id=channel_id,
             correlation_id=correlation_id,
         )
@@ -767,9 +848,10 @@ class PhotoStudioWorker:
         tool = str(meta.get("tool") or "")
         params = dict(meta.get("params") or {})
         output_format = str(meta.get("output_format") or "auto")
-        job_id = str(meta.get("job_id") or uuid.uuid4().hex)
+        req_job_id = str(meta.get("job_id") or uuid.uuid4().hex)
         has_mask = bool(meta.get("has_mask", False))
         mask_bytes: Optional[bytes] = bytes(binary_mv) if has_mask and len(binary_mv) > 0 else None
+        job_id, cancel_event = self.pipeline.register_job(req_job_id)
 
         def _run_job() -> None:
             try:
@@ -779,6 +861,8 @@ class PhotoStudioWorker:
                     params=params,
                     output_format=output_format,
                     mask_bytes=mask_bytes,
+                    job_id=job_id,
+                    cancel_event=cancel_event,
                     on_progress=lambda fname, idx, total, pct, stage: self.emit_process_progress(
                         channel_id, job_id, fname, idx, total, pct, stage
                     ),
@@ -791,6 +875,7 @@ class PhotoStudioWorker:
                     "processed_count": processed_count,
                     "total_output_versions": total_output_versions,
                     "can_undo": self.pipeline.can_undo,
+                    **self._undo_summary_fields(),
                 }
                 self._send_frame(
                     opcode="studio.process.ok",
@@ -798,8 +883,12 @@ class PhotoStudioWorker:
                     channel_id=channel_id,
                     correlation_id=correlation_id,
                 )
+            except JobCancelledError as exc:
+                self.send_error(channel_id, correlation_id, str(exc))
             except Exception as exc:
                 self.send_error(channel_id, correlation_id, str(exc))
+            finally:
+                self.pipeline.unregister_job(job_id)
 
         if async_exec:
             t = threading.Thread(target=_run_job, daemon=True, name=f"studio-job-{job_id[:8]}")
@@ -822,7 +911,8 @@ class PhotoStudioWorker:
         width = meta.get("width", 512)
         height = meta.get("height", 512)
         output_format = str(meta.get("output_format") or "auto")
-        job_id = str(meta.get("job_id") or uuid.uuid4().hex)
+        req_job_id = str(meta.get("job_id") or uuid.uuid4().hex)
+        job_id, cancel_event = self.pipeline.register_job(req_job_id)
 
         def _run_job() -> None:
             try:
@@ -832,6 +922,8 @@ class PhotoStudioWorker:
                     width=width,
                     height=height,
                     output_format=output_format,
+                    job_id=job_id,
+                    cancel_event=cancel_event,
                     on_progress=lambda stage, pct: self.emit_process_progress(
                         channel_id, job_id, "", 0, 1, pct, stage
                     ),
@@ -841,6 +933,7 @@ class PhotoStudioWorker:
                     "file": record.to_metadata_dict(0, len(record.thumbnail_bytes)),
                     "working_dir": str(self.pipeline.working_dir),
                     "can_undo": self.pipeline.can_undo,
+                    **self._undo_summary_fields(),
                 }
                 self._send_frame(
                     opcode="studio.generate.ok",
@@ -848,8 +941,12 @@ class PhotoStudioWorker:
                     channel_id=channel_id,
                     correlation_id=correlation_id,
                 )
+            except JobCancelledError as exc:
+                self.send_error(channel_id, correlation_id, str(exc))
             except Exception as exc:
                 self.send_error(channel_id, correlation_id, str(exc))
+            finally:
+                self.pipeline.unregister_job(job_id)
 
         if async_exec:
             t = threading.Thread(target=_run_job, daemon=True, name=f"studio-gen-{job_id[:8]}")
@@ -884,6 +981,7 @@ class PhotoStudioWorker:
                     "processed_count": processed_count,
                     "total_output_versions": total_output_versions,
                     "can_undo": self.pipeline.can_undo,
+                    **self._undo_summary_fields(),
                 }
             ),
             channel_id=channel_id,
@@ -947,7 +1045,11 @@ class PhotoStudioWorker:
                 return True
 
             if opcode_name == "studio.undo":
-                self.handle_undo(channel_id, correlation_id)
+                self.handle_undo(channel_id, correlation_id, payload)
+                return True
+
+            if opcode_name == "studio.cancel":
+                self.handle_cancel(channel_id, correlation_id, payload)
                 return True
 
             if opcode_name == "studio.process":

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   decodeEnvelope,
   DEV_STUDIO_APP_ID,
@@ -235,6 +236,15 @@ class MockStudioClient {
     return count;
   }
 
+  _lastUndoMeta() {
+    const top = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
+    return {
+      can_undo: Boolean(top),
+      last_undo_tool: top ? top.tool : null,
+      last_undo_filenames: top ? Array.from(new Set(top.items.map((it) => it.filename))) : [],
+    };
+  }
+
   isConnected() {
     return true;
   }
@@ -256,7 +266,7 @@ class MockStudioClient {
             working_dir: '/tmp/app_home',
             processed_count: this._processedCount(),
             total_output_versions: this._totalOutputVersions(),
-            can_undo: this.undoStack.length > 0,
+            ...this._lastUndoMeta(),
             accelerator: 'mps',
             onnx_providers: ['CoreMLExecutionProvider', 'CPUExecutionProvider'],
             tool_supported_formats: this.toolSupportedFormats,
@@ -364,7 +374,7 @@ class MockStudioClient {
             file: entry,
             processed_count: this._processedCount(),
             total_output_versions: this._totalOutputVersions(),
-            can_undo: this.undoStack.length > 0,
+            ...this._lastUndoMeta(),
           },
           new Uint8Array([1, 2, 3, 4])
         ),
@@ -396,7 +406,7 @@ class MockStudioClient {
             deleted_version_id: meta.version_id,
             processed_count: this._processedCount(),
             total_output_versions: this._totalOutputVersions(),
-            can_undo: this.undoStack.length > 0,
+            ...this._lastUndoMeta(),
           },
           new Uint8Array([1, 2, 3, 4])
         ),
@@ -441,13 +451,32 @@ class MockStudioClient {
             job_id: meta.job_id,
             file: entry,
             working_dir: '/tmp/app_home',
-            can_undo: this.undoStack.length > 0,
+            ...this._lastUndoMeta(),
           },
           new Uint8Array([1, 2, 3, 4])
         ),
       };
     }
+    if (opcode === 'studio.cancel') {
+      this.cancelledJobs = this.cancelledJobs || [];
+      this.cancelledJobs.push(meta.job_id);
+      if (this.onCancelJob) {
+        this.onCancelJob(meta.job_id);
+      }
+      return {
+        opcode: 'studio.cancel.ok',
+        correlationId: 36,
+        payload: encodeEnvelope({
+          job_id: meta.job_id,
+          cancelled: true,
+          cleaned_files: 1,
+        }),
+      };
+    }
     if (opcode === 'studio.process') {
+      if (this.onProcessStart) {
+        await this.onProcessStart(meta);
+      }
       const undoItems = [];
       const processed = [];
       for (const fname of meta.filenames) {
@@ -491,13 +520,36 @@ class MockStudioClient {
           processed_files: processed,
           processed_count: this._processedCount(),
           total_output_versions: this._totalOutputVersions(),
-          can_undo: this.undoStack.length > 0,
+          ...this._lastUndoMeta(),
         }),
       };
     }
     if (opcode === 'studio.undo') {
+      const top = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
+      if (!top) throw new Error('Nothing to undo');
+      const expectedTool = meta?.tool ?? null;
+      const expectedFilename = meta?.filename ?? null;
+      const mismatchTool = expectedTool && top.tool !== expectedTool;
+      const mismatchFile = expectedFilename && !top.items.some((it) => it.filename === expectedFilename);
+      if (mismatchTool || mismatchFile) {
+        const entries = this.files.map((f) => ({ ...f, thumb_offset: 0, thumb_length: 4 }));
+        return {
+          opcode: 'studio.undo.ok',
+          correlationId: 34,
+          payload: encodeEnvelope(
+            {
+              undone_tool: '',
+              removed: [],
+              files: entries,
+              processed_count: this._processedCount(),
+              total_output_versions: this._totalOutputVersions(),
+              ...this._lastUndoMeta(),
+            },
+            new Uint8Array([1, 2, 3, 4])
+          ),
+        };
+      }
       const act = this.undoStack.pop();
-      if (!act) throw new Error('Nothing to undo');
       const removed = [];
       for (const it of act.items) {
         if (it.isNewOriginal) {
@@ -526,7 +578,7 @@ class MockStudioClient {
             files: entries,
             processed_count: this._processedCount(),
             total_output_versions: this._totalOutputVersions(),
-            can_undo: this.undoStack.length > 0,
+            ...this._lastUndoMeta(),
           },
           new Uint8Array([1, 2, 3, 4])
         ),
@@ -548,7 +600,7 @@ class MockStudioClient {
             restored_count: count,
             processed_count: 0,
             total_output_versions: 0,
-            can_undo: false,
+            ...this._lastUndoMeta(),
           }),
         };
       }
@@ -571,7 +623,7 @@ class MockStudioClient {
           restored_count: had,
           processed_count: this._processedCount(),
           total_output_versions: this._totalOutputVersions(),
-          can_undo: this.undoStack.length > 0,
+          ...this._lastUndoMeta(),
         }),
       };
     }
@@ -722,9 +774,9 @@ test('projectViewMode, zoom controls, and version actions work as specified', as
   ctrl.setClient(client);
   await ctrl.refreshFiles();
 
-  assert.equal(ctrl.projectViewMode, 'list');
-  ctrl.toggleProjectViewMode();
   assert.equal(ctrl.projectViewMode, 'grid');
+  ctrl.toggleProjectViewMode();
+  assert.equal(ctrl.projectViewMode, 'list');
 
   // Versions for processed file: Original + Processed
   const versions = ctrl.getFileVersions(ctrl.files[0]);
@@ -1620,31 +1672,43 @@ test('secondary control panel tabs and compact badges reflect current options', 
   await ctrl.refreshFiles();
 
   assert.equal(ctrl.activeSecondaryTab, 'file_type');
+  assert.equal(ctrl.loupeEnabled, false);
   assert.equal(ctrl.getSecondaryTabFileTypeBadge(), 'Auto');
   assert.equal(ctrl.getSecondaryTabLoupeBadge(), null);
   assert.equal(ctrl.getSecondaryTabMaskBadge(), null);
 
   ctrl.setSecondaryTab('loupe');
   assert.equal(ctrl.activeSecondaryTab, 'loupe');
+  assert.equal(ctrl.loupeEnabled, true);
+  assert.equal(ctrl.getSecondaryTabLoupeBadge(), '2x');
   ctrl.setOutputFormat('jpg');
   assert.equal(ctrl.getSecondaryTabFileTypeBadge(), '.JPG');
 
-  ctrl.toggleLoupe();
-  assert.equal(ctrl.loupeEnabled, true);
-  assert.equal(ctrl.getSecondaryTabLoupeBadge(), '2x');
   ctrl.setLoupeMagnification(4);
   assert.equal(ctrl.getSecondaryTabLoupeBadge(), '4x');
   ctrl.setLoupeMagnification(8);
   assert.equal(ctrl.getSecondaryTabLoupeBadge(), '8x');
-  ctrl.toggleLoupe();
+
+  // Switching to file_type or mask deactivates Loupe automatically
+  ctrl.setSecondaryTab('file_type');
+  assert.equal(ctrl.loupeEnabled, false);
   assert.equal(ctrl.getSecondaryTabLoupeBadge(), null);
 
   ctrl.setSecondaryTab('mask');
   assert.equal(ctrl.activeSecondaryTab, 'mask');
-  ctrl.toggleMask();
+  assert.equal(ctrl.loupeEnabled, false);
+  assert.equal(ctrl.isMaskOverlayVisible(), true);
+  assert.equal(ctrl.isMaskPaintingEnabled(), true);
   assert.equal(ctrl.getSecondaryTabMaskBadge(), 'ON');
-  ctrl.toggleMask();
+
+  // Temporarily hiding mask hides overlay & turns OFF badge cleanly
+  ctrl.toggleMaskHidden();
+  assert.equal(ctrl.isMaskHidden(), true);
+  assert.equal(ctrl.isMaskOverlayVisible(), false);
   assert.equal(ctrl.getSecondaryTabMaskBadge(), null);
+  ctrl.toggleMaskHidden();
+  assert.equal(ctrl.isMaskHidden(), false);
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), 'ON');
 
   ctrl.dispose();
 });
@@ -2444,4 +2508,314 @@ test('image_extend locks manual masks, computes directional dimensions, allows e
   ctrl.dispose();
 });
 
+test('multi-stroke disconnected mask re-encodes combined PNG, persists across tabs, and supports Hide/Show with Mask applied badge', async () => {
+  const f1 = buildEntryState('scene.png', [], 'original', { width: 8, height: 8 });
+  const client = new MockStudioClient([f1]);
+  let encodeCalls = 0;
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+    encodeMaskPng: (alpha, w, h) => {
+      encodeCalls += 1;
+      return encodeGrayscalePng(alpha, w, h);
+    },
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Stroke 1 in top-left corner of 8x8 mask
+  ctrl.setSecondaryTab('mask');
+  const buf1 = new Uint8Array(8 * 8);
+  buf1[0] = 255;
+  buf1[1] = 255;
+  ctrl.setFileMaskData('scene.png', { width: 8, height: 8, alphaBuffer: buf1, enabled: true });
+  const pngAfterStroke1 = ctrl.getMaskState('scene.png')?.maskPngBytes;
+  assert.ok(pngAfterStroke1 instanceof Uint8Array);
+  assert.equal(encodeCalls, 1);
+
+  // Stroke 2 in disconnected bottom-right corner without explicit maskPngBytes -> invalidates cache & re-encodes both strokes
+  const buf2 = new Uint8Array(buf1);
+  buf2[8 * 8 - 1] = 255;
+  buf2[8 * 8 - 2] = 255;
+  ctrl.setFileMaskData('scene.png', { width: 8, height: 8, alphaBuffer: buf2, enabled: true });
+  const pngAfterStroke2 = ctrl.getMaskState('scene.png')?.maskPngBytes;
+  assert.ok(pngAfterStroke2 instanceof Uint8Array);
+  assert.equal(encodeCalls, 2);
+  assert.notEqual(
+    Buffer.from(pngAfterStroke1).toString('hex'),
+    Buffer.from(pngAfterStroke2).toString('hex')
+  );
+
+  // Close Mask tab -> overlay & painting disable, yet mask remains active and willToolApplyMask() reports red badge for mask-aware tools
+  ctrl.setSecondaryTab('file_type');
+  assert.equal(ctrl.isMaskOverlayVisible(), false);
+  assert.equal(ctrl.isMaskPaintingEnabled(), false);
+  assert.equal(ctrl.hasMaskContent('scene.png'), true);
+
+  ctrl.setTool('magic_eraser');
+  assert.equal(ctrl.willToolApplyMask(), true);
+  ctrl.setTool('watermark_remover');
+  assert.equal(ctrl.willToolApplyMask(), true);
+  ctrl.setTool('ai_edit');
+  assert.equal(ctrl.willToolApplyMask(), true);
+  ctrl.setTool('upscale');
+  assert.equal(ctrl.willToolApplyMask(), false);
+  ctrl.setTool('image_extend');
+  assert.equal(ctrl.willToolApplyMask(), false);
+
+  // Hide temporarily disables overlay & badge without erasing strokes, and Show restores both strokes
+  ctrl.setTool('watermark_remover');
+  ctrl.setSecondaryTab('mask');
+  ctrl.toggleMaskHidden();
+  assert.equal(ctrl.isMaskHidden(), true);
+  assert.equal(ctrl.hasMaskContent('scene.png'), true);
+  assert.equal(ctrl.isMaskOverlayVisible(), false);
+  assert.equal(ctrl.willToolApplyMask(), false);
+
+  ctrl.toggleMaskHidden();
+  assert.equal(ctrl.isMaskHidden(), false);
+  assert.equal(ctrl.isMaskOverlayVisible(), true);
+  assert.equal(ctrl.willToolApplyMask(), true);
+  assert.equal(ctrl.getMaskState('scene.png')?.alphaBuffer?.[0], 255);
+  assert.equal(ctrl.getMaskState('scene.png')?.alphaBuffer?.[8 * 8 - 1], 255);
+
+  // Apply with visible combined mask -> transmits exact combined two-region PNG
+  await ctrl.applyActiveTool();
+  const wmWithMaskCall = client.calls.filter((c) => c.opcode === 'studio.process').pop();
+  assert.equal(wmWithMaskCall.meta.has_mask, true);
+  assert.equal(
+    Buffer.from(wmWithMaskCall.binary).toString('hex'),
+    Buffer.from(pngAfterStroke2).toString('hex')
+  );
+
+  // Hide again and Apply -> mask is excluded from backend processing while strokes remain intact
+  ctrl.toggleMaskHidden();
+  assert.equal(ctrl.isMaskHidden(), true);
+  assert.equal(ctrl.willToolApplyMask(), false);
+  await ctrl.applyActiveTool();
+  const wmNoMaskCall = client.calls.filter((c) => c.opcode === 'studio.process').pop();
+  assert.equal(wmNoMaskCall.meta.has_mask, false);
+  assert.equal(wmNoMaskCall.binary.byteLength, 0);
+  const preservedAlpha = ctrl.getMaskState('scene.png')?.alphaBuffer;
+  assert.ok(preservedAlpha);
+  assert.equal(preservedAlpha[0], 255);
+  assert.equal(preservedAlpha[preservedAlpha.byteLength - 1], 255);
+
+  ctrl.dispose();
+});
+
+test('tool-scoped Reset reverts dirty settings first or undoes only matching top tool action, without affecting unrelated history', async () => {
+  const f1 = makeFileEntry('edit.png', false);
+  const client = new MockStudioClient([f1]);
+  const notices = [];
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+    onNotify: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  // Apply upscale 4x -> creates v001 with lastUndoTool = 'upscale'
+  ctrl.setTool('upscale');
+  ctrl.upscaleScale = 4;
+  await ctrl.applyActiveTool();
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+  assert.equal(ctrl.lastUndoTool, 'upscale');
+  assert.deepEqual(ctrl.lastUndoFilenames, ['edit.png']);
+
+  // Switching to color_correction: upscale v001 is NOT undoable from color_correction!
+  ctrl.setTool('color_correction');
+  assert.equal(ctrl.canResetActiveTool(), false);
+  await ctrl.resetActiveTool();
+  assert.equal(client.calls.filter((c) => c.opcode === 'studio.undo').length, 0);
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+
+  // Dirty color sliders -> Reset resets parameters cleanly without RPC undo
+  ctrl.setColorAdjustment('brightness', 30);
+  ctrl.setColorAdjustment('contrast', 20);
+  assert.equal(ctrl.canResetActiveTool(), true);
+  await ctrl.resetActiveTool();
+  assert.equal(ctrl.colorAdjustments.brightness, 0);
+  assert.equal(ctrl.colorAdjustments.contrast, 0);
+  assert.equal(client.calls.filter((c) => c.opcode === 'studio.undo').length, 0);
+
+  // Apply color_correction -> creates v002 with lastUndoTool = 'color_correction'
+  ctrl.setColorAdjustment('saturation', 25);
+  await ctrl.applyActiveTool();
+  assert.equal(ctrl.activeFile?.active_version_id, 'v002');
+  assert.equal(ctrl.lastUndoTool, 'color_correction');
+
+  // Reset on clean color_correction matches snapshot/top-of-stack and reverts v002 back to v001 (NOT v001 upscale)
+  ctrl.resetColorCorrection();
+  assert.equal(ctrl.canResetActiveTool(), true);
+  await ctrl.resetActiveTool();
+  assert.equal(client.calls.filter((c) => c.opcode === 'studio.undo').length, 1);
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+  assert.equal(ctrl.lastUndoTool, 'upscale');
+
+  // Now switch back to upscale with default 2x -> Reset reverts v001 upscale back to original
+  ctrl.setTool('upscale');
+  ctrl.upscaleScale = 2;
+  assert.equal(ctrl.canResetActiveTool(), true);
+  await ctrl.resetActiveTool();
+  assert.equal(ctrl.activeFile?.active_version_id, 'original');
+  assert.equal(ctrl.canUndo, false);
+
+  ctrl.dispose();
+});
+
+test('preloader states and cancelActiveJob send studio.cancel cleanly', async () => {
+  const f1 = makeFileEntry('slow.png', false);
+  const client = new MockStudioClient([f1]);
+  const notices = [];
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+    onNotify: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+
+  // Opening project state keeps preloader visible and empty drop hint suppressed
+  ctrl.setProjectOpening(true);
+  assert.equal(ctrl.shouldShowProjectPreloader, true);
+  assert.equal(ctrl.shouldShowEmptyDropHint, false);
+
+  // Empty workspace after initial load finishes shows empty drop hint once preloader closes
+  const emptyClient = new MockStudioClient([]);
+  ctrl.setClient(emptyClient);
+  await ctrl.refreshFiles();
+  ctrl.setProjectOpening(false);
+  assert.equal(ctrl.shouldShowProjectPreloader, false);
+  assert.equal(ctrl.shouldShowEmptyDropHint, true);
+
+  // Non-empty workspace hides empty drop hint when preloader is closed
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+  assert.equal(ctrl.shouldShowEmptyDropHint, false);
+
+  // Simulate long-running studio.process cancelled mid-flight via cancelActiveJob()
+  let rejectProcess;
+  client.onProcessStart = () =>
+    new Promise((_resolve, reject) => {
+      rejectProcess = reject;
+    });
+  client.onCancelJob = () => {
+    rejectProcess?.(new Error('Job cancelled by user'));
+  };
+
+  ctrl.setTool('enhance');
+  const pendingProcess = ctrl.applyActiveTool();
+  assert.equal(ctrl.isProcessing, true);
+  assert.equal(ctrl.canCancelJob, true);
+  assert.ok(ctrl.activeJobId);
+
+  const cancelled = await ctrl.cancelActiveJob();
+  assert.equal(cancelled, true);
+  await pendingProcess;
+
+  const cancelCall = client.calls.find((c) => c.opcode === 'studio.cancel');
+  assert.ok(cancelCall);
+  assert.ok(notices.some((n) => n.msg.includes('Processing cancelled') && !n.isError));
+  assert.equal(ctrl.isProcessing, false);
+  assert.equal(ctrl.isCancelling, false);
+  assert.equal(ctrl.canCancelJob, false);
+
+  ctrl.dispose();
+});
+
+test('HTML/CSS/main.ts preserve all 012-ui-improvements UI contracts', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf-8');
+  const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf-8');
+  const mainTs = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf-8');
+
+  // Removed legacy buttons
+  for (const legacyId of [
+    'id="btn-process"',
+    'id="btn-undo"',
+    'id="btn-loupe-toggle"',
+    'id="loupe-mag-label"',
+    'id="btn-mask-toggle"',
+  ]) {
+    assert.equal(html.includes(legacyId), false, `Expected ${legacyId} to be removed from index.html`);
+  }
+
+  // Required new elements & default Grid state
+  assert.ok(html.includes('id="btn-scroll-active"'));
+  assert.ok(html.includes('id="btn-view-grid" class="btn btn-ghost btn-icon-sm active"'));
+  assert.ok(html.includes('id="file-list" class="file-list view-grid"'));
+  assert.ok(html.includes('id="project-preloader" class="project-preloader"'));
+  assert.ok(html.includes('id="btn-mask-hide"'));
+  assert.ok(html.includes('id="mask-hidden-note"'));
+  assert.ok(html.includes('id="btn-progress-cancel"'));
+  assert.ok(html.includes('id="btn-process-all"'));
+
+  // Shared tool panel footer + active (i) icon with 3s tooltip + Mask applied badge + Go to Mask / Adjust Mask + green Apply + horizontal scroll shell
+  assert.ok(mainTs.includes('class="tool-panel-footer"'));
+  assert.ok(mainTs.includes('id="btn-tool-info"'));
+  assert.ok(mainTs.includes('class="tool-info-icon"'));
+  assert.equal(mainTs.includes('class="btn btn-ghost btn-tool-info"'), false);
+  assert.ok(mainTs.includes('showToolInfoTooltipTemporarily'));
+  assert.ok(mainTs.includes('}, 3000);'));
+  assert.ok(mainTs.includes('id="tool-info-tooltip"'));
+  assert.ok(mainTs.includes('id="tool-mask-applied-badge"'));
+  assert.ok(mainTs.includes('id="btn-tool-mask-action"'));
+  assert.ok(mainTs.includes('id="btn-tool-reset"'));
+  assert.ok(mainTs.includes('id="btn-tool-apply"'));
+  assert.ok(mainTs.includes('id="btn-tool-apply" type="button" class="btn btn-apply-green btn-tool-footer"'));
+
+  const infoIdx = mainTs.indexOf('id="btn-tool-info"');
+  const badgeIdx = mainTs.indexOf('id="tool-mask-applied-badge"');
+  const maskActionIdx = mainTs.indexOf('id="btn-tool-mask-action"');
+  assert.ok(infoIdx > 0 && badgeIdx > infoIdx && maskActionIdx > badgeIdx, 'Expected (i) first, then Mask applied badge, then mask action button in footer');
+
+  for (const removedMarker of [
+    'tool-mask-badge',
+    'ai-edit-mask-banner',
+    'btn-quick-open-mask',
+    'btn-ai-edit-mask-action',
+    'magicActiveBadge',
+    'watermarkZoneBadge',
+    'watermarkAutoBadge',
+  ]) {
+    assert.equal(mainTs.includes(removedMarker), false, `Expected ${removedMarker} to be removed from main.ts`);
+  }
+
+  // AI badges on AI-powered tool tabs only
+  for (const aiTool of [
+    'upscale',
+    'enhance',
+    'remove_bg',
+    'blur_bg',
+    'magic_eraser',
+    'watermark_remover',
+    'generate_image',
+    'ai_edit',
+    'image_extend',
+  ]) {
+    const match = html.match(new RegExp(`<button[^>]*data-tool="${aiTool}"[^>]*>[\\s\\S]*?<\\/button>`));
+    assert.ok(match, `Expected tab button for ${aiTool}`);
+    assert.ok(match[0].includes('has-ai-badge'), `Expected has-ai-badge class on ${aiTool}`);
+    assert.ok(
+      match[0].includes('<span class="tool-tab-ai-badge" aria-hidden="true">AI</span>'),
+      `Expected AI badge on ${aiTool}`
+    );
+  }
+  for (const nonAiTool of ['crop', 'resize', 'color_correction', 'presets']) {
+    const match = html.match(new RegExp(`<button[^>]*data-tool="${nonAiTool}"[^>]*>[\\s\\S]*?<\\/button>`));
+    assert.ok(match, `Expected tab button for ${nonAiTool}`);
+    assert.equal(match[0].includes('has-ai-badge'), false, `Did not expect has-ai-badge class on ${nonAiTool}`);
+    assert.equal(match[0].includes('tool-tab-ai-badge'), false, `Did not expect AI badge on ${nonAiTool}`);
+  }
+
+  assert.ok(mainTs.includes('attachHorizontalScrollShell'));
+  assert.ok(mainTs.includes('trackEl.scrollLeft += ev.deltaY'));
+  assert.ok(css.includes('.hscroll-shell'));
+  assert.ok(css.includes('.tool-mask-applied-badge'));
+  assert.ok(css.includes('.tool-info-icon'));
+  assert.ok(css.includes('.tool-info-tooltip'));
+  assert.ok(css.includes('.tool-tab-ai-badge'));
+  assert.ok(css.includes('.btn-apply-green'));
+  assert.ok(css.includes('.btn-tool-footer'));
+  assert.ok(css.includes('.project-preloader'));
+});
 

@@ -15,23 +15,10 @@
         <!-- Thin Control Panel -->
         <section class="control-strip glass-panel" data-i18n-aria-label="controlStrip.aria" aria-label="Control panel">
           <div class="control-strip-left">
-            <div class="btn-group" role="group" data-i18n-aria-label="controlStrip.processGroupAria" aria-label="Processing actions">
-              <button id="btn-process" class="btn btn-process-primary btn-icon" type="button" disabled data-i18n-title="controlStrip.processTitle" data-i18n-aria-label="controlStrip.processAria" title="Process active file" aria-label="Process active file">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polygon points="6 3 20 12 6 21 6 3" />
-                </svg>
-              </button>
-              <button id="btn-process-all" class="btn btn-process-soft btn-icon" type="button" disabled data-i18n-title="controlStrip.processAllTitle" data-i18n-aria-label="controlStrip.processAllAria" title="Process all selected files" aria-label="Process all selected files">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polygon points="5 4 15 12 5 20 5 4" />
-                  <line x1="19" y1="5" x2="19" y2="19" />
-                </svg>
-              </button>
-            </div>
-            <button id="btn-undo" class="btn btn-ghost btn-icon" type="button" disabled data-i18n-title="controlStrip.undoTitle" data-i18n-aria-label="controlStrip.undoAria" title="Undo last action" aria-label="Undo last action">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M9 14 4 9l5-5" />
-                <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+            <button id="btn-process-all" class="btn btn-process-soft btn-icon" type="button" disabled data-i18n-title="controlStrip.processAllTitle" data-i18n-aria-label="controlStrip.processAllAria" title="Process all selected files" aria-label="Process all selected files">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="5 4 15 12 5 20 5 4" />
+                <line x1="19" y1="5" x2="19" y2="19" />
               </svg>
             </button>
             <div class="btn-group" role="group" data-i18n-aria-label="controlStrip.batchGroupAria" aria-label="Batch result actions">
@@ -64,8 +51,18 @@
               <h1 class="panel-title" data-i18n="projectFolder.title">Project Folder</h1>
             </div>
             <div class="panel-header-actions">
+              <button id="btn-scroll-active" class="btn btn-ghost btn-icon-sm" type="button" disabled data-i18n-title="projectFolder.scrollActiveTitle" data-i18n-aria-label="projectFolder.scrollActiveAria" title="Scroll to active file" aria-label="Scroll to active file">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="7" />
+                  <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none" />
+                  <line x1="12" y1="2" x2="12" y2="5" />
+                  <line x1="12" y1="19" x2="12" y2="22" />
+                  <line x1="2" y1="12" x2="5" y2="12" />
+                  <line x1="19" y1="12" x2="22" y2="12" />
+                </svg>
+              </button>
               <div class="btn-group" role="group" data-i18n-aria-label="projectFolder.viewModeAria" aria-label="View mode">
-                <button id="btn-view-list" class="btn btn-ghost btn-icon-sm active" type="button" data-i18n-title="projectFolder.viewListTitle" data-i18n-aria-label="projectFolder.viewListAria" title="List" aria-label="List view" aria-pressed="true">
+                <button id="btn-view-list" class="btn btn-ghost btn-icon-sm" type="button" data-i18n-title="projectFolder.viewListTitle" data-i18n-aria-label="projectFolder.viewListAria" title="List" aria-label="List view" aria-pressed="false">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <line x1="8" y1="6" x2="21" y2="6" />
                     <line x1="8" y1="12" x2="21" y2="12" />
@@ -75,7 +72,7 @@
                     <line x1="3" y1="18" x2="3.01" y2="18" />
                   </svg>
                 </button>
-                <button id="btn-view-grid" class="btn btn-ghost btn-icon-sm" type="button" data-i18n-title="projectFolder.viewGridTitle" data-i18n-aria-label="projectFolder.viewGridAria" title="Grid (3 per row)" aria-label="Grid view" aria-pressed="false">
+                <button id="btn-view-grid" class="btn btn-ghost btn-icon-sm active" type="button" data-i18n-title="projectFolder.viewGridTitle" data-i18n-aria-label="projectFolder.viewGridAria" title="Grid (3 per row)" aria-label="Grid view" aria-pressed="true">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="3" y="3" width="7" height="7" rx="1" />
                     <rect x="14" y="3" width="7" height="7" rx="1" />
@@ -106,8 +103,12 @@
           <input id="file-input-folder" type="file" webkitdirectory multiple hidden />
 
           <div id="dropzone-area" class="dropzone-area" tabindex="0" role="region" data-i18n-aria-label="projectFolder.dropzoneAria" aria-label="Drop images here or click to choose">
-            <div id="file-list" class="file-list view-list"></div>
-            <div id="empty-drop-hint" class="empty-drop-hint">
+            <div id="file-list" class="file-list view-grid"></div>
+            <div id="project-preloader" class="project-preloader" role="status" aria-live="polite">
+              <div class="preloader-spinner" aria-hidden="true"></div>
+              <span id="project-preloader-label" class="preloader-label" data-i18n="projectFolder.openingProject">Opening project...</span>
+            </div>
+            <div id="empty-drop-hint" class="empty-drop-hint" hidden>
               <div class="drop-icon" aria-hidden="true">
                 <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="3" y="3" width="18" height="18" rx="4" />
@@ -229,13 +230,6 @@
                 <select id="select-loupe-prev" class="glass-select loupe-version-select" data-i18n-title="loupe.prevTitle" data-i18n-aria-label="loupe.prevAria" title="Previous version to compare" aria-label="Previous version for loupe" disabled></select>
                 <span class="loupe-arrow muted-meta" aria-hidden="true">→</span>
                 <select id="select-loupe-next" class="glass-select loupe-version-select" data-i18n-title="loupe.nextTitle" data-i18n-aria-label="loupe.nextAria" title="Processed version to compare" aria-label="Processed version for loupe" disabled></select>
-                <button id="btn-loupe-toggle" type="button" class="btn btn-ghost btn-icon-sm btn-loupe-toggle" aria-pressed="false" data-i18n-aria-label="loupe.toggleAria" title="Dual loupe 2x" aria-label="Dual loupe" disabled>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="11" cy="11" r="7.5" />
-                    <line x1="21" y1="21" x2="16.4" y2="16.4" />
-                  </svg>
-                  <span id="loupe-mag-label" class="loupe-mag-badge">2x</span>
-                </button>
                 <div id="loupe-mag-group" class="btn-group loupe-mag-group" role="group" data-i18n-aria-label="loupe.magGroupAria" aria-label="Loupe magnification">
                   <button type="button" class="btn btn-ghost btn-loupe-mag active" data-loupe-mag="2" aria-pressed="true" data-i18n-title="loupe.magTitle" data-i18n-mag="2" title="Magnification 2x">2x</button>
                   <button type="button" class="btn btn-ghost btn-loupe-mag" data-loupe-mag="4" aria-pressed="false" data-i18n-title="loupe.magTitle" data-i18n-mag="4" title="Magnification 4x">4x</button>
@@ -247,21 +241,24 @@
             <!-- Tab Panel: Mask -->
             <div id="sec-panel-mask" class="secondary-tabpanel" role="tabpanel" aria-labelledby="sec-tab-mask" data-secondary-panel="mask" hidden>
               <div id="mask-controls" class="mask-controls" role="group" data-i18n-aria-label="mask.controlsAria" aria-label="Mask controls">
-                <button id="btn-mask-toggle" type="button" class="btn btn-ghost btn-mask-toggle" aria-pressed="false" data-i18n-title="mask.toggleTitle" data-i18n-aria-label="mask.toggleAria" title="Show or hide mask overlay (strokes are preserved)" aria-label="Toggle mask" disabled>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M9.06 11.9 19.7 1.26a2.1 2.1 0 0 1 2.97 2.97L12.03 14.87" />
-                    <path d="M7 14c-1.66 0-3 1.34-3 3 0 1.31-1.16 2-2 2 .92 1.22 2.49 2 4 2 2.21 0 4-1.79 4-4 0-1.66-1.34-3-3-3z" />
-                  </svg>
-                  <span data-i18n="mask.toggle">Mask</span>
-                </button>
-                <button id="btn-mask-clear" type="button" class="btn btn-ghost btn-danger-soft btn-mask-clear" data-i18n-title="mask.clearTitle" data-i18n-aria-label="mask.clearAria" title="Erase mask completely (cannot be undone)" aria-label="Erase mask completely" disabled>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
-                    <path d="M22 21H7" />
-                    <path d="m5 11 9 9" />
-                  </svg>
-                  <span data-i18n="mask.clear">Clear</span>
-                </button>
+                <div class="btn-group mask-actions-group" role="group" data-i18n-aria-label="mask.actionsGroupAria" aria-label="Mask visibility and reset">
+                  <button id="btn-mask-hide" type="button" class="btn btn-ghost btn-mask-hide" aria-pressed="false" data-i18n-title="mask.hideTitle" data-i18n-aria-label="mask.hideAria" title="Temporarily hide and bypass mask without erasing painted strokes" aria-label="Hide mask" disabled>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                      <line x1="1" y1="1" x2="23" y2="23" />
+                    </svg>
+                    <span data-i18n="mask.hide">Hide</span>
+                  </button>
+                  <button id="btn-mask-clear" type="button" class="btn btn-ghost btn-danger-soft btn-mask-clear" data-i18n-title="mask.clearTitle" data-i18n-aria-label="mask.clearAria" title="Erase mask completely (cannot be undone)" aria-label="Erase mask completely" disabled>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+                      <path d="M22 21H7" />
+                      <path d="m5 11 9 9" />
+                    </svg>
+                    <span data-i18n="mask.clear">Clear</span>
+                  </button>
+                </div>
                 <div class="mask-size-control" data-i18n-title="mask.sizeTitle" title="Brush diameter">
                   <span class="field-label" data-i18n="mask.sizeLabel">Size</span>
                   <input id="input-mask-size" type="range" min="6" max="160" value="28" data-i18n-aria-label="mask.sizeAria" aria-label="Mask brush size" />
@@ -286,6 +283,7 @@
                 </div>
               </div>
               <div id="mask-locked-note" class="mask-locked-note" hidden data-i18n="mask.lockedExtendNote">Manual mask painting is disabled in Image Extend because the expansion region automatically becomes the mask.</div>
+              <div id="mask-hidden-note" class="mask-hidden-note" hidden data-i18n="mask.hiddenHint">Mask is temporarily hidden and bypassed — painted strokes are preserved.</div>
             </div>
           </div>
         </section>
@@ -293,21 +291,25 @@
         <!-- Compact Tabbed Toolbar -->
         <header id="studio-toolbar" class="toolbar glass-panel" data-i18n-aria-label="toolbar.aria" aria-label="Editing tools">
           <div id="tool-buttons" class="tool-tabs" role="tablist" data-i18n-aria-label="toolbar.tablistAria" aria-label="AI Tools">
-            <button class="tool-tab active" data-tool="upscale" type="button" role="tab" aria-selected="true" data-i18n-title="tool.upscale.title" title="Upscale (2x / 4x)">
+            <button class="tool-tab has-ai-badge active" data-tool="upscale" type="button" role="tab" aria-selected="true" data-i18n-title="tool.upscale.title" title="Upscale (2x / 4x)">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>
               <span data-i18n="tool.upscale.label">Upscale</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="enhance" type="button" role="tab" aria-selected="false" data-i18n-title="tool.enhance.title" title="Enhance">
+            <button class="tool-tab has-ai-badge" data-tool="enhance" type="button" role="tab" aria-selected="false" data-i18n-title="tool.enhance.title" title="Enhance">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M5 19l1-2.5L8.5 15.5 6 14.5 5 12l-1 2.5L1.5 15.5 4 16.5 5 19z"/></svg>
               <span data-i18n="tool.enhance.label">Enhance</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="remove_bg" type="button" role="tab" aria-selected="false" data-i18n-title="tool.remove_bg.title" title="Remove Background">
+            <button class="tool-tab has-ai-badge" data-tool="remove_bg" type="button" role="tab" aria-selected="false" data-i18n-title="tool.remove_bg.title" title="Remove Background">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h6v6H4z"/><path d="M14 14h6v6h-6z"/><path d="M14 4h6v6h-6z" stroke-dasharray="2 2"/><path d="M4 14h6v6H4z" stroke-dasharray="2 2"/></svg>
               <span data-i18n="tool.remove_bg.label">Remove BG</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="blur_bg" type="button" role="tab" aria-selected="false" data-i18n-title="tool.blur_bg.title" title="Blur Background">
+            <button class="tool-tab has-ai-badge" data-tool="blur_bg" type="button" role="tab" aria-selected="false" data-i18n-title="tool.blur_bg.title" title="Blur Background">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="9" r="3.5"/><path d="M6.5 20a5.5 5.5 0 0 1 11 0"/><path d="M3 5h2M19 5h2M3 13h1.5M19.5 13H21" opacity="0.6"/></svg>
               <span data-i18n="tool.blur_bg.label">Blur BG</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
             <button class="tool-tab" data-tool="crop" type="button" role="tab" aria-selected="false" data-i18n-title="tool.crop.title" title="Crop">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
@@ -325,25 +327,30 @@
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="2.5"/><circle cx="17.5" cy="12" r="2.5"/><circle cx="14" cy="17.5" r="2.5"/><circle cx="7.5" cy="15.5" r="2.5"/><circle cx="7.5" cy="8.5" r="2.5"/></svg>
               <span data-i18n="tool.presets.label">Presets</span>
             </button>
-            <button class="tool-tab" data-tool="magic_eraser" type="button" role="tab" aria-selected="false" data-i18n-title="tool.magic_eraser.title" title="Magic Eraser — remove masked objects">
+            <button class="tool-tab has-ai-badge" data-tool="magic_eraser" type="button" role="tab" aria-selected="false" data-i18n-title="tool.magic_eraser.title" title="Magic Eraser — remove masked objects">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="M18 3l1.5 1.5"/></svg>
               <span data-i18n="tool.magic_eraser.label">Magic Eraser</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="watermark_remover" type="button" role="tab" aria-selected="false" data-i18n-title="tool.watermark_remover.title" title="Watermark Remover — automatic or masked removal">
+            <button class="tool-tab has-ai-badge" data-tool="watermark_remover" type="button" role="tab" aria-selected="false" data-i18n-title="tool.watermark_remover.title" title="Watermark Remover — automatic or masked removal">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m4 20 16-16"/><path d="M9 12l2 2 4-4" opacity="0.75"/></svg>
               <span data-i18n="tool.watermark_remover.label">Watermark</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="generate_image" type="button" role="tab" aria-selected="false" data-i18n-title="tool.generate_image.title" title="Generate Image — create a new image from text prompt">
+            <button class="tool-tab has-ai-badge" data-tool="generate_image" type="button" role="tab" aria-selected="false" data-i18n-title="tool.generate_image.title" title="Generate Image — create a new image from text prompt">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
               <span data-i18n="tool.generate_image.label">Generate</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="ai_edit" type="button" role="tab" aria-selected="false" data-i18n-title="tool.ai_edit.title" title="AI Edit — prompt-guided editing inside drawn mask">
+            <button class="tool-tab has-ai-badge" data-tool="ai_edit" type="button" role="tab" aria-selected="false" data-i18n-title="tool.ai_edit.title" title="AI Edit — prompt-guided editing inside drawn mask">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/><path d="m15 5 3 3"/></svg>
               <span data-i18n="tool.ai_edit.label">AI Edit</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
-            <button class="tool-tab" data-tool="image_extend" type="button" role="tab" aria-selected="false" data-i18n-title="tool.image_extend.title" title="Image Extend — outpaint outward along one direction">
+            <button class="tool-tab has-ai-badge" data-tool="image_extend" type="button" role="tab" aria-selected="false" data-i18n-title="tool.image_extend.title" title="Image Extend — outpaint outward along one direction">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
               <span data-i18n="tool.image_extend.label">Image Extend</span>
+              <span class="tool-tab-ai-badge" aria-hidden="true">AI</span>
             </button>
           </div>
 
@@ -452,7 +459,10 @@
               <div class="progress-track">
                 <div id="progress-bar" class="progress-fill" style="width: 0%;"></div>
               </div>
-              <div id="progress-sub" class="progress-sub" data-i18n="progress.defaultSub">Preparing worker...</div>
+              <div class="progress-footer">
+                <div id="progress-sub" class="progress-sub" data-i18n="progress.defaultSub">Preparing worker...</div>
+                <button id="btn-progress-cancel" class="btn btn-ghost btn-danger-soft btn-progress-cancel" type="button" data-i18n="progress.cancel" data-i18n-title="progress.cancelTitle" data-i18n-aria-label="progress.cancelAria" title="Cancel active job and clean up temporary files" aria-label="Cancel processing">Cancel</button>
+              </div>
             </div>
           </div>
         </div>

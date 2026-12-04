@@ -42,11 +42,17 @@
 - **Рішення**: Увести декларативну конфігурацію вторинних табів (наприклад `SECONDARY_TAB_CONFIG = { file_type: { toggleMode: false }, loupe: { toggleMode: true }, mask: { toggleMode: true } }`), щоб майбутні інструменти цього рівня легко наслідували ту саму поведінку.
 - При кліку на таб `targetTab` у `controller.setSecondaryTab(targetTab)`:
   - Перемикається `activeSecondaryTab = targetTab`.
-  - Якщо `targetTab === 'loupe'`: автоматично вмикати `loupeEnabled = true` (якщо `canUseLoupe`), і вимикати режим малювання `mask` для активного файлу (`setMaskEnabled(false)` без очищення `alphaBuffer`/`maskPngBytes`).
-  - Якщо `targetTab === 'mask'`: автоматично вимикати `loupeEnabled = false` і вмикати режим малювання `mask` (`setMaskEnabled(true)`, якщо дозволено контекстом, наприклад не `image_extend` та не multi-selection).
-  - Якщо `targetTab === 'file_type'`: автоматично вимикати `loupeEnabled = false` і вимикати режим малювання/оверлей `mask` (`setMaskEnabled(false)`).
+  - Якщо `targetTab === 'loupe'`: автоматично вмикати `loupeEnabled = true` (якщо `canUseLoupe`), і вимикати режим малювання `mask` на полотні (без очищення `alphaBuffer`/`maskPngBytes` і без зміни `maskHidden`).
+  - Якщо `targetTab === 'mask'`: автоматично вимикати `loupeEnabled = false` і вмикати інтерактивний режим вкладки `mask` (якщо дозволено контекстом, наприклад не `image_extend` та не multi-selection).
+  - Якщо `targetTab === 'file_type'`: автоматично вимикати `loupeEnabled = false` і вимикати режим малювання/оверлей `mask` на полотні.
 - Прибрати `#btn-loupe-toggle` та `#btn-mask-toggle` із `index.html`, `#loupe-controls` та `#mask-controls`.
-- **Маска при виході на `File Type` / `Loupe`**: `setMaskEnabled(false)` ховає `#mask-canvas` та `#mask-cursor-preview`, блокує малювання на полотні, але зберігає `alphaBuffer` та `maskPngBytes` у `maskStatesByFile`. У `getMaskPayloadForFile(filename)` та перевірках `isMaskReady` (для `Magic Eraser`, `AI Edit`, `Watermark Remover`) передавати/враховувати будь-яку непорожню намальовану маску (`hasContent === true`), незалежно від того, чи зараз відкритий таб `Mask` (якщо активний інструмент не `image_extend`). Кнопка `Clear` (`#btn-mask-clear`) безповоротно очищає `alphaBuffer` та `maskPngBytes`.
+- **Розділення видимості вкладки та тимчасового вимкнення `Hide` (`maskHidden`)**:
+  - У `#mask-controls` об'єднати кнопку `#btn-mask-hide` (`Hide`, `aria-pressed`) та кнопку `#btn-mask-clear` (`Clear`) у спільну `.btn-group`.
+  - **Видимість оверлею й малювання на полотні**: активні лише коли `activeSecondaryTab === 'mask' && isManualMaskAllowed() && !isMaskHidden(filename)`. Поки `Hide` увімкнений (`hidden: true`), `#mask-canvas` та `#mask-cursor-preview` сховані й малювання заблоковане, щоб користувач не малював наосліп.
+  - **Передача маски та індикація `"Mask applied"`**: `hasActiveApplicableMask(filename, tool)` повертає `true`, коли файл має непорожній буфер маски (`hasContent === true`), `!isMaskHidden(filename)`, `isMaskAwareTool(tool)` (`magic_eraser`, `watermark_remover`, `ai_edit`) та `isManualMaskAllowed()`. У цьому стані:
+    - `getMaskPayloadForFile` кодує та передає повну маску навіть якщо зараз відкрито вкладку `File Type` або `Loupe` (і оверлей на полотні сховано).
+    - На панелі інструменту `#tool-options` завжди відображається виразний червоний лейбл `"Mask applied"` (`.tool-mask-badge.is-active` / `.tool-mask-applied-badge`), щоб користувач бачив, що обробка вестиметься з маскою.
+    - Якщо користувач вмикає `Hide`, `hidden = true` тимчасово вимикає і видимість, і передачу маски без стирання `alphaBuffer`/`maskPngBytes`: червоний лейбл `"Mask applied"` зникає, `Watermark Remover` переходить на `Auto detection`, а `Magic Eraser` та `AI Edit` блокують `Apply` / `Process All` із підказкою показати (вимкнути `Hide`) або намалювати маску. Повторний клік `Hide` повертає маску без повторного малювання; `Clear` стирає `alphaBuffer` та `maskPngBytes` і скидає `hidden = false`.
 
 ### 4. Видалення `#btn-process` / `#btn-undo` та стандартизація `[Reset] [Apply]`
 - **Left Control Strip (`index.html`)**: Видалити `#btn-process` та `#btn-undo`; першою кнопкою у `.control-strip-left` залишається `#btn-process-all` у тому ж `.btn-group` або поряд з `.btn-group` (`#btn-restore-all`, `#btn-download-all`) та `#btn-open-folder`.
