@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gc
 import io
 import json
 import math
@@ -104,6 +105,8 @@ ALL_STUDIO_TOOLS: Tuple[str, ...] = (
     "watermark_remover",
     "color_correction",
     "presets",
+    "ai_edit",
+    "image_extend",
 )
 
 FORMAT_MIME_TYPES: Dict[str, str] = {
@@ -142,6 +145,42 @@ INPAINT_MODEL_SPECS: Dict[str, Dict[str, str]] = {
         "url": "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt",
     },
 }
+
+GENERATE_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "sd_turbo": {
+        "repo_id": "stabilityai/sd-turbo",
+        "pipeline_type": "auto_t2i",
+        "num_inference_steps": 4,
+        "guidance_scale": 0.0,
+    },
+    "sd_15": {
+        "repo_id": "sd-legacy/stable-diffusion-v1-5",
+        "pipeline_type": "sd15_t2i",
+        "num_inference_steps": 24,
+        "guidance_scale": 7.5,
+    },
+}
+
+INPAINT_GEN_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "sd_15_inpaint": {
+        "repo_id": "sd-legacy/stable-diffusion-inpainting",
+        "pipeline_type": "sd15_inpaint",
+        "num_inference_steps": 25,
+        "guidance_scale": 7.5,
+    },
+    "dreamshaper_8_inpaint": {
+        "repo_id": "Lykon/dreamshaper-8-inpainting",
+        "pipeline_type": "sd15_inpaint",
+        "num_inference_steps": 25,
+        "guidance_scale": 7.5,
+    },
+}
+
+EXTEND_DIRECTIONS: Tuple[str, ...] = ("left", "right", "up", "down")
+GEN_MIN_DIM = 64
+GEN_MAX_DIM = 4096
+EXTEND_MIN_PX = 16
+EXTEND_MAX_PX = 2048
 
 HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
 VERSION_ID_RE = re.compile(r"^v(\d+)$", re.IGNORECASE)
@@ -210,6 +249,14 @@ WORKER_MESSAGES: Dict[str, Dict[str, str]] = {
         "restore_missing_target": "Specify 'filename' or set 'restore_all=true'.",
         "unsupported_opcode": "Unsupported opcode '{opcode}'",
         "original_label": "Original",
+        "prompt_required": "Prompt must not be empty.",
+        "unknown_generative_model": "Unknown AI model '{model_id}'. Allowed: {allowed}",
+        "invalid_gen_dimension": "Dimension '{name}' must be an integer between {lo} and {hi}.",
+        "ai_edit_requires_mask": "AI Edit requires an active non-empty mask.",
+        "invalid_extend_direction": "extend_direction must be one of {allowed}, got '{direction}'.",
+        "invalid_extend_px": "extend_px must be an integer between {lo} and {hi}.",
+        "undo_blocked_derived_versions": "Cannot undo generated original '{filename}' while derived versions exist. Undo or delete those versions first.",
+        "diffusers_unavailable": "Local diffusers runtime is unavailable ({exc}).",
     },
     "uk": {
         "invalid_hex_color": "Некоректний hex-колір '{raw}'. Очікується '#RRGGBB'.",
@@ -267,6 +314,14 @@ WORKER_MESSAGES: Dict[str, Dict[str, str]] = {
         "restore_missing_target": "Вкажіть 'filename' або встановіть 'restore_all=true'.",
         "unsupported_opcode": "Непідтримувана операція '{opcode}'",
         "original_label": "Оригінал",
+        "prompt_required": "Промпт не може бути порожнім.",
+        "unknown_generative_model": "Невідома ШІ-модель '{model_id}'. Дозволені: {allowed}",
+        "invalid_gen_dimension": "Розмір '{name}' має бути цілим числом від {lo} до {hi}.",
+        "ai_edit_requires_mask": "AI Edit потребує активної непорожньої маски.",
+        "invalid_extend_direction": "extend_direction має бути одним із {allowed}, отримано '{direction}'.",
+        "invalid_extend_px": "extend_px має бути цілим числом від {lo} до {hi}.",
+        "undo_blocked_derived_versions": "Неможливо скасувати згенерований оригінал '{filename}', поки існують похідні версії. Спершу скасуйте або видаліть їх.",
+        "diffusers_unavailable": "Локальне середовище diffusers недоступне ({exc}).",
     },
 }
 
@@ -333,6 +388,7 @@ class UndoItem:
     created_version_id: str
     created_path: Path
     previous_active_version_id: str
+    is_new_original: bool = False
 
 
 @dataclass(frozen=True)
@@ -473,7 +529,9 @@ def configure_model_cache(
     lama_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["JETPACK_MODEL_CACHE_DIR"] = str(cache_root)
-    _resolve_contained_cache_dir("HF_HOME", cache_root / "huggingface", allowed_roots)
+    hf_dir = _resolve_contained_cache_dir("HF_HOME", cache_root / "huggingface", allowed_roots)
+    _resolve_contained_cache_dir("HF_HUB_CACHE", hf_dir / "hub", allowed_roots)
+    _resolve_contained_cache_dir("DIFFUSERS_CACHE", hf_dir / "diffusers", allowed_roots)
     _resolve_contained_cache_dir("TORCH_HOME", cache_root / "torch", allowed_roots)
     u2net_target = _resolve_contained_cache_dir("U2NET_HOME", cache_root / "u2net", allowed_roots)
     _resolve_contained_cache_dir("REMBG_HOME", u2net_target, allowed_roots)
@@ -650,6 +708,12 @@ class StudioPipeline:
         folder_opener: Optional[Callable[[Path], None]] = None,
         tool_format_overrides: Optional[Dict[str, Iterable[str]]] = None,
         language: Optional[str] = None,
+        generate_runner: Optional[
+            Callable[[str, str, int, int, Callable[[str, float], None]], Image.Image]
+        ] = None,
+        generative_inpaint_runner: Optional[
+            Callable[[Image.Image, Image.Image, str, str, Callable[[str, float], None]], Image.Image]
+        ] = None,
     ) -> None:
         self.language = normalize_worker_language(language or os.environ.get("JETPACK_LANG"))
         self.working_dir = resolve_working_dir(working_dir)
@@ -674,11 +738,14 @@ class StudioPipeline:
         )
         self._spandrel_models: Dict[str, Any] = {}
         self._inpaint_models: Dict[str, Any] = {}
+        self._diffusers_pipelines: Dict[str, Any] = {}
         self._rembg_session: Any = None
         self._rembg_providers: List[str] = []
         self._spandrel_runner = spandrel_runner
         self._rembg_runner = rembg_runner
         self._inpaint_runner = inpaint_runner
+        self._generate_runner = generate_runner
+        self._generative_inpaint_runner = generative_inpaint_runner
         self._folder_opener = folder_opener
         self._tool_format_overrides: Dict[str, Tuple[str, ...]] = {}
         if tool_format_overrides:
@@ -713,6 +780,8 @@ class StudioPipeline:
 
     def close(self) -> None:
         self._cpu_pool.shutdown(wait=False, cancel_futures=False)
+        with self._model_lock:
+            self._diffusers_pipelines.clear()
         for key, val in self._prev_temp_env.items():
             if val is None:
                 os.environ.pop(key, None)
@@ -1278,13 +1347,24 @@ class StudioPipeline:
 
     def undo_last_action(self) -> Dict[str, Any]:
         """Reverts the latest processing action, deleting created file(s) from disk."""
-        with self._undo_lock:
-            if not self._undo_stack:
-                raise PipelineError(self._msg("nothing_to_undo"))
-            action = self._undo_stack.pop()
-
         removed: List[Dict[str, str]] = []
         with self._version_lock:
+            with self._undo_lock:
+                if not self._undo_stack:
+                    raise PipelineError(self._msg("nothing_to_undo"))
+                top_action = self._undo_stack[-1]
+                for item in top_action.items:
+                    if item.is_new_original:
+                        try:
+                            orig_path = self.validate_filename(item.filename, allow_missing=True)
+                        except PipelineError:
+                            continue
+                        if orig_path.exists() and self._list_output_versions(orig_path.stem):
+                            raise PipelineError(
+                                self._msg("undo_blocked_derived_versions", filename=item.filename)
+                            )
+                action = self._undo_stack.pop()
+
             for item in action.items:
                 if item.created_path.exists():
                     item.created_path.unlink(missing_ok=True)
@@ -1294,6 +1374,12 @@ class StudioPipeline:
                         "version_id": item.created_version_id,
                     }
                 )
+                if item.is_new_original:
+                    try:
+                        self._cleanup_empty_version_dir(Path(item.filename).stem)
+                    except PipelineError:
+                        pass
+                    continue
                 try:
                     orig_path = self.validate_filename(item.filename, allow_missing=False)
                 except PipelineError:
@@ -1460,6 +1546,26 @@ class StudioPipeline:
             raise PipelineError(self._msg("avif_unavailable"))
         return ext
 
+    def _resolve_generate_extension(self, requested_format: str) -> str:
+        fmt = (requested_format or "auto").strip().lower()
+        if fmt in ("", "auto"):
+            return "png"
+        if fmt not in OUTPUT_FORMAT_EXTENSIONS:
+            allowed = ", ".join(["auto", *CANONICAL_FORMAT_ORDER])
+            raise PipelineError(
+                self._msg(
+                    "unsupported_output_format",
+                    requested_format=requested_format,
+                    allowed=allowed,
+                )
+            )
+        ext = OUTPUT_FORMAT_EXTENSIONS[fmt]
+        if ext in ("heic", "heif") and not _HEIF_AVAILABLE:
+            raise PipelineError(self._msg("heic_unavailable"))
+        if ext == "avif" and not _AVIF_AVAILABLE:
+            raise PipelineError(self._msg("avif_unavailable"))
+        return ext
+
     @staticmethod
     def _composite_onto_white_rgb(image: Image.Image) -> Image.Image:
         if image.mode in ("RGBA", "LA", "PA") or (
@@ -1473,24 +1579,12 @@ class StudioPipeline:
             return image.convert("RGB")
         return image
 
-    def _save_output_image(
+    def _prepare_image_for_save(
         self,
-        orig_path: Path,
-        source_path: Path,
         image: Image.Image,
-        output_format: str,
-        *,
-        force_alpha_if_auto: bool = False,
-    ) -> Tuple[Path, str]:
-        ext = self._resolve_output_extension(
-            orig_path,
-            source_path,
-            output_format,
-            image,
-            force_alpha_if_auto=force_alpha_if_auto,
-        )
+        ext: str,
+    ) -> Tuple[Image.Image, str, Dict[str, Any]]:
         pil_format = _pil_save_format(ext)
-
         img_to_save = image
         save_kwargs: Dict[str, Any] = {}
         if pil_format == "JPEG":
@@ -1542,6 +1636,25 @@ class StudioPipeline:
             elif img_to_save.mode == "RGBA" and not _has_meaningful_alpha(img_to_save):
                 img_to_save = img_to_save.convert("RGB")
             save_kwargs = {"quality": 90}
+        return img_to_save, pil_format, save_kwargs
+
+    def _save_output_image(
+        self,
+        orig_path: Path,
+        source_path: Path,
+        image: Image.Image,
+        output_format: str,
+        *,
+        force_alpha_if_auto: bool = False,
+    ) -> Tuple[Path, str]:
+        ext = self._resolve_output_extension(
+            orig_path,
+            source_path,
+            output_format,
+            image,
+            force_alpha_if_auto=force_alpha_if_auto,
+        )
+        img_to_save, pil_format, save_kwargs = self._prepare_image_for_save(image, ext)
 
         with self._version_lock:
             vdir = self._version_dir(orig_path.stem)
@@ -2170,7 +2283,586 @@ class StudioPipeline:
 
         return Image.fromarray((filtered.astype(np.uint8) * 255), mode="L")
 
+    # --- Local Diffusers Generative Engine & Generative Tools ---
+
+    @staticmethod
+    def _align_diffusers_size(
+        width: int,
+        height: int,
+        *,
+        max_side: int = 1024,
+        min_side: int = 64,
+    ) -> Tuple[int, int]:
+        scale = min(1.0, max_side / max(1, width, height))
+        sw = width * scale
+        sh = height * scale
+        aw = max(min_side, min(max_side, int(round(sw / 8.0)) * 8))
+        ah = max(min_side, min(max_side, int(round(sh / 8.0)) * 8))
+        return aw, ah
+
+    @staticmethod
+    def _is_invalid_diffusers_frame(image: Image.Image) -> bool:
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+        if np.isnan(arr).any() or np.isinf(arr).any():
+            return True
+        return float(arr.max()) <= 0.0 and float(arr.min()) >= 0.0
+
+    def _get_diffusers_pipeline(
+        self,
+        task_kind: str,
+        model_id: str,
+        emit_progress: Callable[[str, float], None],
+        *,
+        force_cpu: bool = False,
+    ) -> Tuple[Any, Dict[str, Any], str]:
+        specs = GENERATE_MODEL_SPECS if task_kind == "generate" else INPAINT_GEN_MODEL_SPECS
+        if model_id not in specs:
+            raise PipelineError(
+                self._msg(
+                    "unknown_generative_model",
+                    model_id=model_id,
+                    allowed=", ".join(specs.keys()),
+                )
+            )
+        spec = specs[model_id]
+        device = "cpu" if force_cpu else get_torch_device()
+        cache_key = f"{task_kind}:{model_id}:{device}"
+
+        with self._model_lock:
+            cached = self._diffusers_pipelines.get(cache_key)
+            if cached is not None:
+                return cached, spec, device
+
+            if self._diffusers_pipelines:
+                self._diffusers_pipelines.clear()
+                gc.collect()
+                try:
+                    import torch  # type: ignore
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    mps_mod = getattr(torch, "mps", None)
+                    if mps_mod is not None and hasattr(mps_mod, "empty_cache"):
+                        mps_mod.empty_cache()
+                except Exception:
+                    pass
+
+            emit_progress("downloading_model", 10.0)
+            try:
+                import torch  # type: ignore
+                from diffusers import (  # type: ignore
+                    AutoPipelineForText2Image,
+                    DPMSolverMultistepScheduler,
+                    StableDiffusionInpaintPipeline,
+                    StableDiffusionPipeline,
+                )
+            except Exception as exc:
+                raise PipelineError(self._msg("diffusers_unavailable", exc=exc)) from exc
+
+            ptype = spec["pipeline_type"]
+            if ptype == "auto_t2i":
+                pipe_cls = AutoPipelineForText2Image
+            elif ptype == "sd15_t2i":
+                pipe_cls = StableDiffusionPipeline
+            else:
+                pipe_cls = StableDiffusionInpaintPipeline
+
+            cache_dir = str(self.model_cache_dir / "huggingface" / "hub")
+            torch_dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
+
+            def _load_for(target_device: str, target_dtype: Any) -> Any:
+                try:
+                    loaded = pipe_cls.from_pretrained(
+                        spec["repo_id"],
+                        torch_dtype=target_dtype,
+                        safety_checker=None,
+                        requires_safety_checker=False,
+                        cache_dir=cache_dir,
+                    )
+                except TypeError:
+                    loaded = pipe_cls.from_pretrained(
+                        spec["repo_id"],
+                        torch_dtype=target_dtype,
+                        cache_dir=cache_dir,
+                    )
+                emit_progress("loading_model", 32.0)
+                if ptype == "sd15_t2i" and hasattr(loaded, "scheduler"):
+                    try:
+                        loaded.scheduler = DPMSolverMultistepScheduler.from_config(
+                            loaded.scheduler.config
+                        )
+                    except Exception:
+                        pass
+                loaded = loaded.to(target_device)
+                if hasattr(loaded, "enable_attention_slicing"):
+                    try:
+                        loaded.enable_attention_slicing()
+                    except Exception:
+                        pass
+                return loaded
+
+            try:
+                pipe = _load_for(device, torch_dtype)
+                self._diffusers_pipelines[cache_key] = pipe
+                return pipe, spec, device
+            except Exception as exc:
+                if device != "cpu":
+                    print(
+                        f"[PhotoStudio] Diffusers load on {device} failed ({exc}); falling back to cpu.",
+                        flush=True,
+                    )
+                    cpu_key = f"{task_kind}:{model_id}:cpu"
+                    pipe = _load_for("cpu", torch.float32)
+                    self._diffusers_pipelines[cpu_key] = pipe
+                    return pipe, spec, "cpu"
+                raise
+
+    def _run_diffusers_t2i(
+        self,
+        prompt: str,
+        model_id: str,
+        width: int,
+        height: int,
+        emit_progress: Callable[[str, float], None],
+        *,
+        force_cpu: bool = False,
+    ) -> Image.Image:
+        pipe, spec, device = self._get_diffusers_pipeline(
+            "generate", model_id, emit_progress, force_cpu=force_cpu
+        )
+        steps = int(spec["num_inference_steps"])
+        guidance = float(spec["guidance_scale"])
+        emit_progress("generating", 45.0)
+
+        def _step_cb(_pipe: Any, step_idx: int, _ts: Any, callback_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+            pct = 45.0 + 45.0 * min(1.0, float(step_idx + 1) / max(1, steps))
+            emit_progress("generating", pct)
+            return callback_kwargs
+
+        try:
+            kwargs: Dict[str, Any] = {
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "num_inference_steps": steps,
+                "guidance_scale": guidance,
+            }
+            try:
+                out = pipe(**kwargs, callback_on_step_end=_step_cb)
+            except TypeError:
+                out = pipe(**kwargs)
+            result = out.images[0].convert("RGB")
+            if self._is_invalid_diffusers_frame(result):
+                raise RuntimeError("Generated frame was invalid (NaN or blank).")
+            return result
+        except Exception as exc:
+            if device != "cpu" and not force_cpu:
+                print(
+                    f"[PhotoStudio] Diffusers T2I on {device} failed ({exc}); retrying on cpu.",
+                    flush=True,
+                )
+                return self._run_diffusers_t2i(
+                    prompt, model_id, width, height, emit_progress, force_cpu=True
+                )
+            raise
+
+    def _run_diffusers_inpaint(
+        self,
+        image_rgb: Image.Image,
+        mask_l: Image.Image,
+        prompt: str,
+        model_id: str,
+        emit_progress: Callable[[str, float], None],
+        *,
+        force_cpu: bool = False,
+    ) -> Image.Image:
+        pipe, spec, device = self._get_diffusers_pipeline(
+            "inpaint", model_id, emit_progress, force_cpu=force_cpu
+        )
+        steps = int(spec["num_inference_steps"])
+        guidance = float(spec["guidance_scale"])
+        emit_progress("generating", 45.0)
+
+        def _step_cb(_pipe: Any, step_idx: int, _ts: Any, callback_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+            pct = 45.0 + 42.0 * min(1.0, float(step_idx + 1) / max(1, steps))
+            emit_progress("generating", pct)
+            return callback_kwargs
+
+        try:
+            kwargs: Dict[str, Any] = {
+                "prompt": prompt,
+                "image": image_rgb,
+                "mask_image": mask_l,
+                "width": image_rgb.width,
+                "height": image_rgb.height,
+                "num_inference_steps": steps,
+                "guidance_scale": guidance,
+            }
+            try:
+                out = pipe(**kwargs, callback_on_step_end=_step_cb)
+            except TypeError:
+                out = pipe(**kwargs)
+            result = out.images[0].convert("RGB")
+            if self._is_invalid_diffusers_frame(result):
+                raise RuntimeError("Inpainted frame was invalid (NaN or blank).")
+            return result
+        except Exception as exc:
+            if device != "cpu" and not force_cpu:
+                print(
+                    f"[PhotoStudio] Diffusers inpaint on {device} failed ({exc}); retrying on cpu.",
+                    flush=True,
+                )
+                return self._run_diffusers_inpaint(
+                    image_rgb, mask_l, prompt, model_id, emit_progress, force_cpu=True
+                )
+            raise
+
+    @staticmethod
+    def _parse_int_bounded(
+        name: str,
+        raw: Any,
+        lo: int,
+        hi: int,
+        err_key: str,
+        lang: str,
+    ) -> int:
+        if isinstance(raw, bool):
+            raise PipelineError(localize_message(lang, err_key, name=name, lo=lo, hi=hi))
+        try:
+            fval = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise PipelineError(localize_message(lang, err_key, name=name, lo=lo, hi=hi)) from exc
+        if not math.isfinite(fval) or fval != int(fval):
+            raise PipelineError(localize_message(lang, err_key, name=name, lo=lo, hi=hi))
+        ival = int(fval)
+        if ival < lo or ival > hi:
+            raise PipelineError(localize_message(lang, err_key, name=name, lo=lo, hi=hi))
+        return ival
+
+    def generate_image(
+        self,
+        prompt: str,
+        *,
+        model_id: str = "sd_turbo",
+        width: int = 512,
+        height: int = 512,
+        output_format: str = "auto",
+        on_progress: Optional[Callable[[str, float], None]] = None,
+    ) -> StudioFileRecord:
+        """Generates a new root-level original image from a text prompt using a local AI model."""
+        emit = on_progress or (lambda _stage, _pct: None)
+        clean_prompt = str(prompt or "").strip()
+        if not clean_prompt:
+            raise PipelineError(self._msg("prompt_required"))
+
+        clean_model = str(model_id or "sd_turbo").strip()
+        if clean_model not in GENERATE_MODEL_SPECS:
+            raise PipelineError(
+                self._msg(
+                    "unknown_generative_model",
+                    model_id=clean_model,
+                    allowed=", ".join(GENERATE_MODEL_SPECS.keys()),
+                )
+            )
+
+        target_w = self._parse_int_bounded(
+            "width", width, GEN_MIN_DIM, GEN_MAX_DIM, "invalid_gen_dimension", self.language
+        )
+        target_h = self._parse_int_bounded(
+            "height", height, GEN_MIN_DIM, GEN_MAX_DIM, "invalid_gen_dimension", self.language
+        )
+        ext = self._resolve_generate_extension(output_format)
+
+        emit("preparing", 5.0)
+        infer_w, infer_h = self._align_diffusers_size(target_w, target_h, max_side=1024, min_side=64)
+
+        with self._gpu_semaphore:
+            if self._generate_runner is not None:
+                raw_out = self._generate_runner(clean_prompt, clean_model, target_w, target_h, emit)
+                if not isinstance(raw_out, Image.Image):
+                    raw_out = Image.open(io.BytesIO(raw_out))
+                generated = raw_out.convert("RGB")
+            else:
+                generated = self._run_diffusers_t2i(
+                    clean_prompt, clean_model, infer_w, infer_h, emit
+                )
+
+        if generated.size != (target_w, target_h):
+            generated = generated.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+        emit("saving", 95.0)
+        slug = re.sub(r"[^a-z0-9]+", "-", clean_prompt.lower()).strip("-")[:24] or "image"
+        filename = f"gen-{slug}-{uuid.uuid4().hex[:6]}.{ext}"
+        target = self.validate_filename(filename, allow_missing=True)
+
+        img_to_save, pil_format, save_kwargs = self._prepare_image_for_save(generated, ext)
+        with self._version_lock:
+            tmp_path = self.working_dir / f".tmp_gen_{uuid.uuid4().hex}.{ext}"
+            try:
+                img_to_save.save(tmp_path, format=pil_format, **save_kwargs)
+                os.replace(tmp_path, target)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+
+        with self._undo_lock:
+            self._undo_stack.append(
+                UndoAction(
+                    tool="generate_image",
+                    items=(
+                        UndoItem(
+                            filename=target.name,
+                            created_version_id="original",
+                            created_path=target,
+                            previous_active_version_id="original",
+                            is_new_original=True,
+                        ),
+                    ),
+                )
+            )
+
+        record = self._build_file_record(target)
+        emit("complete", 100.0)
+        return record
+
     # --- Tool Implementations ---
+
+    def _tool_ai_edit(
+        self,
+        image: Image.Image,
+        mask_bytes: Optional[bytes | bytearray | memoryview],
+        params: Dict[str, Any],
+        emit_progress: Callable[[str, float], None],
+    ) -> Image.Image:
+        import numpy as np  # type: ignore
+
+        clean_prompt = str(params.get("prompt") or "").strip()
+        if not clean_prompt:
+            raise PipelineError(self._msg("prompt_required"))
+
+        clean_model = str(params.get("model_id") or "sd_15_inpaint").strip()
+        if clean_model not in INPAINT_GEN_MODEL_SPECS:
+            raise PipelineError(
+                self._msg(
+                    "unknown_generative_model",
+                    model_id=clean_model,
+                    allowed=", ".join(INPAINT_GEN_MODEL_SPECS.keys()),
+                )
+            )
+
+        if not mask_bytes:
+            raise PipelineError(self._msg("ai_edit_requires_mask"))
+        strict_mask = self._decode_mask_bytes(mask_bytes, image.size, lang=self.language)
+        if strict_mask.getextrema()[1] == 0:
+            raise PipelineError(self._msg("ai_edit_requires_mask"))
+
+        has_alpha = image.mode in ("RGBA", "LA", "PA")
+        orig_alpha = image.getchannel("A") if has_alpha else None
+        orig_rgb = image.convert("RGB")
+
+        with self._gpu_semaphore:
+            if self._generative_inpaint_runner is not None:
+                runner_res = self._generative_inpaint_runner(
+                    image, strict_mask, clean_prompt, clean_model, emit_progress
+                )
+                if not isinstance(runner_res, Image.Image):
+                    runner_res = Image.open(io.BytesIO(runner_res))
+                pred_rgb = runner_res.convert("RGB")
+                if pred_rgb.size != orig_rgb.size:
+                    pred_rgb = pred_rgb.resize(orig_rgb.size, Image.Resampling.LANCZOS)
+                emit_progress("compositing", 90.0)
+                composited_rgb = Image.composite(pred_rgb, orig_rgb, strict_mask)
+            else:
+                mask_arr = np.asarray(strict_mask, dtype=np.uint8)
+                w, h = orig_rgb.size
+                ys, xs = np.where(mask_arr > 0)
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                bw, bh = x1 - x0, y1 - y0
+                pad = max(64, int(round(max(bw, bh) * 0.6)))
+                roi_x0 = max(0, x0 - pad)
+                roi_y0 = max(0, y0 - pad)
+                roi_x1 = min(w, x1 + pad)
+                roi_y1 = min(h, y1 + pad)
+                if (roi_x1 - roi_x0) * (roi_y1 - roi_y0) >= 0.72 * w * h:
+                    roi_x0, roi_y0, roi_x1, roi_y1 = 0, 0, w, h
+
+                roi_rgb = orig_rgb.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+                roi_mask = strict_mask.crop((roi_x0, roi_y0, roi_x1, roi_y1))
+                rw, rh = roi_rgb.size
+                infer_w, infer_h = self._align_diffusers_size(rw, rh, max_side=1024, min_side=64)
+                infer_rgb = (
+                    roi_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
+                    if (infer_w, infer_h) != (rw, rh)
+                    else roi_rgb
+                )
+                infer_mask = (
+                    roi_mask.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
+                    if (infer_w, infer_h) != (rw, rh)
+                    else roi_mask
+                )
+                pred_roi = self._run_diffusers_inpaint(
+                    infer_rgb, infer_mask, clean_prompt, clean_model, emit_progress
+                )
+                if pred_roi.size != (rw, rh):
+                    pred_roi = pred_roi.resize((rw, rh), Image.Resampling.LANCZOS)
+                emit_progress("compositing", 90.0)
+                full_pred_rgb = orig_rgb.copy()
+                full_pred_rgb.paste(pred_roi, (roi_x0, roi_y0))
+                composited_rgb = Image.composite(full_pred_rgb, orig_rgb, strict_mask)
+
+        if orig_alpha is not None:
+            out_rgba = composited_rgb.convert("RGBA")
+            out_rgba.putalpha(orig_alpha)
+            return out_rgba
+        return composited_rgb
+
+    def _tool_image_extend(
+        self,
+        image: Image.Image,
+        params: Dict[str, Any],
+        emit_progress: Callable[[str, float], None],
+    ) -> Image.Image:
+        import numpy as np  # type: ignore
+        from scipy.ndimage import distance_transform_edt, gaussian_filter  # type: ignore
+
+        direction = str(params.get("extend_direction") or "").strip().lower()
+        if direction not in EXTEND_DIRECTIONS:
+            raise PipelineError(
+                self._msg(
+                    "invalid_extend_direction",
+                    allowed=", ".join(EXTEND_DIRECTIONS),
+                    direction=direction,
+                )
+            )
+
+        extend_px = self._parse_int_bounded(
+            "extend_px",
+            params.get("extend_px", 256),
+            EXTEND_MIN_PX,
+            EXTEND_MAX_PX,
+            "invalid_extend_px",
+            self.language,
+        )
+
+        clean_model = str(params.get("model_id") or "sd_15_inpaint").strip()
+        if clean_model not in INPAINT_GEN_MODEL_SPECS:
+            raise PipelineError(
+                self._msg(
+                    "unknown_generative_model",
+                    model_id=clean_model,
+                    allowed=", ".join(INPAINT_GEN_MODEL_SPECS.keys()),
+                )
+            )
+
+        user_prompt = str(params.get("prompt") or "").strip()
+        w, h = image.size
+        has_alpha = _has_meaningful_alpha(image)
+        orig_alpha = image.getchannel("A") if has_alpha else None
+        orig_rgb = image.convert("RGB")
+
+        if direction == "left":
+            new_w, new_h = w + extend_px, h
+            ox, oy = extend_px, 0
+        elif direction == "right":
+            new_w, new_h = w + extend_px, h
+            ox, oy = 0, 0
+        elif direction == "up":
+            new_w, new_h = w, h + extend_px
+            ox, oy = 0, extend_px
+        else:
+            new_w, new_h = w, h + extend_px
+            ox, oy = 0, 0
+
+        emit_progress("preparing", 10.0)
+
+        # Build strict mask (255 strictly in extension strip, 0 inside original bounds)
+        strict_arr = np.full((new_h, new_w), 255, dtype=np.uint8)
+        strict_arr[oy : oy + h, ox : ox + w] = 0
+        strict_mask = Image.fromarray(strict_arr, mode="L")
+
+        # Initialize expanded canvas with smooth boundary extrapolation so diffusion has seamless edge priors
+        base_canvas = np.zeros((new_h, new_w, 3), dtype=np.float32)
+        orig_arr = np.asarray(orig_rgb, dtype=np.float32)
+        base_canvas[oy : oy + h, ox : ox + w] = orig_arr
+        ext_bin = strict_arr > 0
+        if ext_bin.any():
+            _, nearest_idx = distance_transform_edt(ext_bin, return_indices=True)
+            base_canvas[ext_bin] = base_canvas[nearest_idx[0][ext_bin], nearest_idx[1][ext_bin]]
+            for sigma in (12.0, 5.0):
+                blurred = np.stack(
+                    [gaussian_filter(base_canvas[:, :, c], sigma=sigma, mode="nearest") for c in range(3)],
+                    axis=2,
+                )
+                base_canvas[ext_bin] = blurred[ext_bin]
+
+        expanded_rgb = Image.fromarray(np.clip(np.round(base_canvas), 0, 255).astype(np.uint8), mode="RGB")
+        expanded_rgb.paste(orig_rgb, (ox, oy))
+
+        # Slight 4px overlap mask inside original seam improves transition without overwriting original after composite
+        seam = min(4, w // 4, h // 4)
+        infer_arr = strict_arr.copy()
+        if direction == "left" and seam > 0:
+            infer_arr[:, ox : ox + seam] = 255
+        elif direction == "right" and seam > 0:
+            infer_arr[:, max(0, ox + w - seam) : ox + w] = 255
+        elif direction == "up" and seam > 0:
+            infer_arr[oy : oy + seam, :] = 255
+        elif direction == "down" and seam > 0:
+            infer_arr[max(0, oy + h - seam) : oy + h, :] = 255
+        infer_mask_full = Image.fromarray(infer_arr, mode="L")
+
+        with self._gpu_semaphore:
+            if self._generative_inpaint_runner is not None:
+                runner_input = expanded_rgb
+                if orig_alpha is not None:
+                    runner_rgba = expanded_rgb.convert("RGBA")
+                    tmp_alpha = Image.new("L", (new_w, new_h), 255)
+                    tmp_alpha.paste(orig_alpha, (ox, oy))
+                    runner_rgba.putalpha(tmp_alpha)
+                    runner_input = runner_rgba
+                runner_res = self._generative_inpaint_runner(
+                    runner_input, strict_mask, user_prompt, clean_model, emit_progress
+                )
+                if not isinstance(runner_res, Image.Image):
+                    runner_res = Image.open(io.BytesIO(runner_res))
+                pred_rgb = runner_res.convert("RGB")
+                if pred_rgb.size != (new_w, new_h):
+                    pred_rgb = pred_rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            else:
+                effective_prompt = (
+                    user_prompt
+                    or "seamless natural continuation of the scene, matching lighting, perspective, colors, and textures"
+                )
+                infer_w, infer_h = self._align_diffusers_size(new_w, new_h, max_side=1024, min_side=64)
+                infer_rgb = (
+                    expanded_rgb.resize((infer_w, infer_h), Image.Resampling.LANCZOS)
+                    if (infer_w, infer_h) != (new_w, new_h)
+                    else expanded_rgb
+                )
+                infer_mask = (
+                    infer_mask_full.resize((infer_w, infer_h), Image.Resampling.BILINEAR)
+                    if (infer_w, infer_h) != (new_w, new_h)
+                    else infer_mask_full
+                )
+                pred_rgb = self._run_diffusers_inpaint(
+                    infer_rgb, infer_mask, effective_prompt, clean_model, emit_progress
+                )
+                if pred_rgb.size != (new_w, new_h):
+                    pred_rgb = pred_rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        emit_progress("compositing", 90.0)
+        composited_rgb = Image.composite(pred_rgb, expanded_rgb, strict_mask)
+
+        if orig_alpha is not None:
+            out_rgba = composited_rgb.convert("RGBA")
+            out_alpha = Image.new("L", (new_w, new_h), 255)
+            out_alpha.paste(orig_alpha, (ox, oy))
+            out_rgba.putalpha(out_alpha)
+            return out_rgba
+        return composited_rgb
 
     def _tool_magic_eraser(
         self,
@@ -3071,6 +3763,10 @@ class StudioPipeline:
             result_img = self._tool_color_correction(image, opts, emit)
         elif tool_name == "presets":
             result_img = self._tool_presets(image, opts, emit)
+        elif tool_name == "ai_edit":
+            result_img = self._tool_ai_edit(image, mask_buf, opts, emit)
+        elif tool_name == "image_extend":
+            result_img = self._tool_image_extend(image, opts, emit)
         else:
             emit("converting", 50.0)
             result_img = image.copy()

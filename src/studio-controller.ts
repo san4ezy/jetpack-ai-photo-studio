@@ -21,6 +21,7 @@ import type {
   StudioDeleteVersionResult,
   StudioDownloadZipResult,
   StudioFileEntry,
+  StudioGenerateResult,
   StudioGetImageResult,
   StudioGetVersionThumbnailsResult,
   StudioListFilesResult,
@@ -36,6 +37,9 @@ import type {
 } from './jetpack-env.js';
 
 export type StudioTool =
+  | 'generate_image'
+  | 'ai_edit'
+  | 'image_extend'
   | 'upscale'
   | 'enhance'
   | 'remove_bg'
@@ -47,12 +51,59 @@ export type StudioTool =
   | 'color_correction'
   | 'presets';
 
+export type GenerativeGenerateModelId = 'sd_turbo' | 'sd_15';
+export type GenerativeInpaintModelId = 'sd_15_inpaint' | 'dreamshaper_8_inpaint';
+export type ExtendDirection = 'left' | 'right' | 'up' | 'down';
+
+export interface GenerativeModelOption<TId extends string = string> {
+  id: TId;
+  label: string;
+  description: string;
+  repoId: string;
+}
+
+export const GENERATE_MODELS: ReadonlyArray<GenerativeModelOption<GenerativeGenerateModelId>> = [
+  {
+    id: 'sd_turbo',
+    label: 'SD-Turbo (Fast · 4 steps)',
+    description: 'Fast 4-step single-stage diffusion generation',
+    repoId: 'stabilityai/sd-turbo',
+  },
+  {
+    id: 'sd_15',
+    label: 'Stable Diffusion v1.5 (Detailed · 24 steps)',
+    description: 'Detailed 24-step classifier-free generation',
+    repoId: 'sd-legacy/stable-diffusion-v1-5',
+  },
+];
+
+export const INPAINT_GEN_MODELS: ReadonlyArray<GenerativeModelOption<GenerativeInpaintModelId>> = [
+  {
+    id: 'sd_15_inpaint',
+    label: 'SD 1.5 Inpainting',
+    description: 'Balanced prompt-guided inpainting and outpainting',
+    repoId: 'sd-legacy/stable-diffusion-inpainting',
+  },
+  {
+    id: 'dreamshaper_8_inpaint',
+    label: 'DreamShaper 8 Inpainting',
+    description: 'Artistic & photorealistic inpainting and outpainting',
+    repoId: 'Lykon/dreamshaper-8-inpainting',
+  },
+];
+
+export const EXTEND_DIRECTIONS: ReadonlyArray<ExtendDirection> = ['left', 'right', 'up', 'down'];
+export const GEN_MIN_DIM = 64;
+export const GEN_MAX_DIM = 4096;
+export const EXTEND_MIN_PX = 16;
+export const EXTEND_MAX_PX = 2048;
+
 export type SecondaryPanelTab = 'file_type' | 'loupe' | 'mask';
 export type LoupeMagnification = 2 | 4 | 8;
 export type MaskBrushShape = 'circle' | 'square' | 'rect';
 
 export function isMaskAwareTool(tool: StudioTool | StudioProcessMeta['tool']): boolean {
-  return tool === 'magic_eraser' || tool === 'watermark_remover';
+  return tool === 'magic_eraser' || tool === 'watermark_remover' || tool === 'ai_edit';
 }
 
 export interface StudioFileMaskState {
@@ -826,12 +877,17 @@ export type StudioControllerMessageKey =
   | 'error.workerNotConnected'
   | 'error.colorAdjustRequired'
   | 'error.presetSelectRequired'
+  | 'error.promptRequired'
+  | 'error.aiEditMaskRequired'
+  | 'error.extendSizeInvalid'
+  | 'error.generateDimsInvalid'
   | 'error.noProcessedOutput'
   | 'error.originalBytesUnavailable'
   | 'error.cannotDeleteOriginal'
   | 'toast.unsupportedUpload'
   | 'toast.uploadedSkipped'
   | 'toast.uploadedAll'
+  | 'toast.generated'
   | 'toast.converted'
   | 'toast.processed'
   | 'toast.restoredSingle'
@@ -853,6 +909,10 @@ const DEFAULT_STUDIO_MESSAGES: Record<StudioControllerMessageKey, string> = {
   'error.workerNotConnected': 'Worker is not connected.',
   'error.colorAdjustRequired': 'Adjust at least one color correction slider before applying.',
   'error.presetSelectRequired': 'Select a preset before applying.',
+  'error.promptRequired': 'Enter a prompt before continuing.',
+  'error.aiEditMaskRequired': 'Enable Mask and paint the area to edit before applying.',
+  'error.extendSizeInvalid': 'Extension size must be between {min} and {max} pixels.',
+  'error.generateDimsInvalid': 'Dimensions must be between {min} and {max} pixels.',
   'error.noProcessedOutput': "No processed output available for '{filename}'.",
   'error.originalBytesUnavailable': "Original image bytes unavailable for '{filename}'.",
   'error.cannotDeleteOriginal': 'The base original version cannot be deleted.',
@@ -860,6 +920,7 @@ const DEFAULT_STUDIO_MESSAGES: Record<StudioControllerMessageKey, string> = {
     'Ignored unsupported file types. Use PNG, JPG, WEBP, AVIF, TIFF, GIF, ICO, BMP, HEIC, or HEIF.',
   'toast.uploadedSkipped': 'Uploaded {uploaded} image(s); skipped {skipped} non-image file(s).',
   'toast.uploadedAll': 'Uploaded {uploaded} image(s) to workspace.',
+  'toast.generated': "Generated '{filename}' in project folder.",
   'toast.converted': 'Converted {count} image(s) to {format}.',
   'toast.processed': 'Processed {count} image(s) with {tool}.',
   'toast.restoredSingle': "Restored '{filename}' to original.",
@@ -982,6 +1043,21 @@ export class StudioController {
   public resizeMode: ResizeMode = 'keep_aspect';
   public resizeWidth: string = '1024';
   public resizeHeight: string = '';
+
+  public generateSizeMode: ResizeMode = 'keep_aspect';
+  public generateWidth: string = '512';
+  public generateHeight: string = '512';
+  public generateAspectRatio: number = 1;
+  public generateModelId: GenerativeGenerateModelId = 'sd_turbo';
+  public generatePrompt: string = '';
+
+  public aiEditModelId: GenerativeInpaintModelId = 'sd_15_inpaint';
+  public aiEditPrompt: string = '';
+
+  public extendDirection: ExtendDirection = 'right';
+  public extendPx: string = '256';
+  public extendModelId: GenerativeInpaintModelId = 'sd_15_inpaint';
+  public extendPrompt: string = '';
 
   public colorAdjustments: ColorCorrectionAdjustments = createDefaultColorAdjustments();
   public selectedPresetId: PresetId | null = null;
@@ -1215,6 +1291,7 @@ export class StudioController {
     tool: StudioTool = this.tool,
     file: StudioFileEntry | null = this.activeFile
   ): UnsupportedToolFormatInfo | null {
+    if (tool === 'generate_image') return null;
     if (!file) return null;
     const allowed = this.toolSupportedFormats[tool];
     if (!Array.isArray(allowed)) return null;
@@ -1239,7 +1316,7 @@ export class StudioController {
     const fname = file?.filename ?? null;
     const enabled = this.isMaskEnabled(fname);
     const hasContent = this.hasMaskContent(fname);
-    if (tool === 'magic_eraser') {
+    if (tool === 'magic_eraser' || tool === 'ai_edit') {
       return {
         status: enabled && hasContent ? 'active' : 'required_missing',
         enabled,
@@ -1254,6 +1331,78 @@ export class StudioController {
       };
     }
     return { status: 'none', enabled, hasContent };
+  }
+
+  public getParsedGenerateDimensions(): { width: number; height: number } | null {
+    const rawW = this.generateWidth.trim();
+    const rawH = this.generateHeight.trim();
+    if (!/^\d+$/.test(rawW) || !/^\d+$/.test(rawH)) return null;
+    const w = parseInt(rawW, 10);
+    const h = parseInt(rawH, 10);
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
+    if (w < GEN_MIN_DIM || w > GEN_MAX_DIM || h < GEN_MIN_DIM || h > GEN_MAX_DIM) {
+      return null;
+    }
+    return { width: w, height: h };
+  }
+
+  public getParsedExtendPx(): number | null {
+    const raw = this.extendPx.trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const px = parseInt(raw, 10);
+    if (!Number.isFinite(px) || px < EXTEND_MIN_PX || px > EXTEND_MAX_PX) {
+      return null;
+    }
+    return px;
+  }
+
+  public getExtendTargetDimensions(
+    file: StudioFileEntry | null = this.activeFile
+  ): {
+    origWidth: number;
+    origHeight: number;
+    width: number;
+    height: number;
+    extendPx: number;
+  } | null {
+    if (!file) return null;
+    const dims = this.getActiveSourceDimensionsForFile(file.filename);
+    if (!dims) return null;
+    const px = this.getParsedExtendPx();
+    if (px === null) return null;
+    const horizontal = this.extendDirection === 'left' || this.extendDirection === 'right';
+    return {
+      origWidth: dims.width,
+      origHeight: dims.height,
+      width: horizontal ? dims.width + px : dims.width,
+      height: horizontal ? dims.height : dims.height + px,
+      extendPx: px,
+    };
+  }
+
+  public get canGenerateImage(): boolean {
+    if (!this.isWorkerRunning || this.isBusy) return false;
+    if (!this.generatePrompt.trim()) return false;
+    return this.getParsedGenerateDimensions() !== null;
+  }
+
+  public get canApplyAiEdit(): boolean {
+    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (this.getUnsupportedToolFormatInfo('ai_edit', this.activeFile) !== null) {
+      return false;
+    }
+    if (!this.isMaskActiveAndNonEmpty(this.activeFile.filename)) {
+      return false;
+    }
+    return Boolean(this.aiEditPrompt.trim());
+  }
+
+  public get canApplyImageExtend(): boolean {
+    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (this.getUnsupportedToolFormatInfo('image_extend', this.activeFile) !== null) {
+      return false;
+    }
+    return this.getParsedExtendPx() !== null;
   }
 
   public hasColorAdjustments(): boolean {
@@ -1277,12 +1426,22 @@ export class StudioController {
   }
 
   public get canProcessCurrent(): boolean {
-    if (!this.isWorkerRunning || this.isBusy || !this.activeFile) return false;
+    if (!this.isWorkerRunning || this.isBusy) return false;
+    if (this.tool === 'generate_image') {
+      return this.canGenerateImage;
+    }
+    if (!this.activeFile) return false;
     if (this.getUnsupportedToolFormatInfo(this.tool, this.activeFile) !== null) {
       return false;
     }
     if (this.tool === 'magic_eraser' && !this.isMaskActiveAndNonEmpty(this.activeFile.filename)) {
       return false;
+    }
+    if (this.tool === 'ai_edit') {
+      return this.canApplyAiEdit;
+    }
+    if (this.tool === 'image_extend') {
+      return this.canApplyImageExtend;
     }
     if (this.tool === 'color_correction' && !this.hasColorAdjustments()) {
       return false;
@@ -1302,17 +1461,29 @@ export class StudioController {
     ) {
       return false;
     }
+    if (this.tool === 'generate_image') {
+      return false;
+    }
     if (this.tool === 'color_correction' && !this.hasColorAdjustments()) {
       return false;
     }
     if (this.tool === 'presets' && !this.selectedPresetId) {
       return false;
     }
+    if (this.tool === 'ai_edit' && !this.aiEditPrompt.trim()) {
+      return false;
+    }
+    if (this.tool === 'image_extend' && this.getParsedExtendPx() === null) {
+      return false;
+    }
     const selected = this.selectedFiles;
     if (selected.length === 0) return false;
     return selected.every((file) => {
       if (this.getUnsupportedToolFormatInfo(this.tool, file) !== null) return false;
-      if (this.tool === 'magic_eraser' && !this.isMaskActiveAndNonEmpty(file.filename)) {
+      if (
+        (this.tool === 'magic_eraser' || this.tool === 'ai_edit') &&
+        !this.isMaskActiveAndNonEmpty(file.filename)
+      ) {
         return false;
       }
       return true;
@@ -1653,8 +1824,12 @@ export class StudioController {
     return `${this.loupeMagnification}x`;
   }
 
+  public isManualMaskAllowed(tool: StudioTool = this.tool): boolean {
+    return tool !== 'image_extend';
+  }
+
   public getSecondaryTabMaskBadge(): string | null {
-    return this.isMaskEnabled() ? 'ON' : null;
+    return this.isManualMaskAllowed() && this.isMaskEnabled() ? 'ON' : null;
   }
 
   public setLoupeMagnification(mag: LoupeMagnification): void {
@@ -1730,6 +1905,7 @@ export class StudioController {
   }
 
   public toggleMask(filename: string | null = this.activeFilename): void {
+    if (!this.isManualMaskAllowed()) return;
     this.setMaskEnabled(!this.isMaskEnabled(filename), filename);
   }
 
@@ -1795,7 +1971,7 @@ export class StudioController {
   }
 
   public clearMask(filename: string | null = this.activeFilename): void {
-    if (!filename) return;
+    if (!filename || !this.isManualMaskAllowed()) return;
     const existing = this.fileMasks.get(filename);
     if (!existing) return;
     if (!existing.hasContent && !existing.alphaBuffer && !existing.maskPngBytes) return;
@@ -2261,6 +2437,152 @@ export class StudioController {
     this.notify();
   }
 
+  // --- Generative AI Tool Controls ---
+
+  public setGenerateSizeMode(mode: ResizeMode): void {
+    this.generateSizeMode = mode;
+    const w = parseInt(this.generateWidth.trim(), 10);
+    const h = parseInt(this.generateHeight.trim(), 10);
+    if (mode === 'keep_aspect') {
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+        this.generateAspectRatio = w / h;
+      } else {
+        this.generateAspectRatio = 1;
+        this.generateWidth = '512';
+        this.generateHeight = '512';
+      }
+    } else {
+      if (!Number.isFinite(w) || w <= 0) {
+        this.generateWidth = '512';
+      }
+      if (!Number.isFinite(h) || h <= 0) {
+        this.generateHeight = '512';
+      }
+    }
+    this.notify();
+  }
+
+  public setGenerateWidthInput(raw: string): void {
+    this.generateWidth = raw;
+    const trimmed = raw.trim();
+    const w = parseInt(trimmed, 10);
+    if (/^\d+$/.test(trimmed) && Number.isFinite(w) && w > 0) {
+      if (this.generateSizeMode === 'keep_aspect') {
+        const ratio = this.generateAspectRatio > 0 ? this.generateAspectRatio : 1;
+        this.generateHeight = String(Math.max(1, Math.round(w / ratio)));
+      } else {
+        const h = parseInt(this.generateHeight.trim(), 10);
+        if (Number.isFinite(h) && h > 0) {
+          this.generateAspectRatio = w / h;
+        }
+      }
+    }
+    this.notify();
+  }
+
+  public setGenerateHeightInput(raw: string): void {
+    this.generateHeight = raw;
+    const trimmed = raw.trim();
+    const h = parseInt(trimmed, 10);
+    if (/^\d+$/.test(trimmed) && Number.isFinite(h) && h > 0) {
+      if (this.generateSizeMode === 'keep_aspect') {
+        const ratio = this.generateAspectRatio > 0 ? this.generateAspectRatio : 1;
+        this.generateWidth = String(Math.max(1, Math.round(h * ratio)));
+      } else {
+        const w = parseInt(this.generateWidth.trim(), 10);
+        if (Number.isFinite(w) && w > 0) {
+          this.generateAspectRatio = w / h;
+        }
+      }
+    }
+    this.notify();
+  }
+
+  public normalizeGenerateDimensions(): void {
+    const rawW = parseInt(this.generateWidth.trim(), 10);
+    const rawH = parseInt(this.generateHeight.trim(), 10);
+    let w = Number.isFinite(rawW) && rawW > 0 ? rawW : 512;
+    let h = Number.isFinite(rawH) && rawH > 0 ? rawH : 512;
+    if (this.generateSizeMode === 'keep_aspect') {
+      const ratio = this.generateAspectRatio > 0 ? this.generateAspectRatio : 1;
+      w = Math.max(GEN_MIN_DIM, Math.min(GEN_MAX_DIM, Math.round(w)));
+      h = Math.round(w / ratio);
+      if (h < GEN_MIN_DIM) {
+        h = GEN_MIN_DIM;
+        w = Math.max(GEN_MIN_DIM, Math.min(GEN_MAX_DIM, Math.round(h * ratio)));
+      } else if (h > GEN_MAX_DIM) {
+        h = GEN_MAX_DIM;
+        w = Math.max(GEN_MIN_DIM, Math.min(GEN_MAX_DIM, Math.round(h * ratio)));
+      }
+    } else {
+      w = Math.max(GEN_MIN_DIM, Math.min(GEN_MAX_DIM, Math.round(w)));
+      h = Math.max(GEN_MIN_DIM, Math.min(GEN_MAX_DIM, Math.round(h)));
+      this.generateAspectRatio = w / h;
+    }
+    this.generateWidth = String(w);
+    this.generateHeight = String(h);
+    this.notify();
+  }
+
+  public setGenerateModelId(modelId: GenerativeGenerateModelId): void {
+    if (this.generateModelId === modelId) return;
+    this.generateModelId = modelId;
+    this.notify();
+  }
+
+  public setGeneratePrompt(prompt: string): void {
+    if (this.generatePrompt === prompt) return;
+    this.generatePrompt = prompt;
+    this.notify();
+  }
+
+  public setAiEditModelId(modelId: GenerativeInpaintModelId): void {
+    if (this.aiEditModelId === modelId) return;
+    this.aiEditModelId = modelId;
+    this.notify();
+  }
+
+  public setAiEditPrompt(prompt: string): void {
+    if (this.aiEditPrompt === prompt) return;
+    this.aiEditPrompt = prompt;
+    this.notify();
+  }
+
+  public setExtendDirection(direction: ExtendDirection): void {
+    if (this.extendDirection === direction) return;
+    this.extendDirection = direction;
+    this.notify();
+  }
+
+  public setExtendPxInput(raw: string): void {
+    this.extendPx = raw;
+    this.notify();
+  }
+
+  public normalizeExtendPxInput(): void {
+    const parsed = parseInt(this.extendPx.trim(), 10);
+    const clamped =
+      Number.isFinite(parsed) && parsed > 0
+        ? Math.max(EXTEND_MIN_PX, Math.min(EXTEND_MAX_PX, Math.round(parsed)))
+        : 256;
+    if (this.extendPx !== String(clamped)) {
+      this.extendPx = String(clamped);
+      this.notify();
+    }
+  }
+
+  public setExtendModelId(modelId: GenerativeInpaintModelId): void {
+    if (this.extendModelId === modelId) return;
+    this.extendModelId = modelId;
+    this.notify();
+  }
+
+  public setExtendPrompt(prompt: string): void {
+    if (this.extendPrompt === prompt) return;
+    this.extendPrompt = prompt;
+    this.notify();
+  }
+
   // --- Color Correction Tool Controls ---
 
   public setColorAdjustment(key: ColorCorrectionKey, value: number): void {
@@ -2485,6 +2807,22 @@ export class StudioController {
           preset_options: this.getSelectedPresetOptions(),
         };
       }
+      case 'ai_edit':
+        return {
+          prompt: this.aiEditPrompt.trim(),
+          model_id: this.aiEditModelId,
+        };
+      case 'image_extend': {
+        const px = this.getParsedExtendPx() ?? 256;
+        const prompt = this.extendPrompt.trim();
+        return {
+          extend_direction: this.extendDirection,
+          extend_px: px,
+          model_id: this.extendModelId,
+          prompt: prompt ? prompt : null,
+        };
+      }
+      case 'generate_image':
       case 'magic_eraser':
       case 'watermark_remover':
         return {};
@@ -2750,7 +3088,71 @@ export class StudioController {
     }
   }
 
+  public async generateImage(): Promise<StudioFileEntry | null> {
+    if (!this.client || !this.client.isConnected()) {
+      throw new Error(this.tr('error.workerNotConnected'));
+    }
+    const prompt = this.generatePrompt.trim();
+    if (!prompt) {
+      throw new Error(this.tr('error.promptRequired'));
+    }
+    const dims = this.getParsedGenerateDimensions();
+    if (!dims) {
+      throw new Error(
+        this.tr('error.generateDimsInvalid', { min: GEN_MIN_DIM, max: GEN_MAX_DIM })
+      );
+    }
+
+    const jobId = `job-${Date.now()}`;
+    this.isProcessing = true;
+    this.progress = {
+      job_id: jobId,
+      filename: 'gen',
+      index: 0,
+      total: 1,
+      percent: 0,
+      stage: 'preparing',
+    };
+    this.notify();
+
+    try {
+      const reply = await this.client.request('studio.generate', {
+        prompt,
+        model_id: this.generateModelId,
+        width: dims.width,
+        height: dims.height,
+        output_format: this.outputFormat,
+        job_id: jobId,
+      });
+      const { meta } = decodeEnvelope<StudioGenerateResult>(reply.payload);
+      this.canUndo = Boolean(meta.can_undo);
+      if (this.selectionMode === 'selecting') {
+        this.selectionMode = 'none';
+        this.selectedOrder = [];
+      }
+      this.invalidatePreview(meta.file.filename);
+      this.clearVersionThumbCache(meta.file.filename);
+      this.activeFilename = meta.file.filename;
+      this.canvasZoomMode = 'auto';
+      await this.refreshFiles(true);
+      await this.loadPreview(meta.file.filename, true);
+      if (this.loupeEnabled && this.canUseLoupe) {
+        await this.ensureLoupeVersionsLoaded();
+      }
+      this.toast(this.tr('toast.generated', { filename: meta.file.filename }));
+      return meta.file;
+    } finally {
+      this.isProcessing = false;
+      this.progress = null;
+      this.notify();
+    }
+  }
+
   public async processCurrent(): Promise<void> {
+    if (this.tool === 'generate_image') {
+      await this.generateImage();
+      return;
+    }
     if (!this.activeFilename) return;
     await this.runProcess([this.activeFilename], false);
   }
@@ -2773,14 +3175,34 @@ export class StudioController {
     if (!this.client || !this.client.isConnected()) {
       throw new Error(this.tr('error.workerNotConnected'));
     }
+    if (!toolOverride && this.tool === 'generate_image') {
+      await this.generateImage();
+      return;
+    }
     if (filenames.length === 0) return;
 
-    const toolToRun: StudioProcessMeta['tool'] = toolOverride ?? this.tool;
+    const toolToRun: StudioProcessMeta['tool'] =
+      toolOverride ?? (this.tool === 'generate_image' ? 'convert' : this.tool);
     if (toolToRun === 'color_correction' && !this.hasColorAdjustments()) {
       throw new Error(this.tr('error.colorAdjustRequired'));
     }
     if (toolToRun === 'presets' && !this.selectedPresetId) {
       throw new Error(this.tr('error.presetSelectRequired'));
+    }
+    if (toolToRun === 'ai_edit') {
+      if (!this.aiEditPrompt.trim()) {
+        throw new Error(this.tr('error.promptRequired'));
+      }
+      for (const fname of filenames) {
+        if (!this.isMaskActiveAndNonEmpty(fname)) {
+          throw new Error(this.tr('error.aiEditMaskRequired'));
+        }
+      }
+    }
+    if (toolToRun === 'image_extend' && this.getParsedExtendPx() === null) {
+      throw new Error(
+        this.tr('error.extendSizeInvalid', { min: EXTEND_MIN_PX, max: EXTEND_MAX_PX })
+      );
     }
     const baseParams = toolOverride === 'convert' ? {} : this.buildProcessParams(forBatch);
     const jobId = `job-${Date.now()}`;

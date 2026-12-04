@@ -1687,10 +1687,20 @@ class TestAppHomeAndLocalization(unittest.TestCase):
                 os.environ.pop("JETPACK_MODEL_CACHE_DIR", None)
                 os.environ["U2NET_HOME"] = str(outside_dir / "u2net")
                 os.environ["HF_HOME"] = str(outside_dir / "hf")
+                os.environ["HF_HUB_CACHE"] = str(outside_dir / "hf_hub")
+                os.environ["DIFFUSERS_CACHE"] = str(outside_dir / "diffusers")
                 fallback_root = configure_model_cache(app_home)
                 self.assertEqual(fallback_root, app_home / ".model_cache")
                 self.assertEqual(Path(os.environ["U2NET_HOME"]), app_home / ".model_cache" / "u2net")
                 self.assertEqual(Path(os.environ["HF_HOME"]), app_home / ".model_cache" / "huggingface")
+                self.assertEqual(
+                    Path(os.environ["HF_HUB_CACHE"]),
+                    app_home / ".model_cache" / "huggingface" / "hub",
+                )
+                self.assertEqual(
+                    Path(os.environ["DIFFUSERS_CACHE"]),
+                    app_home / ".model_cache" / "huggingface" / "diffusers",
+                )
         finally:
             for k, v in prev_env.items():
                 if v is None:
@@ -1698,6 +1708,296 @@ class TestAppHomeAndLocalization(unittest.TestCase):
                 else:
                     os.environ[k] = v
             tempfile.tempdir = prev_tempdir
+
+
+class TestGenerativeTools(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.work_dir = Path(self.tmp_dir.name) / "workspace"
+        self.cache_dir = Path(self.tmp_dir.name) / "model_cache"
+        self.gen_calls: List[dict[str, Any]] = []
+        self.inpaint_calls: List[dict[str, Any]] = []
+
+        def mock_generate(prompt: str, model_id: str, width: int, height: int, emit: Any) -> Image.Image:
+            self.gen_calls.append({"prompt": prompt, "model_id": model_id, "width": width, "height": height})
+            emit("generating", 60.0)
+            base_color = (30, 140, 210) if model_id == "sd_turbo" else (190, 90, 60)
+            # Return fixed 64x64 to verify pipeline resizes to exact requested dimensions when needed
+            return Image.new("RGB", (64, 64), base_color)
+
+        def mock_gen_inpaint(
+            image: Image.Image,
+            mask: Image.Image,
+            prompt: str,
+            model_id: str,
+            emit: Any,
+        ) -> Image.Image:
+            self.inpaint_calls.append(
+                {"size": image.size, "mask_size": mask.size, "prompt": prompt, "model_id": model_id}
+            )
+            emit("generating", 65.0)
+            fill = (240, 200, 40) if model_id == "sd_15_inpaint" else (60, 220, 130)
+            return Image.new("RGB", image.size, fill)
+
+        self.pipeline = StudioPipeline(
+            working_dir=self.work_dir,
+            model_cache_dir=self.cache_dir,
+            generate_runner=mock_generate,
+            generative_inpaint_runner=mock_gen_inpaint,
+        )
+
+    def tearDown(self) -> None:
+        self.pipeline.close()
+        self.tmp_dir.cleanup()
+
+    def test_generative_tools_registered_in_supported_formats(self) -> None:
+        self.assertIn("ai_edit", ALL_STUDIO_TOOLS)
+        self.assertIn("image_extend", ALL_STUDIO_TOOLS)
+        formats = self.pipeline.get_tool_supported_formats()
+        self.assertIn("ai_edit", formats)
+        self.assertIn("image_extend", formats)
+        self.assertIn("png", formats["ai_edit"])
+        self.assertIn("jpg", formats["image_extend"])
+
+    def test_generate_image_validation_exact_dims_chaining_and_undo(self) -> None:
+        with self.assertRaises(PipelineError) as empty_ctx:
+            self.pipeline.generate_image("   ")
+        self.assertIn("Prompt", str(empty_ctx.exception))
+
+        with self.assertRaises(PipelineError):
+            self.pipeline.generate_image("sunset", model_id="unknown_model")
+
+        for bad_w in (32, 5000, True, "abc", 512.5):
+            with self.assertRaises(PipelineError):
+                self.pipeline.generate_image("sunset", width=bad_w, height=512)  # type: ignore[arg-type]
+
+        # Generate using sd_15 with non-multiple-of-8 size to verify exact resize parity
+        rec = self.pipeline.generate_image(
+            "Cyberpunk neon street!!",
+            model_id="sd_15",
+            width=301,
+            height=199,
+            output_format="jpg",
+        )
+        self.assertTrue(rec.filename.startswith("gen-cyberpunk-neon-street-"))
+        self.assertTrue(rec.filename.endswith(".jpg"))
+        root_path = self.work_dir / rec.filename
+        self.assertTrue(root_path.is_file())
+        self.assertEqual((rec.width, rec.height), (301, 199))
+        self.assertEqual(rec.version_count, 1)
+        self.assertEqual(rec.active_version_id, "original")
+        self.assertFalse(rec.has_outputs)
+        self.assertTrue(rec.versions[0].is_original)
+        self.assertTrue(self.pipeline.can_undo)
+
+        listed = self.pipeline.list_files()
+        self.assertEqual([f.filename for f in listed], [rec.filename])
+
+        # Chain a subsequent edit onto the generated root original -> creates output/<stem>/v001
+        edited = self.pipeline.process_file(rec.filename, "resize", {"width": 150, "height": 100, "keep_aspect": False})
+        self.assertEqual(edited.active_version_id, "v001")
+        self.assertEqual(edited.version_count, 2)
+        self.assertTrue((self.work_dir / "output" / rec.stem / f"{rec.stem}-v001.jpg").is_file())
+
+        # Undo top action removes v001 while preserving generated root original
+        undo_v1 = self.pipeline.undo_last_action()
+        self.assertEqual(undo_v1["undone_tool"], "resize")
+        self.assertTrue(root_path.is_file())
+        self.assertFalse((self.work_dir / "output" / rec.stem).exists())
+
+        # Now generate second edit then test guard if generate_image were below an active output
+        # Directly guard against undoing generated original while derived outputs exist on disk
+        self.pipeline.process_file(rec.filename, "resize", {"width": 120, "height": 80, "keep_aspect": False})
+        with self.pipeline._undo_lock:
+            # Drop the resize UndoAction to simulate derived file still present when generate_image is top
+            self.pipeline._undo_stack.pop()
+        with self.assertRaises(PipelineError) as blocked_ctx:
+            self.pipeline.undo_last_action()
+        self.assertIn("derived versions", str(blocked_ctx.exception))
+        self.assertTrue(root_path.is_file())
+
+        # Remove derived version and undo generate_image -> removes physical root original file
+        self.pipeline.delete_version(rec.filename, "v001")
+        undo_gen = self.pipeline.undo_last_action()
+        self.assertEqual(undo_gen["undone_tool"], "generate_image")
+        self.assertEqual(undo_gen["removed"], [{"filename": rec.filename, "version_id": "original"}])
+        self.assertFalse(root_path.exists())
+        self.assertFalse((self.work_dir / "output" / rec.stem).exists())
+        self.assertEqual(self.pipeline.list_files(), [])
+
+    def test_worker_generate_opcode_emits_progress_and_returns_record(self) -> None:
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+        payload = pack_msgpack(
+            {
+                "prompt": "Alpine lake at dawn",
+                "model_id": "sd_turbo",
+                "width": 256,
+                "height": 256,
+                "output_format": "png",
+                "job_id": "gen-job-1",
+            }
+        )
+        worker.handle_generate(1, 77, payload, async_exec=False)
+
+        progress_frames = [f for f in client.sent if f.opcode == "studio.process.progress"]
+        stages = [_decode_envelope(f.payload)[0]["stage"] for f in progress_frames]
+        self.assertEqual(stages[0], "preparing")
+        self.assertIn("generating", stages)
+        self.assertIn("saving", stages)
+        self.assertEqual(stages[-1], "complete")
+
+        ok_frame = client.sent[-1]
+        self.assertEqual(ok_frame.opcode, "studio.generate.ok")
+        self.assertEqual(ok_frame.correlation_id, 77)
+        meta, thumb = _decode_envelope(ok_frame.payload)
+        self.assertEqual(meta["job_id"], "gen-job-1")
+        self.assertTrue(meta["can_undo"])
+        self.assertEqual((meta["file"]["width"], meta["file"]["height"]), (256, 256))
+        self.assertGreater(len(thumb), 0)
+
+    def test_ai_edit_requires_mask_and_prompt_and_preserves_outside_pixels_and_alpha(self) -> None:
+        # Build source RGBA image with custom non-uniform alpha & RGB
+        src = Image.new("RGBA", (40, 30), (15, 35, 75, 255))
+        for y in range(30):
+            for x in range(40):
+                alpha = 180 if x < 10 else 255
+                src.putpixel((x, y), (10 + x, 20 + y, 100, alpha))
+        src_buf = io.BytesIO()
+        src.save(src_buf, format="PNG")
+        (self.work_dir / "scene.png").write_bytes(src_buf.getvalue())
+
+        # Empty mask rejected
+        empty_mask_buf = io.BytesIO()
+        Image.new("L", (40, 30), 0).save(empty_mask_buf, format="PNG")
+        with self.assertRaises(PipelineError):
+            self.pipeline.process_file(
+                "scene.png",
+                "ai_edit",
+                {"prompt": "add sunglasses", "model_id": "sd_15_inpaint"},
+                mask_bytes=empty_mask_buf.getvalue(),
+            )
+        with self.assertRaises(PipelineError):
+            self.pipeline.process_file(
+                "scene.png",
+                "ai_edit",
+                {"prompt": "add sunglasses", "model_id": "sd_15_inpaint"},
+                mask_bytes=None,
+            )
+
+        # Non-empty mask
+        mask = Image.new("L", (40, 30), 0)
+        for y in range(10, 20):
+            for x in range(15, 25):
+                mask.putpixel((x, y), 255)
+        mask_buf = io.BytesIO()
+        mask.save(mask_buf, format="PNG")
+
+        # Empty prompt rejected
+        with self.assertRaises(PipelineError):
+            self.pipeline.process_file(
+                "scene.png",
+                "ai_edit",
+                {"prompt": "   ", "model_id": "sd_15_inpaint"},
+                mask_bytes=mask_buf.getvalue(),
+            )
+
+        # Unknown model rejected
+        with self.assertRaises(PipelineError):
+            self.pipeline.process_file(
+                "scene.png",
+                "ai_edit",
+                {"prompt": "golden hat", "model_id": "bad_model"},
+                mask_bytes=mask_buf.getvalue(),
+            )
+
+        # Valid AI Edit via worker.handle_process with zero-copy mask payload
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+        meta_bytes = pack_msgpack(
+            {
+                "filenames": ["scene.png"],
+                "tool": "ai_edit",
+                "params": {"prompt": "bright green emerald", "model_id": "dreamshaper_8_inpaint"},
+                "output_format": "png",
+                "job_id": "edit-job-1",
+                "has_mask": True,
+                "mask_mime": "image/png",
+            }
+        )
+        worker.handle_process(1, 88, meta_bytes + mask_buf.getvalue(), async_exec=False)
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+
+        out_path = self.work_dir / "output" / "scene" / "scene-v001.png"
+        self.assertTrue(out_path.is_file())
+        with Image.open(out_path) as out_im:
+            self.assertEqual(out_im.size, (40, 30))
+            self.assertEqual(out_im.mode, "RGBA")
+            # Outside mask remains bit-for-bit identical including alpha
+            self.assertEqual(out_im.getpixel((3, 5)), src.getpixel((3, 5)))
+            self.assertEqual(out_im.getpixel((35, 25)), src.getpixel((35, 25)))
+            # Inside mask gets mock dreamshaper_8_inpaint RGB (60, 220, 130) with preserved alpha 255
+            self.assertEqual(out_im.getpixel((20, 15)), (60, 220, 130, 255))
+
+    def test_image_extend_all_four_directions_and_optional_prompt(self) -> None:
+        base = Image.new("RGBA", (32, 24), (50, 80, 110, 255))
+        for y in range(24):
+            for x in range(32):
+                alpha = 128 if x == 0 and y == 0 else 255
+                base.putpixel((x, y), ((x * 7) % 255, (y * 9) % 255, 140, alpha))
+        buf = io.BytesIO()
+        base.save(buf, format="PNG")
+        (self.work_dir / "canvas.png").write_bytes(buf.getvalue())
+
+        # Validation checks
+        for bad_dir in ("diagonal", "", "top"):
+            with self.assertRaises(PipelineError):
+                self.pipeline.process_file(
+                    "canvas.png",
+                    "image_extend",
+                    {"extend_direction": bad_dir, "extend_px": 32, "model_id": "sd_15_inpaint"},
+                )
+        for bad_px in (4, 4096, True, 32.5):
+            with self.assertRaises(PipelineError):
+                self.pipeline.process_file(
+                    "canvas.png",
+                    "image_extend",
+                    {"extend_direction": "right", "extend_px": bad_px, "model_id": "sd_15_inpaint"},
+                )
+
+        expectations = {
+            "left": ((48, 24), (16, 0), (4, 12)),
+            "right": ((48, 24), (0, 0), (40, 12)),
+            "up": ((32, 40), (0, 16), (16, 4)),
+            "down": ((32, 40), (0, 0), (16, 32)),
+        }
+        for direction, (expected_size, (ox, oy), (ext_x, ext_y)) in expectations.items():
+            # Select original before each direction so every test extends original 32x24
+            self.pipeline.select_version("canvas.png", "original")
+            rec = self.pipeline.process_file(
+                "canvas.png",
+                "image_extend",
+                {
+                    "extend_direction": direction,
+                    "extend_px": 16,
+                    "model_id": "sd_15_inpaint",
+                    "prompt": None,  # Optional empty prompt allowed
+                },
+                output_format="png",
+            )
+            self.assertEqual((rec.output_width, rec.output_height), expected_size)
+            out_path = self.work_dir / "output" / "canvas" / str(rec.output_filename)
+            with Image.open(out_path) as out_im:
+                self.assertEqual(out_im.size, expected_size)
+                # Original pixels in anchor region stay unmodified
+                self.assertEqual(out_im.getpixel((ox, oy)), base.getpixel((0, 0)))
+                self.assertEqual(out_im.getpixel((ox + 15, oy + 12)), base.getpixel((15, 12)))
+                # Extended strip gets generated pixels (240, 200, 40) from sd_15_inpaint mock with opaque alpha 255
+                self.assertEqual(out_im.getpixel((ext_x, ext_y)), (240, 200, 40, 255))
+
+        # Undo reverts the latest extension cleanly
+        undo_res = self.pipeline.undo_last_action()
+        self.assertEqual(undo_res["undone_tool"], "image_extend")
 
 
 if __name__ == "__main__":

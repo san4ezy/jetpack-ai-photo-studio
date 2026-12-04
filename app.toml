@@ -7,9 +7,9 @@ authors = ["Oleksandr Yudkin aka san4ezy"]
 license = "MIT"
 
 [hardware]
-min_ram_mb = 2048
+min_ram_mb = 4096
 min_vram_mb = 0
-min_disk_mb = 1024
+min_disk_mb = 4096
 accelerators = ["metal", "cuda", "cpu"]
 architectures = ["darwin/arm64", "linux/amd64", "windows/amd64"]
 
@@ -29,6 +29,10 @@ requirements = [
   "onnxruntime",
   "scipy",
   "scikit-image",
+  "diffusers",
+  "transformers",
+  "accelerate",
+  "safetensors",
 ]
 isolated = true
 
@@ -65,6 +69,34 @@ name = "ISNet General Use (rembg)"
 size_bytes = 178648008
 approximate = true
 source = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx"
+trigger = "on_feature"
+
+[models.sd_turbo]
+name = "SD-Turbo (Fast Image Generation)"
+size_bytes = 2150000000
+approximate = true
+source = "https://huggingface.co/stabilityai/sd-turbo"
+trigger = "on_feature"
+
+[models.sd_15]
+name = "Stable Diffusion v1.5 (Balanced Image Generation)"
+size_bytes = 2500000000
+approximate = true
+source = "https://huggingface.co/sd-legacy/stable-diffusion-v1-5"
+trigger = "on_feature"
+
+[models.sd_15_inpaint]
+name = "Stable Diffusion v1.5 Inpainting (AI Edit & Extend)"
+size_bytes = 2500000000
+approximate = true
+source = "https://huggingface.co/sd-legacy/stable-diffusion-inpainting"
+trigger = "on_feature"
+
+[models.dreamshaper_8_inpaint]
+name = "DreamShaper 8 Inpainting (Creative AI Edit & Extend)"
+size_bytes = 2500000000
+approximate = true
+source = "https://huggingface.co/Lykon/dreamshaper-8-inpainting"
 trigger = "on_feature"
 
 [python_env.backend_indexes]

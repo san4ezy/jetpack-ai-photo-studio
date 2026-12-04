@@ -18,4 +18,8 @@ dependencies = [
     "onnxruntime>=1.17",
     "scipy>=1.11",
     "scikit-image>=0.22",
+    "diffusers>=0.30",
+    "transformers>=4.44",
+    "accelerate>=0.33",
+    "safetensors>=0.4",
 ]

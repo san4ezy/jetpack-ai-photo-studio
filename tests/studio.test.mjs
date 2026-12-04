@@ -29,6 +29,13 @@ import {
   computeNormalizedVisibleWindow,
   CROP_ASPECT_PRESETS,
   encodeGrayscalePng,
+  EXTEND_DIRECTIONS,
+  EXTEND_MAX_PX,
+  EXTEND_MIN_PX,
+  GEN_MAX_DIM,
+  GEN_MIN_DIM,
+  GENERATE_MODELS,
+  INPAINT_GEN_MODELS,
   isMaskAwareTool,
   LOUPE_MAGNIFICATION,
   normalizeImageFormat,
@@ -170,6 +177,7 @@ class MockStudioClient {
     this.undoStack = [];
     this.calls = [];
     this.listeners = new Map();
+    this._genCounter = 0;
     this.openFolderResult = { opened: true, path: '/tmp/app_home', message: null };
     const allFmts = ['png', 'jpg', 'webp', 'avif', 'tiff', 'gif', 'ico', 'bmp', 'heic', 'heif'];
     this.toolSupportedFormats = {
@@ -184,6 +192,8 @@ class MockStudioClient {
       watermark_remover: [...allFmts],
       color_correction: [...allFmts],
       presets: [...allFmts],
+      ai_edit: [...allFmts],
+      image_extend: [...allFmts],
     };
   }
 
@@ -392,6 +402,51 @@ class MockStudioClient {
         ),
       };
     }
+    if (opcode === 'studio.generate') {
+      this._genCounter += 1;
+      const ext = meta.output_format && meta.output_format !== 'auto' ? meta.output_format : 'png';
+      const slug = (meta.prompt || 'image')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 20) || 'image';
+      const filename = `gen-${slug}-a1b2c${this._genCounter}.${ext}`;
+      const mime = ext === 'jpg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
+      this._states.set(filename, {
+        extra: {
+          width: meta.width ?? 512,
+          height: meta.height ?? 512,
+          size_bytes: 2048,
+          mime_type: mime,
+        },
+        versions: [],
+        activeVersionId: 'original',
+        nextNum: 1,
+      });
+      this.undoStack.push({
+        tool: 'generate_image',
+        items: [{ filename, versionId: 'original', prevActive: 'original', isNewOriginal: true }],
+      });
+      const entry = buildEntryState(filename, [], 'original', {
+        width: meta.width ?? 512,
+        height: meta.height ?? 512,
+        size_bytes: 2048,
+        mime_type: mime,
+      });
+      return {
+        opcode: 'studio.generate.ok',
+        correlationId: 35,
+        payload: encodeEnvelope(
+          {
+            job_id: meta.job_id,
+            file: entry,
+            working_dir: '/tmp/app_home',
+            can_undo: this.undoStack.length > 0,
+          },
+          new Uint8Array([1, 2, 3, 4])
+        ),
+      };
+    }
     if (opcode === 'studio.process') {
       const undoItems = [];
       const processed = [];
@@ -445,6 +500,11 @@ class MockStudioClient {
       if (!act) throw new Error('Nothing to undo');
       const removed = [];
       for (const it of act.items) {
+        if (it.isNewOriginal) {
+          this._states.delete(it.filename);
+          removed.push({ filename: it.filename, version_id: 'original' });
+          continue;
+        }
         const st = this._states.get(it.filename);
         if (!st) continue;
         st.versions = st.versions.filter((v) => v.version_id !== it.versionId);
@@ -2156,4 +2216,232 @@ test('resolveEnvironmentPlan resolves localhost DevEnv vs Vercel ProdEnv and /ap
   });
   assert.equal(urlOverride.resolvedAppId, 'dev.codingbro.ai-photo-studio');
 });
+
+test('generate_image works with empty project folder, validates size modes, calls studio.generate, and supports undo', async () => {
+  const client = new MockStudioClient([]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  assert.equal(GENERATE_MODELS.length, 2);
+  assert.equal(GENERATE_MODELS[0].id, 'sd_turbo');
+  assert.equal(GENERATE_MODELS[1].id, 'sd_15');
+  assert.equal(ctrl.files.length, 0);
+
+  ctrl.setTool('generate_image');
+  assert.equal(ctrl.canGenerateImage, false);
+  assert.equal(ctrl.canProcessCurrent, false);
+  assert.equal(ctrl.canProcessAll, false);
+
+  // Dimension keep_aspect & custom recalculation + bounds clamping
+  ctrl.setGenerateWidthInput('768');
+  assert.equal(ctrl.generateHeight, '768'); // 1:1 default aspect ratio
+  ctrl.setGenerateSizeMode('custom');
+  ctrl.setGenerateHeightInput('384'); // 2:1 aspect ratio
+  ctrl.setGenerateSizeMode('keep_aspect');
+  ctrl.setGenerateWidthInput('1024');
+  assert.equal(ctrl.generateHeight, '512');
+
+  ctrl.setGenerateWidthInput('99999');
+  ctrl.normalizeGenerateDimensions();
+  assert.equal(ctrl.generateWidth, String(GEN_MAX_DIM));
+  assert.equal(ctrl.generateHeight, '2048');
+  ctrl.setGenerateWidthInput('10');
+  ctrl.normalizeGenerateDimensions();
+  assert.equal(ctrl.generateWidth, '128');
+  assert.equal(ctrl.generateHeight, String(GEN_MIN_DIM));
+
+  ctrl.setGenerateSizeMode('custom');
+  ctrl.setGenerateWidthInput('10');
+  ctrl.setGenerateHeightInput('10');
+  ctrl.normalizeGenerateDimensions();
+  assert.equal(ctrl.generateWidth, String(GEN_MIN_DIM));
+  assert.equal(ctrl.generateHeight, String(GEN_MIN_DIM));
+  ctrl.setGenerateWidthInput('768');
+  ctrl.setGenerateHeightInput('512');
+  ctrl.setGenerateModelId('sd_15');
+  ctrl.setGeneratePrompt('Golden sunset over Carpathian ridge');
+  assert.equal(ctrl.canGenerateImage, true);
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.equal(ctrl.canProcessAll, false);
+
+  const created = await ctrl.generateImage();
+  assert.ok(created);
+  assert.match(created.filename, /^gen-golden-sunset/);
+  assert.equal(ctrl.files.length, 1);
+  assert.equal(ctrl.activeFilename, created.filename);
+  assert.equal(ctrl.activeFile?.version_count, 1);
+  assert.equal(ctrl.activeFile?.active_version_id, 'original');
+  assert.equal(ctrl.canUndo, true);
+
+  const genCall = client.calls.find((c) => c.opcode === 'studio.generate');
+  assert.ok(genCall);
+  assert.equal(genCall.meta.model_id, 'sd_15');
+  assert.equal(genCall.meta.prompt, 'Golden sunset over Carpathian ridge');
+  assert.equal(genCall.meta.width, 768);
+  assert.equal(genCall.meta.height, 512);
+
+  // Undo deletes generated root original cleanly
+  await ctrl.undoLastAction();
+  assert.equal(ctrl.files.length, 0);
+  assert.equal(ctrl.activeFilename, null);
+
+  ctrl.dispose();
+});
+
+test('ai_edit requires BOTH non-empty active mask and non-empty prompt and sends binary mask payload', async () => {
+  const client = new MockStudioClient([makeFileEntry('portrait.png', false)]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  assert.equal(INPAINT_GEN_MODELS.length, 2);
+  assert.equal(INPAINT_GEN_MODELS[0].id, 'sd_15_inpaint');
+  assert.equal(INPAINT_GEN_MODELS[1].id, 'dreamshaper_8_inpaint');
+  assert.equal(isMaskAwareTool('ai_edit'), true);
+  assert.equal(ctrl.isManualMaskAllowed('ai_edit'), true);
+
+  ctrl.setTool('ai_edit');
+  assert.equal(ctrl.getToolMaskGuidanceInfo('ai_edit').status, 'required_missing');
+  assert.equal(ctrl.canApplyAiEdit, false);
+  assert.equal(ctrl.canProcessCurrent, false);
+
+  // Prompt without mask -> still blocked
+  ctrl.setAiEditPrompt('red silk scarf');
+  ctrl.setAiEditModelId('dreamshaper_8_inpaint');
+  assert.equal(ctrl.canApplyAiEdit, false);
+  await assert.rejects(() => ctrl.processCurrent());
+
+  // Add non-empty active mask -> now allowed
+  const maskPng = encodeGrayscalePng(new Uint8Array(640 * 480).fill(255), 640, 480);
+  ctrl.setFileMaskData('portrait.png', {
+    width: 640,
+    height: 480,
+    maskPngBytes: maskPng,
+    hasContent: true,
+    enabled: true,
+  });
+  assert.equal(ctrl.getToolMaskGuidanceInfo('ai_edit').status, 'active');
+  assert.equal(ctrl.canApplyAiEdit, true);
+  assert.equal(ctrl.canProcessCurrent, true);
+
+  // Clear prompt -> blocked again
+  ctrl.setAiEditPrompt('   ');
+  assert.equal(ctrl.canApplyAiEdit, false);
+
+  // Valid execution
+  ctrl.setAiEditPrompt('red silk scarf');
+  assert.deepEqual(ctrl.buildProcessParams(), {
+    prompt: 'red silk scarf',
+    model_id: 'dreamshaper_8_inpaint',
+  });
+  await ctrl.processCurrent();
+
+  const procCall = client.calls.filter((c) => c.opcode === 'studio.process').pop();
+  assert.ok(procCall);
+  assert.equal(procCall.meta.tool, 'ai_edit');
+  assert.equal(procCall.meta.has_mask, true);
+  assert.equal(procCall.meta.params.prompt, 'red silk scarf');
+  assert.equal(procCall.meta.params.model_id, 'dreamshaper_8_inpaint');
+  assert.ok(procCall.binary instanceof Uint8Array && procCall.binary.byteLength > 0);
+  assert.equal(ctrl.activeFile?.active_version_id, 'v001');
+
+  ctrl.dispose();
+});
+
+test('image_extend locks manual masks, computes directional dimensions, allows empty prompt, and omits manual mask payload', async () => {
+  const client = new MockStudioClient([makeFileEntry('landscape.png', false)]);
+  const ctrl = new StudioController({
+    createObjectUrl: (b, m) => `mock://${m}/${b.byteLength}`,
+    revokeObjectUrl: () => {},
+  });
+  ctrl.setClient(client);
+  await ctrl.refreshFiles();
+
+  assert.deepEqual([...EXTEND_DIRECTIONS], ['left', 'right', 'up', 'down']);
+  assert.equal(isMaskAwareTool('image_extend'), false);
+  assert.equal(ctrl.isManualMaskAllowed('image_extend'), false);
+
+  // Seed stored mask data for landscape.png before switching to image_extend
+  const maskPng = encodeGrayscalePng(new Uint8Array(640 * 480).fill(200), 640, 480);
+  ctrl.setFileMaskData('landscape.png', {
+    width: 640,
+    height: 480,
+    maskPngBytes: maskPng,
+    hasContent: true,
+    enabled: true,
+  });
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), 'ON');
+
+  // Switch to image_extend -> manual mask UI badge hidden and toggleMask/clearMask locked out,
+  // while stored mask remains preserved for mask-aware tools
+  ctrl.setTool('image_extend');
+  assert.equal(ctrl.isManualMaskAllowed(), false);
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), null);
+  ctrl.toggleMask();
+  ctrl.clearMask();
+  assert.equal(ctrl.isMaskEnabled('landscape.png'), true);
+  assert.equal(ctrl.hasMaskContent('landscape.png'), true);
+
+  // Single-direction exclusivity + extend_px validation & target dimension computation
+  ctrl.setExtendPxInput('9999');
+  ctrl.normalizeExtendPxInput();
+  assert.equal(ctrl.extendPx, String(EXTEND_MAX_PX));
+  ctrl.setExtendPxInput('2');
+  ctrl.normalizeExtendPxInput();
+  assert.equal(ctrl.extendPx, String(EXTEND_MIN_PX));
+  ctrl.setExtendPxInput('128');
+
+  ctrl.setExtendDirection('left');
+  assert.deepEqual(ctrl.getExtendTargetDimensions(), {
+    origWidth: 640,
+    origHeight: 480,
+    width: 768,
+    height: 480,
+    extendPx: 128,
+  });
+
+  ctrl.setExtendDirection('up');
+  assert.deepEqual(ctrl.getExtendTargetDimensions(), {
+    origWidth: 640,
+    origHeight: 480,
+    width: 640,
+    height: 608,
+    extendPx: 128,
+  });
+
+  // Optional empty prompt is allowed
+  ctrl.setExtendPrompt('  ');
+  ctrl.setExtendModelId('sd_15_inpaint');
+  assert.equal(ctrl.canApplyImageExtend, true);
+  assert.equal(ctrl.canProcessCurrent, true);
+  assert.deepEqual(ctrl.buildProcessParams(), {
+    extend_direction: 'up',
+    extend_px: 128,
+    model_id: 'sd_15_inpaint',
+    prompt: null,
+  });
+
+  await ctrl.processCurrent();
+  const extCall = client.calls.filter((c) => c.opcode === 'studio.process').pop();
+  assert.ok(extCall);
+  assert.equal(extCall.meta.tool, 'image_extend');
+  assert.equal(extCall.meta.has_mask, false);
+  assert.equal(extCall.binary.byteLength, 0);
+
+  // Switching back to ai_edit restores manual mask availability with preserved mask content
+  ctrl.setTool('ai_edit');
+  assert.equal(ctrl.isManualMaskAllowed(), true);
+  assert.equal(ctrl.getSecondaryTabMaskBadge(), 'ON');
+  assert.equal(ctrl.hasMaskContent('landscape.png'), true);
+
+  ctrl.dispose();
+});
+
 

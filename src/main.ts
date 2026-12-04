@@ -18,11 +18,21 @@ import {
   computeMinimapViewportRect,
   computeNormalizedVisibleWindow,
   CROP_ASPECT_PRESETS,
+  EXTEND_DIRECTIONS,
+  EXTEND_MAX_PX,
+  EXTEND_MIN_PX,
+  GEN_MAX_DIM,
+  GEN_MIN_DIM,
+  GENERATE_MODELS,
+  INPAINT_GEN_MODELS,
   resolveViewfinderImageState,
   StudioController,
   type CropAspectPresetId,
   type CropMode,
   type DualLoupeVersionSize,
+  type ExtendDirection,
+  type GenerativeGenerateModelId,
+  type GenerativeInpaintModelId,
   type LoupeMagnification,
   type MaskBrushShape,
   type RectBox,
@@ -233,6 +243,16 @@ const SVG_CLOSE = `
   </svg>
 `;
 
+function renderExtendDirIcon(dir: ExtendDirection): string {
+  const paths: Record<ExtendDirection, string> = {
+    left: '<line x1="19" y1="12" x2="5" y2="12" /><polyline points="12 19 5 12 12 5" />',
+    right: '<line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" />',
+    up: '<line x1="12" y1="19" x2="12" y2="5" /><polyline points="5 12 12 5 19 12" />',
+    down: '<line x1="12" y1="5" x2="12" y2="19" /><polyline points="19 12 12 19 5 12" />',
+  };
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[dir]}</svg>`;
+}
+
 function bootstrapStudioApp(): void {
   applyLanguage();
 
@@ -273,6 +293,7 @@ function bootstrapStudioApp(): void {
   const inputMaskSize = document.getElementById('input-mask-size') as HTMLInputElement;
   const maskSizeVal = document.getElementById('mask-size-val')!;
   const maskShapeGroup = document.getElementById('mask-shape-group')!;
+  const maskLockedNote = document.getElementById('mask-locked-note') as HTMLElement;
   const btnProcess = document.getElementById('btn-process') as HTMLButtonElement;
   const btnProcessAll = document.getElementById('btn-process-all') as HTMLButtonElement;
   const btnUndo = document.getElementById('btn-undo') as HTMLButtonElement;
@@ -664,6 +685,7 @@ function bootstrapStudioApp(): void {
       ? `unsupported:${unsupported.activeFormat}:${unsupported.supportedFormats.join(',')}`
       : 'compat:ok';
     const nextKey = [
+      getActiveLocale(),
       controller.tool,
       compatKey,
       controller.upscaleScale,
@@ -679,6 +701,159 @@ function bootstrapStudioApp(): void {
     ].join('|');
 
     const formatSignedVal = (val: number): string => (val > 0 ? `+${val}` : String(val));
+
+    const syncGenerateControls = (): void => {
+      const dims = controller.getParsedGenerateDimensions();
+      const sizeLabel = document.getElementById('generate-size-label');
+      if (sizeLabel) {
+        const hint = dims
+          ? `${dims.width}×${dims.height}`
+          : `${controller.generateWidth || '?'}×${controller.generateHeight || '?'}`;
+        sizeLabel.textContent = t('toolOptions.generateSizeLabel', { hint });
+      }
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-generate-mode]').forEach((btn) => {
+        const isAct = btn.dataset.generateMode === controller.generateSizeMode;
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      });
+      const wInput = document.getElementById('input-gen-w') as HTMLInputElement | null;
+      const hInput = document.getElementById('input-gen-h') as HTMLInputElement | null;
+      if (wInput && document.activeElement !== wInput && wInput.value !== controller.generateWidth) {
+        wInput.value = controller.generateWidth;
+      }
+      if (hInput && document.activeElement !== hInput && hInput.value !== controller.generateHeight) {
+        hInput.value = controller.generateHeight;
+      }
+      const modelSelect = document.getElementById('select-gen-model') as HTMLSelectElement | null;
+      if (
+        modelSelect &&
+        document.activeElement !== modelSelect &&
+        modelSelect.value !== controller.generateModelId
+      ) {
+        modelSelect.value = controller.generateModelId;
+      }
+      const modelDesc = document.getElementById('gen-model-desc');
+      if (modelDesc) {
+        const spec = GENERATE_MODELS.find((m) => m.id === controller.generateModelId) ?? GENERATE_MODELS[0];
+        modelDesc.textContent = tDynamic(`gen.model.${spec.id}.desc`, undefined, spec.description);
+      }
+      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement | null;
+      if (promptInput) {
+        if (document.activeElement !== promptInput && promptInput.value !== controller.generatePrompt) {
+          promptInput.value = controller.generatePrompt;
+        }
+        promptInput.disabled = controller.isBusy;
+      }
+      const runBtn = document.getElementById('btn-gen-run') as HTMLButtonElement | null;
+      if (runBtn) {
+        runBtn.disabled = !controller.canGenerateImage;
+      }
+    };
+
+    const syncAiEditControls = (): void => {
+      const guidance = controller.getToolMaskGuidanceInfo('ai_edit');
+      const banner = document.getElementById('ai-edit-mask-banner');
+      const bannerText = document.getElementById('ai-edit-mask-text');
+      const bannerBtn = document.getElementById('btn-ai-edit-mask-action') as HTMLButtonElement | null;
+      if (banner && bannerText && bannerBtn) {
+        const missing = guidance.status === 'required_missing';
+        banner.classList.toggle('is-warning', missing);
+        banner.classList.toggle('is-ready', !missing);
+        if (missing) {
+          bannerText.innerHTML = !guidance.enabled
+            ? t('toolOptions.aiEditNeedMaskHtml')
+            : escapeHtml(t('toolOptions.aiEditEmptyMask'));
+          bannerBtn.textContent = guidance.enabled
+            ? t('toolOptions.openMask')
+            : t('toolOptions.enableMask');
+          bannerBtn.classList.add('btn-accent-soft');
+          bannerBtn.classList.remove('btn-ghost');
+        } else {
+          bannerText.textContent = t('toolOptions.aiEditHint');
+          bannerBtn.textContent = t('toolOptions.configureMask');
+          bannerBtn.classList.remove('btn-accent-soft');
+          bannerBtn.classList.add('btn-ghost');
+        }
+        bannerBtn.disabled = !controller.activeFile || controller.isBusy;
+      }
+      const modelSelect = document.getElementById('select-ai-edit-model') as HTMLSelectElement | null;
+      if (
+        modelSelect &&
+        document.activeElement !== modelSelect &&
+        modelSelect.value !== controller.aiEditModelId
+      ) {
+        modelSelect.value = controller.aiEditModelId;
+      }
+      const modelDesc = document.getElementById('ai-edit-model-desc');
+      if (modelDesc) {
+        const spec = INPAINT_GEN_MODELS.find((m) => m.id === controller.aiEditModelId) ?? INPAINT_GEN_MODELS[0];
+        modelDesc.textContent = tDynamic(`gen.model.${spec.id}.desc`, undefined, spec.description);
+      }
+      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement | null;
+      if (promptInput) {
+        if (document.activeElement !== promptInput && promptInput.value !== controller.aiEditPrompt) {
+          promptInput.value = controller.aiEditPrompt;
+        }
+        promptInput.disabled = controller.isBusy;
+      }
+      const applyBtn = document.getElementById('btn-ai-edit-apply') as HTMLButtonElement | null;
+      if (applyBtn) {
+        applyBtn.disabled = !controller.canApplyAiEdit;
+      }
+    };
+
+    const syncImageExtendControls = (): void => {
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-extend-dir]').forEach((btn) => {
+        const isAct = btn.dataset.extendDir === controller.extendDirection;
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      });
+      const pxInput = document.getElementById('input-extend-px') as HTMLInputElement | null;
+      const slider = document.getElementById('input-extend-slider') as HTMLInputElement | null;
+      if (pxInput && document.activeElement !== pxInput && pxInput.value !== controller.extendPx) {
+        pxInput.value = controller.extendPx;
+      }
+      const parsedPx = controller.getParsedExtendPx();
+      if (slider && document.activeElement !== slider && parsedPx !== null) {
+        slider.value = String(parsedPx);
+      }
+      const readout = document.getElementById('extend-target-readout');
+      if (readout) {
+        const target = controller.getExtendTargetDimensions();
+        readout.textContent = target
+          ? t('toolOptions.extendTargetReadout', {
+              origW: target.origWidth,
+              origH: target.origHeight,
+              newW: target.width,
+              newH: target.height,
+            })
+          : '—';
+      }
+      const modelSelect = document.getElementById('select-extend-model') as HTMLSelectElement | null;
+      if (
+        modelSelect &&
+        document.activeElement !== modelSelect &&
+        modelSelect.value !== controller.extendModelId
+      ) {
+        modelSelect.value = controller.extendModelId;
+      }
+      const modelDesc = document.getElementById('extend-model-desc');
+      if (modelDesc) {
+        const spec = INPAINT_GEN_MODELS.find((m) => m.id === controller.extendModelId) ?? INPAINT_GEN_MODELS[0];
+        modelDesc.textContent = tDynamic(`gen.model.${spec.id}.desc`, undefined, spec.description);
+      }
+      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement | null;
+      if (promptInput) {
+        if (document.activeElement !== promptInput && promptInput.value !== controller.extendPrompt) {
+          promptInput.value = controller.extendPrompt;
+        }
+        promptInput.disabled = controller.isBusy;
+      }
+      const applyBtn = document.getElementById('btn-extend-apply') as HTMLButtonElement | null;
+      if (applyBtn) {
+        applyBtn.disabled = !controller.canApplyImageExtend;
+      }
+    };
 
     const syncColorCorrectionControls = (): void => {
       const hasAny = controller.hasColorAdjustments();
@@ -840,6 +1015,12 @@ function bootstrapStudioApp(): void {
           syncColorCorrectionControls();
         } else if (controller.tool === 'presets') {
           syncPresetControls();
+        } else if (controller.tool === 'generate_image') {
+          syncGenerateControls();
+        } else if (controller.tool === 'ai_edit') {
+          syncAiEditControls();
+        } else if (controller.tool === 'image_extend') {
+          syncImageExtendControls();
         }
       }
       return;
@@ -1403,6 +1584,361 @@ function bootstrapStudioApp(): void {
       return;
     }
 
+    if (controller.tool === 'generate_image') {
+      const keepActive = controller.generateSizeMode === 'keep_aspect';
+      const customActive = controller.generateSizeMode === 'custom';
+      const dims = controller.getParsedGenerateDimensions();
+      const sizeHint = dims
+        ? `${dims.width}×${dims.height}`
+        : `${controller.generateWidth || '?'}×${controller.generateHeight || '?'}`;
+      const selectedModel =
+        GENERATE_MODELS.find((m) => m.id === controller.generateModelId) ?? GENERATE_MODELS[0];
+      const modelOptionsHtml = GENERATE_MODELS.map((m) => {
+        const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
+        return `<option value="${escapeHtml(m.id)}" ${m.id === controller.generateModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+      }).join('');
+
+      toolOptionsEl.innerHTML = `
+        <div class="gen-tool-panel" data-gen-panel="generate_image">
+          <div class="gen-tool-header">
+            <div class="gen-tool-title-meta">
+              <span class="field-label">${escapeHtml(t('toolOptions.generateTitle'))}</span>
+              <span id="generate-size-label" class="muted-meta">${escapeHtml(t('toolOptions.generateSizeLabel', { hint: sizeHint }))}</span>
+            </div>
+            <div class="gen-tool-controls-row">
+              <div class="btn-group resize-presets" role="group" aria-label="${escapeHtml(t('toolOptions.resizeModesAria'))}">
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-preset ${keepActive ? 'active' : ''}"
+                  data-generate-mode="keep_aspect"
+                  title="${escapeHtml(t('toolOptions.resizeKeepAspectTitle'))}"
+                  aria-label="${escapeHtml(t('toolOptions.keepAspect'))}"
+                  aria-pressed="${keepActive ? 'true' : 'false'}"
+                >
+                  ${SVG_KEEP_ASPECT}
+                  <span>${escapeHtml(t('toolOptions.keepAspect'))}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-preset ${customActive ? 'active' : ''}"
+                  data-generate-mode="custom"
+                  title="${escapeHtml(t('toolOptions.resizeCustomTitle'))}"
+                  aria-label="${escapeHtml(t('toolOptions.custom'))}"
+                  aria-pressed="${customActive ? 'true' : 'false'}"
+                >
+                  ${SVG_CUSTOM_CROP}
+                  <span>${escapeHtml(t('toolOptions.custom'))}</span>
+                </button>
+              </div>
+              <div class="resize-dims-group">
+                <input id="input-gen-w" class="glass-input num" type="number" min="${GEN_MIN_DIM}" max="${GEN_MAX_DIM}" placeholder="W" value="${escapeHtml(controller.generateWidth)}" aria-label="${escapeHtml(t('toolOptions.generateWidthAria'))}" />
+                <span class="muted-meta">×</span>
+                <input id="input-gen-h" class="glass-input num" type="number" min="${GEN_MIN_DIM}" max="${GEN_MAX_DIM}" placeholder="H" value="${escapeHtml(controller.generateHeight)}" aria-label="${escapeHtml(t('toolOptions.generateHeightAria'))}" />
+              </div>
+              <div class="gen-model-wrap">
+                <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
+                <select id="select-gen-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
+                  ${modelOptionsHtml}
+                </select>
+                <span id="gen-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
+              </div>
+              <button
+                id="btn-gen-run"
+                type="button"
+                class="btn btn-process-primary btn-toolbar-action"
+                ${!controller.canGenerateImage ? 'disabled' : ''}
+                title="${escapeHtml(t('toolOptions.generateButtonTitle'))}"
+              >
+                ${escapeHtml(t('toolOptions.generateButton'))}
+              </button>
+            </div>
+          </div>
+          <div class="gen-prompt-wrap">
+            <div class="gen-prompt-header">
+              <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
+              <span class="badge badge-subtle gen-prompt-req">${escapeHtml(t('toolOptions.promptRequiredBadge'))}</span>
+            </div>
+            <textarea
+              id="input-gen-prompt"
+              class="glass-input gen-prompt-input"
+              rows="1"
+              placeholder="${escapeHtml(t('toolOptions.generatePromptPlaceholder'))}"
+              aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
+              ${controller.isBusy ? 'disabled' : ''}
+            >${escapeHtml(controller.generatePrompt)}</textarea>
+          </div>
+        </div>
+      `;
+
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-generate-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextMode = btn.dataset.generateMode as ResizeMode | undefined;
+          if (nextMode) {
+            controller.setGenerateSizeMode(nextMode);
+          }
+        });
+      });
+
+      const wInput = document.getElementById('input-gen-w') as HTMLInputElement;
+      const hInput = document.getElementById('input-gen-h') as HTMLInputElement;
+      wInput.addEventListener('input', () => {
+        controller.setGenerateWidthInput(wInput.value);
+      });
+      hInput.addEventListener('input', () => {
+        controller.setGenerateHeightInput(hInput.value);
+      });
+      wInput.addEventListener('blur', () => {
+        controller.normalizeGenerateDimensions();
+      });
+      hInput.addEventListener('blur', () => {
+        controller.normalizeGenerateDimensions();
+      });
+
+      const modelSelect = document.getElementById('select-gen-model') as HTMLSelectElement;
+      modelSelect.addEventListener('change', () => {
+        controller.setGenerateModelId(modelSelect.value as GenerativeGenerateModelId);
+      });
+
+      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
+      promptInput.addEventListener('input', () => {
+        controller.setGeneratePrompt(promptInput.value);
+      });
+
+      document.getElementById('btn-gen-run')?.addEventListener('click', async () => {
+        try {
+          await controller.generateImage();
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      return;
+    }
+
+    if (controller.tool === 'ai_edit') {
+      const selectedModel =
+        INPAINT_GEN_MODELS.find((m) => m.id === controller.aiEditModelId) ?? INPAINT_GEN_MODELS[0];
+      const modelOptionsHtml = INPAINT_GEN_MODELS.map((m) => {
+        const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
+        return `<option value="${escapeHtml(m.id)}" ${m.id === controller.aiEditModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+      }).join('');
+
+      toolOptionsEl.innerHTML = `
+        <div class="gen-tool-panel" data-gen-panel="ai_edit">
+          <div class="gen-tool-header">
+            <div class="gen-tool-title-meta">
+              <span class="field-label">${escapeHtml(t('toolOptions.aiEditTitle'))}</span>
+              <span class="muted-meta">${escapeHtml(t('toolOptions.aiEditPromptHint'))}</span>
+            </div>
+            <div class="gen-tool-controls-row">
+              <div class="gen-model-wrap">
+                <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
+                <select id="select-ai-edit-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
+                  ${modelOptionsHtml}
+                </select>
+                <span id="ai-edit-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
+              </div>
+              <button
+                id="btn-ai-edit-apply"
+                type="button"
+                class="btn btn-process-primary btn-toolbar-action"
+                ${!controller.canApplyAiEdit ? 'disabled' : ''}
+                title="${escapeHtml(t('toolOptions.aiEditApplyTitle'))}"
+              >
+                ${escapeHtml(t('toolOptions.apply'))}
+              </button>
+            </div>
+          </div>
+          <div id="ai-edit-mask-banner" class="gen-mask-banner" role="status">
+            <svg class="gen-mask-banner-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            <span id="ai-edit-mask-text" class="gen-mask-banner-text"></span>
+            <button id="btn-ai-edit-mask-action" type="button" class="btn btn-open-mask-tab"></button>
+          </div>
+          <div class="gen-prompt-wrap">
+            <div class="gen-prompt-header">
+              <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
+              <span class="badge badge-subtle gen-prompt-req">${escapeHtml(t('toolOptions.promptRequiredBadge'))}</span>
+            </div>
+            <textarea
+              id="input-gen-prompt"
+              class="glass-input gen-prompt-input"
+              rows="1"
+              placeholder="${escapeHtml(t('toolOptions.aiEditPromptPlaceholder'))}"
+              aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
+              ${controller.isBusy ? 'disabled' : ''}
+            >${escapeHtml(controller.aiEditPrompt)}</textarea>
+          </div>
+        </div>
+      `;
+
+      syncAiEditControls();
+
+      document.getElementById('btn-ai-edit-mask-action')?.addEventListener('click', () => {
+        controller.setSecondaryTab('mask');
+        if (controller.activeFile && !controller.isMaskEnabled()) {
+          controller.setMaskEnabled(true);
+        }
+      });
+
+      const modelSelect = document.getElementById('select-ai-edit-model') as HTMLSelectElement;
+      modelSelect.addEventListener('change', () => {
+        controller.setAiEditModelId(modelSelect.value as GenerativeInpaintModelId);
+      });
+
+      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
+      promptInput.addEventListener('input', () => {
+        controller.setAiEditPrompt(promptInput.value);
+      });
+
+      document.getElementById('btn-ai-edit-apply')?.addEventListener('click', async () => {
+        try {
+          await controller.processCurrent();
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      return;
+    }
+
+    if (controller.tool === 'image_extend') {
+      const selectedModel =
+        INPAINT_GEN_MODELS.find((m) => m.id === controller.extendModelId) ?? INPAINT_GEN_MODELS[0];
+      const modelOptionsHtml = INPAINT_GEN_MODELS.map((m) => {
+        const label = tDynamic(`gen.model.${m.id}.label`, undefined, m.label);
+        return `<option value="${escapeHtml(m.id)}" ${m.id === controller.extendModelId ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+      }).join('');
+      const dirButtonsHtml = EXTEND_DIRECTIONS.map((dir) => {
+        const isAct = controller.extendDirection === dir;
+        const dirLabel = tDynamic(`toolOptions.extendDirection.${dir}`, undefined, dir);
+        return `
+          <button
+            type="button"
+            class="btn btn-ghost btn-preset ${isAct ? 'active' : ''}"
+            data-extend-dir="${escapeHtml(dir)}"
+            aria-pressed="${isAct ? 'true' : 'false'}"
+            title="${escapeHtml(dirLabel)}"
+          >
+            ${renderExtendDirIcon(dir)}
+            <span>${escapeHtml(dirLabel)}</span>
+          </button>
+        `;
+      }).join('');
+      const parsedPx = controller.getParsedExtendPx() ?? 256;
+
+      toolOptionsEl.innerHTML = `
+        <div class="gen-tool-panel" data-gen-panel="image_extend">
+          <div class="gen-tool-header">
+            <div class="gen-tool-title-meta">
+              <span class="field-label">${escapeHtml(t('toolOptions.extendTitle'))}</span>
+              <span class="muted-meta">${escapeHtml(t('toolOptions.extendAutoMaskHint'))}</span>
+            </div>
+            <div class="gen-tool-controls-row">
+              <div class="btn-group extend-directions-group" role="group" aria-label="${escapeHtml(t('toolOptions.extendDirectionAria'))}">
+                ${dirButtonsHtml}
+              </div>
+              <div class="extend-size-group">
+                <span class="field-label">${escapeHtml(t('toolOptions.extendSizeLabel'))}</span>
+                <input
+                  id="input-extend-px"
+                  class="glass-input num"
+                  type="number"
+                  min="${EXTEND_MIN_PX}"
+                  max="${EXTEND_MAX_PX}"
+                  value="${escapeHtml(controller.extendPx)}"
+                  aria-label="${escapeHtml(t('toolOptions.extendSizeAria'))}"
+                />
+                <input
+                  id="input-extend-slider"
+                  class="extend-size-slider"
+                  type="range"
+                  min="${EXTEND_MIN_PX}"
+                  max="${EXTEND_MAX_PX}"
+                  step="8"
+                  value="${parsedPx}"
+                  aria-label="${escapeHtml(t('toolOptions.extendSizeAria'))}"
+                />
+                <span id="extend-target-readout" class="badge badge-subtle extend-target-readout">—</span>
+              </div>
+              <div class="gen-model-wrap">
+                <span class="field-label">${escapeHtml(t('toolOptions.aiModelLabel'))}</span>
+                <select id="select-extend-model" class="glass-input gen-model-select" aria-label="${escapeHtml(t('toolOptions.aiModelAria'))}">
+                  ${modelOptionsHtml}
+                </select>
+                <span id="extend-model-desc" class="gen-model-desc muted-meta">${escapeHtml(tDynamic(`gen.model.${selectedModel.id}.desc`, undefined, selectedModel.description))}</span>
+              </div>
+              <button
+                id="btn-extend-apply"
+                type="button"
+                class="btn btn-process-primary btn-toolbar-action"
+                ${!controller.canApplyImageExtend ? 'disabled' : ''}
+                title="${escapeHtml(t('toolOptions.extendApplyTitle'))}"
+              >
+                ${escapeHtml(t('toolOptions.apply'))}
+              </button>
+            </div>
+          </div>
+          <div class="gen-prompt-wrap">
+            <div class="gen-prompt-header">
+              <span class="field-label">${escapeHtml(t('toolOptions.promptLabel'))}</span>
+              <span class="badge badge-subtle gen-prompt-opt">${escapeHtml(t('toolOptions.promptOptionalBadge'))}</span>
+            </div>
+            <textarea
+              id="input-gen-prompt"
+              class="glass-input gen-prompt-input"
+              rows="1"
+              placeholder="${escapeHtml(t('toolOptions.extendPromptPlaceholder'))}"
+              aria-label="${escapeHtml(t('toolOptions.promptLabel'))}"
+              ${controller.isBusy ? 'disabled' : ''}
+            >${escapeHtml(controller.extendPrompt)}</textarea>
+          </div>
+        </div>
+      `;
+
+      syncImageExtendControls();
+
+      toolOptionsEl.querySelectorAll<HTMLButtonElement>('[data-extend-dir]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const dir = btn.dataset.extendDir as ExtendDirection | undefined;
+          if (dir) {
+            controller.setExtendDirection(dir);
+          }
+        });
+      });
+
+      const pxInput = document.getElementById('input-extend-px') as HTMLInputElement;
+      const sliderInput = document.getElementById('input-extend-slider') as HTMLInputElement;
+      pxInput.addEventListener('input', () => {
+        controller.setExtendPxInput(pxInput.value);
+      });
+      pxInput.addEventListener('blur', () => {
+        controller.normalizeExtendPxInput();
+      });
+      sliderInput.addEventListener('input', () => {
+        controller.setExtendPxInput(sliderInput.value);
+      });
+
+      const modelSelect = document.getElementById('select-extend-model') as HTMLSelectElement;
+      modelSelect.addEventListener('change', () => {
+        controller.setExtendModelId(modelSelect.value as GenerativeInpaintModelId);
+      });
+
+      const promptInput = document.getElementById('input-gen-prompt') as HTMLTextAreaElement;
+      promptInput.addEventListener('input', () => {
+        controller.setExtendPrompt(promptInput.value);
+      });
+
+      document.getElementById('btn-extend-apply')?.addEventListener('click', async () => {
+        try {
+          await controller.processCurrent();
+        } catch (err: any) {
+          showToast(err?.message || String(err), true);
+        }
+      });
+      return;
+    }
+
     // resize: mutually exclusive [Keep aspect, Custom] + inline W × H inputs
     const keepActive = controller.resizeMode === 'keep_aspect';
     const customActive = controller.resizeMode === 'custom';
@@ -1787,6 +2323,91 @@ function bootstrapStudioApp(): void {
     </div>
   `;
 
+  const renderImageExtendOverlayMarkup = (): string => `
+    <div class="image-extend-overlay" id="image-extend-overlay" hidden>
+      <div class="extend-zone-box" id="extend-zone-box">
+        <span class="extend-zone-badge" id="extend-zone-badge"></span>
+      </div>
+    </div>
+  `;
+
+  const updateImageExtendOverlay = (frame: HTMLElement): void => {
+    const overlay = document.getElementById('image-extend-overlay');
+    const zoneBox = document.getElementById('extend-zone-box');
+    const badgeEl = document.getElementById('extend-zone-badge');
+
+    frame.style.marginLeft = '';
+    frame.style.marginRight = '';
+    frame.style.marginTop = '';
+    frame.style.marginBottom = '';
+
+    if (!overlay || !zoneBox) return;
+
+    if (
+      controller.tool !== 'image_extend' ||
+      currentNaturalWidth <= 0 ||
+      currentNaturalHeight <= 0
+    ) {
+      overlay.hidden = true;
+      frame.classList.remove('is-extend-active');
+      return;
+    }
+
+    const extendPx = controller.getParsedExtendPx() ?? 0;
+    const scaledPx = Math.max(0, Math.round(extendPx * currentEffectiveScale));
+    if (extendPx <= 0 || scaledPx <= 0) {
+      overlay.hidden = true;
+      frame.classList.remove('is-extend-active');
+      return;
+    }
+
+    const dir = controller.extendDirection;
+    frame.classList.add('is-extend-active');
+    overlay.hidden = false;
+    zoneBox.dataset.extendDir = dir;
+
+    zoneBox.style.left = '';
+    zoneBox.style.right = '';
+    zoneBox.style.top = '';
+    zoneBox.style.bottom = '';
+    zoneBox.style.width = '';
+    zoneBox.style.height = '';
+
+    if (dir === 'left') {
+      frame.style.marginLeft = `${scaledPx}px`;
+      zoneBox.style.top = '0';
+      zoneBox.style.bottom = '0';
+      zoneBox.style.left = `-${scaledPx}px`;
+      zoneBox.style.width = `${scaledPx}px`;
+    } else if (dir === 'right') {
+      frame.style.marginRight = `${scaledPx}px`;
+      zoneBox.style.top = '0';
+      zoneBox.style.bottom = '0';
+      zoneBox.style.right = `-${scaledPx}px`;
+      zoneBox.style.width = `${scaledPx}px`;
+    } else if (dir === 'up') {
+      frame.style.marginTop = `${scaledPx}px`;
+      zoneBox.style.left = '0';
+      zoneBox.style.right = '0';
+      zoneBox.style.top = `-${scaledPx}px`;
+      zoneBox.style.height = `${scaledPx}px`;
+    } else {
+      frame.style.marginBottom = `${scaledPx}px`;
+      zoneBox.style.left = '0';
+      zoneBox.style.right = '0';
+      zoneBox.style.bottom = `-${scaledPx}px`;
+      zoneBox.style.height = `${scaledPx}px`;
+    }
+
+    if (badgeEl) {
+      const dirLabel = tDynamic(`toolOptions.extendDirection.${dir}`, undefined, dir);
+      badgeEl.textContent = t('toolOptions.extendPreviewBadge', {
+        px: extendPx,
+        direction: dirLabel,
+      });
+    }
+  };
+
   let lastRenderedMaskAlphaRef: Uint8Array | null | undefined = undefined;
 
   const hideMaskCursorPreview = (): void => {
@@ -1797,6 +2418,7 @@ function bootstrapStudioApp(): void {
     const active = controller.activeFile;
     if (
       !active ||
+      !controller.isManualMaskAllowed() ||
       !controller.isMaskEnabled(active.filename) ||
       spaceKeyDown ||
       isDraggingCropOverlay ||
@@ -1830,6 +2452,7 @@ function bootstrapStudioApp(): void {
     const active = controller.activeFile;
     const enabled = Boolean(
       active &&
+        controller.isManualMaskAllowed() &&
         controller.isMaskEnabled(active.filename) &&
         currentNaturalWidth > 0 &&
         currentNaturalHeight > 0
@@ -1941,6 +2564,7 @@ function bootstrapStudioApp(): void {
 
     frame.style.width = `${renW}px`;
     frame.style.height = `${renH}px`;
+    updateImageExtendOverlay(frame);
 
     if (pendingZoomAnchor) {
       const anchor = pendingZoomAnchor;
@@ -2293,6 +2917,7 @@ function bootstrapStudioApp(): void {
           <canvas class="mask-canvas" id="mask-canvas" hidden></canvas>
           <div class="mask-rect-preview" id="mask-rect-preview" hidden></div>
           ${renderCropOverlayMarkup()}
+          ${renderImageExtendOverlayMarkup()}
         </div>
       `;
 
@@ -2445,7 +3070,11 @@ function bootstrapStudioApp(): void {
 
         const currentActive = controller.activeFile;
         const shouldPanInstead =
-          ev.button === 1 || spaceKeyDown || !currentActive || !controller.isMaskEnabled(currentActive.filename);
+          ev.button === 1 ||
+          spaceKeyDown ||
+          !currentActive ||
+          !controller.isManualMaskAllowed() ||
+          !controller.isMaskEnabled(currentActive.filename);
 
         if (!shouldPanInstead && ev.button === 0 && currentActive && currentNaturalWidth > 0 && currentNaturalHeight > 0) {
           const coords = clientToImageCoords(ev.clientX, ev.clientY);
@@ -2746,7 +3375,11 @@ function bootstrapStudioApp(): void {
 
     studioToolbar.classList.toggle(
       'is-expanded-options',
-      controller.tool === 'color_correction' || controller.tool === 'presets'
+      controller.tool === 'color_correction' ||
+        controller.tool === 'presets' ||
+        controller.tool === 'generate_image' ||
+        controller.tool === 'ai_edit' ||
+        controller.tool === 'image_extend'
     );
     toolButtons.querySelectorAll<HTMLButtonElement>('.tool-tab').forEach((btn) => {
       const isAct = btn.dataset.tool === controller.tool;
@@ -2780,24 +3413,44 @@ function bootstrapStudioApp(): void {
     const neutralColorActive =
       controller.tool === 'color_correction' && !controller.hasColorAdjustments();
     const noPresetSelected = controller.tool === 'presets' && !controller.selectedPresetId;
+    const genPromptMissing =
+      controller.tool === 'generate_image' && !controller.generatePrompt.trim();
+    const genDimsInvalid =
+      controller.tool === 'generate_image' && controller.getParsedGenerateDimensions() === null;
+    const aiEditPromptMissing =
+      controller.tool === 'ai_edit' && !controller.aiEditPrompt.trim();
+    const extendSizeInvalid =
+      controller.tool === 'image_extend' && controller.getParsedExtendPx() === null;
+
     btnProcess.disabled = !controller.canProcessCurrent;
     btnProcess.title = unsupportedActive
       ? t('tooltip.processUnsupported', {
           format: unsupportedActive.activeFormat.toUpperCase(),
         })
-      : maskGuidanceActive.status === 'required_missing'
-        ? t('tooltip.processMask')
-        : neutralColorActive
-          ? t('tooltip.processColor')
-          : noPresetSelected
-            ? t('tooltip.processPreset')
-            : t('controlStrip.processTitle');
+      : genPromptMissing
+        ? t('tooltip.processGeneratePrompt')
+        : genDimsInvalid
+          ? t('tooltip.processGenerateDims', { min: GEN_MIN_DIM, max: GEN_MAX_DIM })
+          : maskGuidanceActive.status === 'required_missing'
+            ? controller.tool === 'ai_edit'
+              ? t('tooltip.processAiEditMask')
+              : t('tooltip.processMask')
+            : aiEditPromptMissing
+              ? t('tooltip.processAiEditPrompt')
+              : extendSizeInvalid
+                ? t('tooltip.processExtendSize', { min: EXTEND_MIN_PX, max: EXTEND_MAX_PX })
+                : neutralColorActive
+                  ? t('tooltip.processColor')
+                  : noPresetSelected
+                    ? t('tooltip.processPreset')
+                    : t('controlStrip.processTitle');
+
     btnProcessAll.disabled = !controller.canProcessAll;
     const unsupportedSelected = controller.selectedFiles
       .map((f) => controller.getUnsupportedToolFormatInfo(controller.tool, f))
       .find((info) => info !== null);
     const missingMaskSelected =
-      controller.tool === 'magic_eraser'
+      controller.tool === 'magic_eraser' || controller.tool === 'ai_edit'
         ? controller.selectedFiles.find((f) => !controller.isMaskActiveAndNonEmpty(f.filename)) ?? null
         : null;
     btnProcessAll.title = unsupportedSelected
@@ -2805,12 +3458,18 @@ function bootstrapStudioApp(): void {
           format: unsupportedSelected.activeFormat.toUpperCase(),
         })
       : missingMaskSelected
-        ? t('tooltip.processAllMask', { filename: missingMaskSelected.filename })
-        : neutralColorActive
-          ? t('tooltip.processAllColor')
-          : noPresetSelected
-            ? t('tooltip.processAllPreset')
-            : t('controlStrip.processAllTitle');
+        ? controller.tool === 'ai_edit'
+          ? t('tooltip.processAllAiEditMask', { filename: missingMaskSelected.filename })
+          : t('tooltip.processAllMask', { filename: missingMaskSelected.filename })
+        : aiEditPromptMissing
+          ? t('tooltip.processAllAiEditPrompt')
+          : extendSizeInvalid
+            ? t('tooltip.processAllExtendSize', { min: EXTEND_MIN_PX, max: EXTEND_MAX_PX })
+            : neutralColorActive
+              ? t('tooltip.processAllColor')
+              : noPresetSelected
+                ? t('tooltip.processAllPreset')
+                : t('controlStrip.processAllTitle');
     btnUndo.disabled = !controller.canUndoAction;
     btnDownloadAll.disabled = !controller.canDownloadAll;
     btnRestoreAll.disabled = !controller.canRestoreAll;
@@ -2892,15 +3551,17 @@ function bootstrapStudioApp(): void {
 
   const syncMaskUi = (): void => {
     const hasFile = Boolean(controller.activeFile);
+    const maskAllowed = controller.isManualMaskAllowed();
     const maskEnabled = controller.isMaskEnabled();
     const hasContent = controller.hasMaskContent();
-    const controlsDisabled = !hasFile || controller.isBusy;
+    const controlsDisabled = !hasFile || !maskAllowed || controller.isBusy;
 
+    maskLockedNote.hidden = maskAllowed;
     btnMaskToggle.disabled = controlsDisabled;
-    btnMaskToggle.classList.toggle('active', maskEnabled);
-    btnMaskToggle.setAttribute('aria-pressed', maskEnabled ? 'true' : 'false');
+    btnMaskToggle.classList.toggle('active', maskAllowed && maskEnabled);
+    btnMaskToggle.setAttribute('aria-pressed', maskAllowed && maskEnabled ? 'true' : 'false');
 
-    btnMaskClear.disabled = !hasFile || !hasContent || controller.isBusy;
+    btnMaskClear.disabled = !hasFile || !maskAllowed || !hasContent || controller.isBusy;
 
     inputMaskSize.disabled = controlsDisabled;
     if (document.activeElement !== inputMaskSize) {

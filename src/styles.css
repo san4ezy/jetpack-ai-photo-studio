@@ -1106,7 +1106,22 @@ body::before {
   color: #ffd7d4;
 }
 
-/* Compact Tabbed Toolbar (no excessive height, <= 180px for compact tools; expands for Color/Presets) */
+.mask-locked-note {
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(255, 159, 10, 0.14);
+  border: 1px solid rgba(255, 179, 64, 0.36);
+  color: #ffe2ad;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.mask-locked-note[hidden] {
+  display: none;
+}
+
+/* Compact Tabbed Toolbar (no excessive height, <= 180px for compact tools; expands for Color/Presets/Generative) */
 .toolbar {
   padding: 8px 12px 10px;
   display: flex;
@@ -1122,27 +1137,19 @@ body::before {
 .tool-tabs {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 3px;
   border-radius: 12px;
   background: rgba(0, 0, 0, 0.28);
   border: 1px solid var(--glass-border);
-  overflow-x: auto;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.tool-tabs::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
 }
 
 .tool-tab {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: max-content;
-  height: 32px;
-  padding: 0 10px;
+  height: 30px;
+  padding: 0 9px;
   border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
@@ -1150,9 +1157,9 @@ body::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   transition: all 0.14s ease;
 }
@@ -1627,6 +1634,176 @@ input[type="range"] {
   font-family: var(--font-mono);
 }
 
+/* Generative AI Tool Panels (Generate, AI Edit, Image Extend) */
+.gen-tool-panel {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gen-tool-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gen-tool-title-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.gen-tool-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gen-model-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.gen-model-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-heading);
+  background: rgba(0, 0, 0, 0.38);
+  cursor: pointer;
+}
+
+.gen-model-desc {
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
+
+.gen-mask-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.gen-mask-banner.is-warning {
+  background: rgba(255, 159, 10, 0.14);
+  border: 1px solid rgba(255, 179, 64, 0.42);
+  color: #ffe2ad;
+}
+
+.gen-mask-banner.is-ready {
+  background: rgba(255, 59, 48, 0.12);
+  border: 1px solid rgba(255, 92, 84, 0.38);
+  color: #ffd7d4;
+}
+
+.gen-mask-banner-icon {
+  flex-shrink: 0;
+}
+
+.gen-mask-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.extend-directions-group {
+  flex-wrap: nowrap;
+}
+
+.extend-size-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.extend-size-group .glass-input.num {
+  width: 58px;
+  height: 28px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  text-align: center;
+}
+
+.extend-size-slider {
+  width: 104px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.extend-target-readout {
+  font-family: var(--font-mono);
+}
+
+.gen-prompt-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gen-prompt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gen-prompt-req {
+  background: rgba(10, 132, 255, 0.18);
+  border: 1px solid rgba(84, 168, 255, 0.4);
+  color: #bfe0ff;
+}
+
+.gen-prompt-opt {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+}
+
+.gen-prompt-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 6px 10px;
+  height: calc(1.45em + 14px);
+  min-height: calc(1.45em + 14px);
+  max-height: calc(1.45em + 14px);
+  overflow-y: hidden;
+  resize: none;
+  transition: height 0.18s ease, max-height 0.18s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.gen-prompt-input:focus {
+  height: calc(8 * 1.45em + 14px);
+  max-height: calc(8 * 1.45em + 14px);
+  overflow-y: auto;
+  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.22);
+}
+
 @media (max-width: 1280px) {
   .color-sliders-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1701,6 +1878,14 @@ input[type="range"] {
   user-select: none;
   -webkit-user-drag: none;
   pointer-events: none;
+}
+
+.single-viewer.is-extend-active {
+  overflow: visible;
+}
+
+.single-viewer.is-extend-active #viewer-base-img {
+  border-radius: 11px;
 }
 
 .single-viewer.is-loupe-active {
@@ -1974,6 +2159,58 @@ input[type="range"] {
   font-family: var(--font-mono);
   pointer-events: none;
   white-space: nowrap;
+}
+
+/* Automatic Extension Zone Preview Overlay for Image Extend */
+.image-extend-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.image-extend-overlay[hidden] {
+  display: none;
+}
+
+.extend-zone-box {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px dashed rgba(255, 76, 66, 0.95);
+  background: rgba(255, 59, 48, 0.32);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+}
+
+.extend-zone-box[data-extend-dir="left"] {
+  border-radius: 12px 0 0 12px;
+}
+
+.extend-zone-box[data-extend-dir="right"] {
+  border-radius: 0 12px 12px 0;
+}
+
+.extend-zone-box[data-extend-dir="up"] {
+  border-radius: 12px 12px 0 0;
+}
+
+.extend-zone-box[data-extend-dir="down"] {
+  border-radius: 0 0 12px 12px;
+}
+
+.extend-zone-badge {
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: rgba(12, 16, 26, 0.84);
+  border: 1px solid rgba(255, 92, 84, 0.56);
+  color: #ffe2e0;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
 }
 
 .image-overlay-actions {

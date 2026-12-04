@@ -1,0 +1,41 @@
+# Tasks
+
+## 1. Manifest, Python Dependencies & Generative Model Catalog
+
+- [x] 1.1 Update `pyproject.toml` and `app.toml` `[python_env].requirements` to add `diffusers`, `transformers`, `accelerate`, and `safetensors`, and update `[hardware]` (`min_ram_mb` / `min_disk_mb`) if needed while keeping `accelerators = ["metal", "cuda", "cpu"]` and `min_vram_mb = 0`; verify with `npm run env:check`, `npm run validate`, and `npm run validate:prod`.
+- [x] 1.2 Declare `[models.sd_turbo]`, `[models.sd_15]`, `[models.sd_15_inpaint]`, and `[models.dreamshaper_8_inpaint]` in `app.toml` (with `name`, `size_bytes`, `approximate = true`, HuggingFace `source`, and `trigger = "on_feature"`) and mirror them in `publishing.json`; verify `jetpack validate . --env dev` and `jetpack validate . --env prod` pass with zero unknown fields.
+
+## 2. Backend Generative Engine & Non-Destructive Pipeline (`pipeline.py`)
+
+- [x] 2.1 Add generative model catalogs (`GENERATE_MODEL_SPECS` with `sd_turbo` and `sd_15`; `INPAINT_GEN_MODEL_SPECS` with `sd_15_inpaint` and `dreamshaper_8_inpaint`), extend `ALL_STUDIO_TOOLS` with `"ai_edit"` and `"image_extend"`, and add localized `en` / `uk` error & label messages in `WORKER_MESSAGES`; verify `get_tool_supported_formats()` includes `"ai_edit"` and `"image_extend"`.
+- [x] 2.2 Implement local `diffusers` lazy loading and single-slot active pipeline cache inside `JETPACK_MODEL_CACHE_DIR` (`HF_HOME`), including `cuda` / `mps` / `cpu` selection, `enable_attention_slicing()`, CPU fallback on GPU errors, and injectable `_generate_runner` / `_generative_inpaint_runner` test hooks; verify cache containment under `JETPACK_MODEL_CACHE_DIR` with unit tests.
+- [x] 2.3 Implement `StudioPipeline.generate_image(...)` to validate non-empty `prompt`, valid `model_id`, positive dimensions (`width`, `height`), and `output_format`, generate at diffusion-aligned resolution and resize cleanly to exact `width × height`, save directly into `working_dir` root (`gen-<slug>-<hex6>.<ext>`) as an `original` record (`version_count = 1`, `active_version_id = "original"`), and record a removable root-file `UndoItem`; verify `list_files()` and subsequent versioned edits on the generated file work identically to uploaded originals.
+- [x] 2.4 Extend `UndoItem` and `undo_last_action()` so undoing a `generate_image` action physically removes the generated root `original` file (and cleans up any empty `output/<stem>/` directory) while rejecting or safely guarding against non-empty downstream versions; verify via unit tests in `tests/test_pipeline.py`.
+- [x] 2.5 Implement `StudioPipeline._tool_ai_edit(...)` validating mandatory non-empty mask, non-empty `prompt`, and valid `model_id`, running prompt-guided `diffusers` inpainting under `_gpu_semaphore`, compositing strictly within the binary mask while preserving outside pixels and source alpha, and saving version `v<NNN>` in `output/<stem>/`; verify mask/prompt rejection and pixel preservation in unit tests.
+- [x] 2.6 Implement `StudioPipeline._tool_image_extend(...)` validating single `extend_direction` (`"left" | "right" | "up" | "down"`), positive bounded `extend_px`, valid `model_id`, and optional `prompt`, constructing the expanded canvas with smooth boundary initialization and automatic binary extension mask, running outpainting under `_gpu_semaphore` while keeping original pixels unmodified, and saving version `v<NNN>` in `output/<stem>/`; verify all 4 directions and empty-prompt continuation in unit tests.
+
+## 3. Worker Opcodes & TypeScript Contract Generation (`worker.py`, `src/jetpack-env.d.ts`)
+
+- [x] 3.1 Add `StudioGenerateMeta` and `StudioGenerateResult` Pydantic models, extend `StudioProcessParams` (`prompt`, `model_id`, `extend_direction`, `extend_px`) and `StudioProcessMeta.tool` (`"ai_edit"`, `"image_extend"`), and implement `@opcode("studio.generate", request=StudioGenerateMeta, response=StudioGenerateResult, binary=False)` with `studio.process.progress` streaming in `worker.py`; verify handler dispatch in Python tests.
+- [x] 3.2 Run `npm run codegen` (`jetpack codegen --worker worker.py --out src/jetpack-env.d.ts --strict`) and `npm run typecheck` to confirm strict TypeScript parity for `studio.generate` and `studio.process`.
+
+## 4. Frontend Controller State & RPC Integration (`src/studio-controller.ts`)
+
+- [x] 4.1 Extend `StudioTool` (`'generate_image' | 'ai_edit' | 'image_extend'`), update `isMaskAwareTool()` (`ai_edit` enabled, `image_extend` excluded from manual mask), add `isManualMaskAllowed()` returning `false` when `tool === 'image_extend'`, and manage per-tool state (`generateSizeMode`, `generateWidth`, `generateHeight`, `generateModelId`, `generatePrompt`, `aiEditModelId`, `aiEditPrompt`, `extendDirection`, `extendPx`, `extendModelId`, `extendPrompt`); verify state transitions and `keep_aspect` / `custom` dimension recalculation in `tests/studio.test.mjs`.
+- [x] 4.2 Update `canProcessCurrent`, `canProcessAll`, `getToolMaskGuidanceInfo()`, `getUnsupportedToolFormatInfo()`, `buildProcessParams()`, and add `generateImage()` calling `client.request('studio.generate', ...)` so `Generate` works with an empty Project Folder, inserts/selects the newly created `original` file, and `AI Edit` / `Image Extend` enforce their validation rules; verify via `tests/studio.test.mjs`.
+
+## 5. Frontend UI, Auto-Expanding Prompt & Image Extend Canvas Preview (`index.html`, `src/main.ts`, `src/styles.css`)
+
+- [x] 5.1 Add toolbar tabs (`Generate`, `AI Edit`, `Image Extend`) in `index.html` with matching SVG icons and i18n keys, and ensure `.tool-tabs` wraps cleanly across the 13 tools without clipping; verify visually and in DOM rendering.
+- [x] 5.2 Render `#tool-options` panels in `src/main.ts` for `generate_image` (Resize-like `Keep aspect` / `Custom` + `W × H`, 2-model selector, 1→8-row prompt `<textarea>`, `Generate` button), `ai_edit` (mask readiness/guidance banner, 2-model selector, 1→8-row prompt `<textarea>`, `Apply` button), and `image_extend` (mutually exclusive 4-direction selector `Left` / `Right` / `Up` / `Down`, `extend_px` input/slider + target size readout, 2-model selector, 1→8-row optional prompt `<textarea>`, `Apply` button) without recreating the `<textarea>` on input; verify `sync...Controls()` preserves focus and cursor.
+- [x] 5.3 Style `.gen-prompt-input` in `src/styles.css` so it spans 100% panel width at `1` row height when unfocused (`overflow-y: hidden`) and expands smoothly to `8` rows height with vertical scroll (`overflow-y: auto`) on `:focus`; verify computed CSS heights and scroll behavior.
+- [x] 5.4 Implement manual mask lockout (`isManualMaskAllowed()`) and `#image-extend-overlay` canvas preview in `src/main.ts` and `src/styles.css` so switching to `Image Extend` disables manual mask drawing/editing (preserving stored mask data for other tools) and displays the directional expansion zone with automatic semi-transparent red mask tint and dimension badge on `#single-viewer`; verify zoom/pan alignment and mask lockout.
+
+## 6. Localization (`locales/en.json`, `locales/uk.json`)
+
+- [x] 6.1 Externalize all new UI strings (tabs, model names/descriptions, size/direction controls, prompt placeholders, validation warnings, progress stages, toast notifications) into `locales/en.json` and `locales/uk.json`; verify strict parity with `npm run i18n:check`.
+
+## 7. Automated Verification & Packaging
+
+- [x] 7.1 Add comprehensive Python tests in `tests/test_pipeline.py` covering `studio.generate` (root `original` file creation, version chaining, `Undo` file deletion, validation errors), `ai_edit` (mask+prompt required, pixel preservation outside mask), `image_extend` (all 4 directions, optional prompt, automatic mask isolation), and `JETPACK_MODEL_CACHE_DIR` containment; run `uv run python -m unittest discover -s tests -v`.
+- [x] 7.2 Add frontend unit tests in `tests/studio.test.mjs` covering `generate_image` (empty folder enabled, size modes, `studio.generate` RPC), `ai_edit` (mask + prompt gating), `image_extend` (single direction, `extend_px`, manual mask lockout, optional prompt), and run `npm test`, `npm run typecheck`, `npm run build`, `npm run validate`, `npm run validate:prod`, and `npm run package`.
