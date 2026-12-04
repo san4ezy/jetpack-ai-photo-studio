@@ -218,6 +218,10 @@ class StudioProcessParams(BaseModel):
     preset_id: Optional[str] = None
     preset_intensity: Optional[float] = None
     preset_options: Optional[Dict[str, Any]] = None
+    prompt: Optional[str] = None
+    model_id: Optional[str] = None
+    extend_direction: Optional[Literal["left", "right", "up", "down"]] = None
+    extend_px: Optional[int] = None
 
 
 class StudioProcessMeta(BaseModel):
@@ -234,6 +238,8 @@ class StudioProcessMeta(BaseModel):
         "watermark_remover",
         "color_correction",
         "presets",
+        "ai_edit",
+        "image_extend",
     ]
     params: Optional[StudioProcessParams] = None
     output_format: Literal[
@@ -268,6 +274,34 @@ class StudioProcessResult(BaseModel):
     processed_files: List[StudioFileEntry]
     processed_count: int
     total_output_versions: int
+    can_undo: bool
+
+
+class StudioGenerateMeta(BaseModel):
+    prompt: str
+    model_id: Literal["sd_turbo", "sd_15"] = "sd_turbo"
+    width: int = 512
+    height: int = 512
+    output_format: Literal[
+        "auto",
+        "png",
+        "jpg",
+        "webp",
+        "avif",
+        "tiff",
+        "gif",
+        "ico",
+        "bmp",
+        "heic",
+        "heif",
+    ] = "auto"
+    job_id: Optional[str] = None
+
+
+class StudioGenerateResult(BaseModel):
+    job_id: str
+    file: StudioFileEntry
+    working_dir: str
     can_undo: bool
 
 
@@ -773,6 +807,56 @@ class PhotoStudioWorker:
         else:
             _run_job()
 
+    @opcode("studio.generate", request=StudioGenerateMeta, response=StudioGenerateResult, binary=False)
+    def handle_generate(
+        self,
+        channel_id: int,
+        correlation_id: Optional[int],
+        raw_payload: bytes,
+        *,
+        async_exec: bool = True,
+    ) -> None:
+        meta, _ = decode_request_payload(raw_payload)
+        prompt = str(meta.get("prompt") or "")
+        model_id = str(meta.get("model_id") or "sd_turbo")
+        width = meta.get("width", 512)
+        height = meta.get("height", 512)
+        output_format = str(meta.get("output_format") or "auto")
+        job_id = str(meta.get("job_id") or uuid.uuid4().hex)
+
+        def _run_job() -> None:
+            try:
+                record = self.pipeline.generate_image(
+                    prompt,
+                    model_id=model_id,
+                    width=width,
+                    height=height,
+                    output_format=output_format,
+                    on_progress=lambda stage, pct: self.emit_process_progress(
+                        channel_id, job_id, "", 0, 1, pct, stage
+                    ),
+                )
+                resp_meta = {
+                    "job_id": job_id,
+                    "file": record.to_metadata_dict(0, len(record.thumbnail_bytes)),
+                    "working_dir": str(self.pipeline.working_dir),
+                    "can_undo": self.pipeline.can_undo,
+                }
+                self._send_frame(
+                    opcode="studio.generate.ok",
+                    payload=encode_envelope(resp_meta, record.thumbnail_bytes),
+                    channel_id=channel_id,
+                    correlation_id=correlation_id,
+                )
+            except Exception as exc:
+                self.send_error(channel_id, correlation_id, str(exc))
+
+        if async_exec:
+            t = threading.Thread(target=_run_job, daemon=True, name=f"studio-gen-{job_id[:8]}")
+            t.start()
+        else:
+            _run_job()
+
     @opcode("studio.restore", request=StudioRestoreMeta, response=StudioRestoreResult, binary=False)
     def handle_restore(
         self,
@@ -868,6 +952,10 @@ class PhotoStudioWorker:
 
             if opcode_name == "studio.process":
                 self.handle_process(channel_id, correlation_id, payload)
+                return True
+
+            if opcode_name == "studio.generate":
+                self.handle_generate(channel_id, correlation_id, payload)
                 return True
 
             if opcode_name == "studio.restore":

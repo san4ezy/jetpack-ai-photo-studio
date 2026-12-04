@@ -23,7 +23,7 @@
   "launch_url": "https://jetpack-ai-photo-studio.vercel.app",
   "poster_url": "https://jetpack-ai-photo-studio.vercel.app/poster.webp",
   "version": "0.3.2",
-  "min_ram_gb": 2.0,
+  "min_ram_gb": 4.0,
   "requires_volumes": false,
   "coming_soon": false,
   "install_size_bytes": 5405900,
@@ -72,6 +72,38 @@
       "size_bytes": 20099337,
       "approximate": false,
       "source": "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/1x-ITF-SkinDiffDetail-Lite-v1.pth",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "sd_turbo",
+      "name": "SD-Turbo (Fast Image Generation)",
+      "size_bytes": 2150000000,
+      "approximate": true,
+      "source": "https://huggingface.co/stabilityai/sd-turbo",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "sd_15",
+      "name": "Stable Diffusion v1.5 (Balanced Image Generation)",
+      "size_bytes": 2500000000,
+      "approximate": true,
+      "source": "https://huggingface.co/sd-legacy/stable-diffusion-v1-5",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "sd_15_inpaint",
+      "name": "Stable Diffusion v1.5 Inpainting (AI Edit & Extend)",
+      "size_bytes": 2500000000,
+      "approximate": true,
+      "source": "https://huggingface.co/sd-legacy/stable-diffusion-inpainting",
+      "trigger": "on_feature"
+    },
+    {
+      "id": "dreamshaper_8_inpaint",
+      "name": "DreamShaper 8 Inpainting (Creative AI Edit & Extend)",
+      "size_bytes": 2500000000,
+      "approximate": true,
+      "source": "https://huggingface.co/Lykon/dreamshaper-8-inpainting",
       "trigger": "on_feature"
     }
   ],

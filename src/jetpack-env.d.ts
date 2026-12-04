@@ -51,6 +51,22 @@ export interface StudioFileEntry {
   versions?: StudioVersionEntry[];
 }
 
+export interface StudioGenerateMeta {
+  prompt: string;
+  model_id?: "sd_turbo" | "sd_15";
+  width?: number;
+  height?: number;
+  output_format?: "auto" | "png" | "jpg" | "webp" | "avif" | "tiff" | "gif" | "ico" | "bmp" | "heic" | "heif";
+  job_id?: string | null;
+}
+
+export interface StudioGenerateResult {
+  job_id: string;
+  file: StudioFileEntry;
+  working_dir: string;
+  can_undo: boolean;
+}
+
 export interface StudioGetImageMeta {
   filename: string;
   variant?: "original" | "output" | "both";
@@ -99,7 +115,7 @@ export interface StudioOpenFolderResult {
 
 export interface StudioProcessMeta {
   filenames: string[];
-  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert" | "magic_eraser" | "watermark_remover" | "color_correction" | "presets";
+  tool: "upscale" | "enhance" | "remove_bg" | "blur_bg" | "crop" | "resize" | "convert" | "magic_eraser" | "watermark_remover" | "color_correction" | "presets" | "ai_edit" | "image_extend";
   params?: StudioProcessParams | null;
   output_format?: "auto" | "png" | "jpg" | "webp" | "avif" | "tiff" | "gif" | "ico" | "bmp" | "heic" | "heif";
   job_id?: string | null;
@@ -134,6 +150,10 @@ export interface StudioProcessParams {
   preset_id?: string | null;
   preset_intensity?: number | null;
   preset_options?: Record<string, unknown> | null;
+  prompt?: string | null;
+  model_id?: string | null;
+  extend_direction?: "left" | "right" | "up" | "down" | null;
+  extend_px?: number | null;
 }
 
 export interface StudioProcessProgress {
@@ -237,6 +257,12 @@ export interface JetPackOpcodeMap {
   "studio.download_zip": {
     meta: Record<string, unknown> | null;
     response: StudioDownloadZipResult;
+    binary: false;
+    stream: false;
+  };
+  "studio.generate": {
+    meta: StudioGenerateMeta;
+    response: StudioGenerateResult;
     binary: false;
     stream: false;
   };
