@@ -179,6 +179,11 @@ class MockStudioClient {
     this.calls = [];
     this.listeners = new Map();
     this._genCounter = 0;
+    this.accelerator = 'mps';
+    this.onnxProviders = ['CoreMLExecutionProvider', 'CPUExecutionProvider'];
+    this.deviceDiagnostics = null;
+    this.nextProcessTelemetry = null;
+    this.nextGenerateTelemetry = null;
     this.openFolderResult = { opened: true, path: '/tmp/app_home', message: null };
     const allFmts = ['png', 'jpg', 'webp', 'avif', 'tiff', 'gif', 'ico', 'bmp', 'heic', 'heif'];
     this.toolSupportedFormats = {
@@ -253,8 +258,26 @@ class MockStudioClient {
     this.listeners.get(opcode).add(cb);
     return () => this.listeners.get(opcode)?.delete(cb);
   }
+  emit(opcode, meta, binary) {
+    const payload = encodeEnvelope(meta, binary);
+    for (const cb of this.listeners.get(opcode) || []) {
+      cb(payload);
+    }
+  }
   async request(opcode, meta, binary) {
     this.calls.push({ opcode, meta, binary });
+    if (opcode === 'studio.get_status') {
+      return {
+        opcode: 'studio.get_status.ok',
+        correlationId: 10,
+        payload: encodeEnvelope({
+          working_dir: '/tmp/app_home',
+          accelerator: this.accelerator,
+          onnx_providers: this.onnxProviders,
+          device_diagnostics: this.deviceDiagnostics,
+        }),
+      };
+    }
     if (opcode === 'studio.list_files') {
       const thumbBlob = new Uint8Array([1, 2, 3, 4]);
       const entries = this.files.map((f) => ({ ...f, thumb_offset: 0, thumb_length: 4 }));
@@ -267,8 +290,9 @@ class MockStudioClient {
             processed_count: this._processedCount(),
             total_output_versions: this._totalOutputVersions(),
             ...this._lastUndoMeta(),
-            accelerator: 'mps',
-            onnx_providers: ['CoreMLExecutionProvider', 'CPUExecutionProvider'],
+            accelerator: this.accelerator,
+            onnx_providers: this.onnxProviders,
+            device_diagnostics: this.deviceDiagnostics,
             tool_supported_formats: this.toolSupportedFormats,
             files: entries,
           },
@@ -452,6 +476,7 @@ class MockStudioClient {
             file: entry,
             working_dir: '/tmp/app_home',
             ...this._lastUndoMeta(),
+            ...(this.nextGenerateTelemetry ?? {}),
           },
           new Uint8Array([1, 2, 3, 4])
         ),
@@ -521,6 +546,7 @@ class MockStudioClient {
           processed_count: this._processedCount(),
           total_output_versions: this._totalOutputVersions(),
           ...this._lastUndoMeta(),
+          ...(this.nextProcessTelemetry ?? {}),
         }),
       };
     }
@@ -2817,5 +2843,178 @@ test('HTML/CSS/main.ts preserve all 012-ui-improvements UI contracts', () => {
   assert.ok(css.includes('.btn-apply-green'));
   assert.ok(css.includes('.btn-tool-footer'));
   assert.ok(css.includes('.project-preloader'));
+});
+
+test('StudioController surfaces startup CPU diagnostic warning once, stores deviceDiagnostics, and supports fetchStatus()', async () => {
+  const notices = [];
+  const ctrl = new StudioController({
+    onNotify: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+
+  const client = new MockStudioClient([makeFileEntry('sample.png', false)]);
+  client.accelerator = 'cpu';
+  client.onnxProviders = ['DmlExecutionProvider', 'CPUExecutionProvider'];
+  client.deviceDiagnostics = {
+    accelerator: 'cpu',
+    torch_version: '2.15.0',
+    torch_cuda_version: null,
+    cuda_available: false,
+    mps_available: false,
+    gpu_name: 'NVIDIA GeForce RTX 3070 Laptop GPU',
+    onnx_available_providers: ['DmlExecutionProvider', 'CPUExecutionProvider'],
+    onnx_selected_providers: ['DmlExecutionProvider', 'CPUExecutionProvider'],
+    jetpack_compute_backend: 'cuda',
+    jetpack_gpu_name: 'NVIDIA GeForce RTX 3070 Laptop GPU',
+    jetpack_gpu_is_discrete: true,
+    fallback_reason: 'torch compiled without CUDA (CPU-only PyTorch wheel installed)',
+  };
+
+  ctrl.setClient(client);
+  await ctrl.refreshFiles(true);
+
+  assert.equal(ctrl.accelerator, 'cpu');
+  assert.equal(ctrl.deviceDiagnostics?.gpu_name, 'NVIDIA GeForce RTX 3070 Laptop GPU');
+  assert.equal(
+    ctrl.deviceDiagnostics?.fallback_reason,
+    'torch compiled without CUDA (CPU-only PyTorch wheel installed)'
+  );
+  assert.equal(notices.filter((n) => n.isError && n.msg.includes('torch compiled without CUDA')).length, 1);
+
+  // Subsequent refreshFiles or fetchStatus with same fallback_reason must not spam duplicate toasts
+  await ctrl.refreshFiles(true);
+  const statusRes = await ctrl.fetchStatus();
+  assert.equal(statusRes?.accelerator, 'cpu');
+  assert.equal(notices.filter((n) => n.isError && n.msg.includes('torch compiled without CUDA')).length, 1);
+
+  // Switching to active CUDA GPU diagnostics clears warning key without emitting error toast
+  client.accelerator = 'cuda';
+  client.deviceDiagnostics = {
+    accelerator: 'cuda',
+    torch_version: '2.15.0+cu132',
+    torch_cuda_version: '13.2',
+    cuda_available: true,
+    mps_available: false,
+    gpu_name: 'NVIDIA GeForce RTX 3070 Laptop GPU',
+    onnx_available_providers: ['CUDAExecutionProvider', 'DmlExecutionProvider', 'CPUExecutionProvider'],
+    onnx_selected_providers: ['CUDAExecutionProvider', 'DmlExecutionProvider', 'CPUExecutionProvider'],
+    jetpack_compute_backend: 'cuda',
+    jetpack_gpu_name: 'NVIDIA GeForce RTX 3070 Laptop GPU',
+    jetpack_gpu_is_discrete: true,
+    fallback_reason: null,
+  };
+  await ctrl.fetchStatus();
+  assert.equal(ctrl.accelerator, 'cuda');
+  assert.equal(ctrl.deviceDiagnostics?.fallback_reason, null);
+  assert.equal(notices.filter((n) => n.isError).length, 1);
+
+  ctrl.dispose();
+});
+
+test('StudioController captures task-level actual_device and fallback_reason across process, generate, and progress stream', async () => {
+  const notices = [];
+  const ctrl = new StudioController({
+    onNotify: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+  });
+
+  const client = new MockStudioClient([makeFileEntry('photo.png', false)]);
+  client.accelerator = 'cuda';
+  client.onnxProviders = ['CUDAExecutionProvider', 'CPUExecutionProvider'];
+  client.deviceDiagnostics = {
+    accelerator: 'cuda',
+    torch_version: '2.15.0+cu132',
+    torch_cuda_version: '13.2',
+    cuda_available: true,
+    mps_available: false,
+    gpu_name: 'NVIDIA GeForce RTX 3070 Laptop GPU',
+    onnx_available_providers: ['CUDAExecutionProvider', 'CPUExecutionProvider'],
+    onnx_selected_providers: ['CUDAExecutionProvider', 'CPUExecutionProvider'],
+    jetpack_compute_backend: 'cuda',
+    jetpack_gpu_name: 'NVIDIA GeForce RTX 3070 Laptop GPU',
+    jetpack_gpu_is_discrete: true,
+    fallback_reason: null,
+  };
+  client.nextProcessTelemetry = {
+    actual_device: 'cpu',
+    fallback_reason: 'VRAM out-of-memory fallback from cuda (spandrel_infer:upscale_x2): CUDA out of memory',
+  };
+
+  ctrl.setClient(client);
+  await ctrl.refreshFiles(true);
+  ctrl.selectSingleFile('photo.png');
+  ctrl.setTool('upscale');
+  await ctrl.applyActiveTool();
+
+  assert.equal(ctrl.lastTaskActualDevice, 'cpu');
+  assert.ok(ctrl.lastTaskFallbackReason?.includes('VRAM out-of-memory fallback'));
+  assert.ok(
+    notices.some(
+      (n) => n.isError && n.msg.includes('Task fell back to CPU') && n.msg.includes('VRAM out-of-memory fallback')
+    )
+  );
+
+  // Verify progress stream updates live telemetry and generateImage also captures fallback telemetry
+  notices.length = 0;
+  client.emit('studio.process.progress', {
+    job_id: 'job-live',
+    filename: 'gen',
+    index: 0,
+    total: 1,
+    percent: 45,
+    stage: 'gpu_fallback',
+    actual_device: 'cpu',
+    fallback_reason: 'CUDA/driver error on cuda (diffusers_t2i:sd_turbo); fell back to CPU',
+  });
+  assert.equal(ctrl.lastTaskActualDevice, 'cpu');
+  assert.ok(ctrl.lastTaskFallbackReason?.includes('CUDA/driver error'));
+
+  client.nextGenerateTelemetry = {
+    actual_device: 'cpu',
+    fallback_reason: 'VRAM out-of-memory fallback from cuda (diffusers_t2i:sd_turbo)',
+  };
+  ctrl.setTool('generate_image');
+  ctrl.setGeneratePrompt('sunset forest');
+  await ctrl.applyActiveTool();
+
+  assert.equal(ctrl.lastTaskActualDevice, 'cpu');
+  assert.ok(ctrl.lastTaskFallbackReason?.includes('diffusers_t2i:sd_turbo'));
+  assert.ok(
+    notices.some((n) => n.isError && n.msg.includes('diffusers_t2i:sd_turbo'))
+  );
+
+  // Stopping worker clears diagnostics and task fallback telemetry
+  ctrl.setWorkerRunning(false, 'terminated');
+  assert.equal(ctrl.deviceDiagnostics, null);
+  assert.equal(ctrl.lastTaskActualDevice, null);
+  assert.equal(ctrl.lastTaskFallbackReason, null);
+
+  ctrl.dispose();
+});
+
+test('HTML, CSS, main.ts, and locales wire device status badge and GPU/CPU diagnostic keys', () => {
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf-8');
+  const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf-8');
+  const mainTs = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf-8');
+  const enJson = JSON.parse(readFileSync(new URL('../locales/en.json', import.meta.url), 'utf-8'));
+  const ukJson = JSON.parse(readFileSync(new URL('../locales/uk.json', import.meta.url), 'utf-8'));
+
+  assert.ok(html.includes('id="device-status-badge"'));
+  assert.ok(css.includes('.device-status-badge.is-gpu'));
+  assert.ok(css.includes('.device-status-badge.is-warning'));
+  assert.ok(mainTs.includes("document.getElementById('device-status-badge')"));
+  assert.ok(mainTs.includes('controller.lastTaskFallbackReason'));
+  assert.ok(mainTs.includes('controller.deviceDiagnostics.fallback_reason'));
+
+  for (const key of [
+    'progress.stage.gpu_fallback',
+    'status.acceleratorCpuTooltip',
+    'status.acceleratorCpuWarning',
+    'status.acceleratorGpuReady',
+    'status.acceleratorGpuTooltip',
+    'toast.cpuStartupWarning',
+    'toast.gpuFallbackTask',
+  ]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(enJson, key), `Missing ${key} in en.json`);
+    assert.ok(Object.prototype.hasOwnProperty.call(ukJson, key), `Missing ${key} in uk.json`);
+  }
 });
 

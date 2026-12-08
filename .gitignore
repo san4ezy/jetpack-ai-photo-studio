@@ -45,6 +45,7 @@ env/
 ENV/
 .env/
 .uv/
+uv.lock
 
 # Packaging
 *.egg-info/

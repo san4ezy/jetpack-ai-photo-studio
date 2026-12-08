@@ -1,6 +1,6 @@
 [project]
 name = "ai-photo-studio"
-version = "0.4.2"
+version = "0.4.3"
 description = "JetPack sandboxed Python worker for AI Photo Studio"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -12,10 +12,12 @@ dependencies = [
     "pillow-heif>=0.18",
     "numpy>=1.26",
     "spandrel>=0.3",
-    "torch>=2.2",
-    "torchvision>=0.17",
-    "rembg[cpu]>=2.0",
-    "onnxruntime>=1.17",
+    "torch>=2.12",
+    "torchvision>=0.25",
+    "rembg>=2.0",
+    "onnxruntime-directml>=1.17; sys_platform == 'win32'",
+    "onnxruntime-gpu>=1.17; sys_platform == 'linux'",
+    "onnxruntime>=1.17; sys_platform == 'darwin'",
     "scipy>=1.11",
     "scikit-image>=0.22",
     "diffusers>=0.30",

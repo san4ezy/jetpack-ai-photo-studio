@@ -1,10 +1,10 @@
 {
   "name": "ai-photo-studio-ui",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "type": "module",
   "scripts": {
-    "sdk:install": "npm install && node -e \"const c=require('child_process');const o={stdio:'inherit'};if(c.spawnSync('uv',['--version'],{stdio:'ignore'}).status===0){c.execSync('uv sync',o)}else{c.execSync('pip install -e .',o)}\"",
+    "sdk:install": "npm install && node -e \"const c=require('child_process');const o={stdio:'inherit'};if(c.spawnSync('uv',['--version'],{stdio:'ignore'}).status===0){c.execSync('uv venv --allow-existing && uv pip install -e .',o)}else{c.execSync('pip install -e .',o)}\"",
     "sdk:update": "jetpack update .",
     "validate": "jetpack validate . --env dev",
     "validate:prod": "jetpack validate . --env prod",
@@ -17,7 +17,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "package": "jetpack validate --env prod && jetpack package . --out dist/oci",
+    "package": "node -e \"const fs=require('fs');if(fs.existsSync('uv.lock')){console.error('Error: uv.lock must not exist before packaging (remove uv.lock so JetPack resolves GPU wheels dynamically).');process.exit(1)}\" && jetpack validate --env prod && jetpack package . --out dist/oci",
     "test": "npx tsc src/codec.ts src/color-engine.ts src/i18n-core.ts src/studio-controller.ts --outDir /tmp/ai-photo-studio-test --target ES2022 --module ESNext --moduleResolution bundler --skipLibCheck && node --test tests/*.test.mjs"
   },
   "dependencies": {

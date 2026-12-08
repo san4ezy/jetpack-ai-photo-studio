@@ -34,6 +34,7 @@ from pipeline import (
     PipelineError,
     StudioFileRecord,
     StudioPipeline,
+    collect_device_diagnostics,
     get_onnx_providers,
     get_torch_device,
     localize_message,
@@ -44,6 +45,28 @@ from pipeline import (
 # ---------------------------------------------------------------------------
 # Typed Opcode Metadata & Response Contracts (inspected by `jetpack codegen`)
 # ---------------------------------------------------------------------------
+
+
+class StudioDeviceDiagnostics(BaseModel):
+    accelerator: str
+    torch_version: Optional[str] = None
+    torch_cuda_version: Optional[str] = None
+    cuda_available: bool = False
+    mps_available: bool = False
+    gpu_name: Optional[str] = None
+    onnx_available_providers: List[str] = []
+    onnx_selected_providers: List[str] = []
+    jetpack_compute_backend: Optional[str] = None
+    jetpack_gpu_name: Optional[str] = None
+    jetpack_gpu_is_discrete: Optional[bool] = None
+    fallback_reason: Optional[str] = None
+
+
+class StudioStatusResult(BaseModel):
+    working_dir: str
+    accelerator: str
+    onnx_providers: List[str]
+    device_diagnostics: StudioDeviceDiagnostics
 
 
 class StudioVersionEntry(BaseModel):
@@ -105,6 +128,7 @@ class StudioListFilesResult(BaseModel):
     last_undo_filenames: List[str] = []
     accelerator: str
     onnx_providers: List[str]
+    device_diagnostics: StudioDeviceDiagnostics
     tool_supported_formats: Dict[str, List[str]]
     files: List[StudioFileEntry]
 
@@ -290,6 +314,8 @@ class StudioProcessProgress(BaseModel):
     total: int
     percent: float
     stage: str
+    actual_device: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 
 class StudioProcessResult(BaseModel):
@@ -300,6 +326,8 @@ class StudioProcessResult(BaseModel):
     can_undo: bool
     last_undo_tool: Optional[str] = None
     last_undo_filenames: List[str] = []
+    actual_device: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 
 class StudioGenerateMeta(BaseModel):
@@ -330,6 +358,8 @@ class StudioGenerateResult(BaseModel):
     can_undo: bool
     last_undo_tool: Optional[str] = None
     last_undo_filenames: List[str] = []
+    actual_device: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 
 class StudioRestoreMeta(BaseModel):
@@ -510,9 +540,44 @@ class PhotoStudioWorker:
                 resolved_home = None
             self.pipeline = StudioPipeline(working_dir=resolved_home, language=resolved_lang)
         self.language = self.pipeline.language
-        self.accelerator = get_torch_device()
-        self.onnx_providers = get_onnx_providers()
+        if hasattr(self.pipeline, "get_device_diagnostics"):
+            diag = self.pipeline.get_device_diagnostics(refresh=True)
+        else:
+            diag = collect_device_diagnostics()
+        self.device_diagnostics: Dict[str, Any] = dict(diag)
+        self.accelerator = str(self.device_diagnostics.get("accelerator") or get_torch_device())
+        selected_onnx = self.device_diagnostics.get("onnx_selected_providers")
+        self.onnx_providers = (
+            list(selected_onnx) if isinstance(selected_onnx, list) and selected_onnx else get_onnx_providers()
+        )
         self._send_lock = threading.Lock()
+
+    def log_startup_diagnostics(self) -> None:
+        d = self.device_diagnostics
+        print(
+            "[PhotoStudio] Device diagnostics: "
+            f"accelerator={d.get('accelerator')}, "
+            f"torch={d.get('torch_version')}, "
+            f"torch_cuda={d.get('torch_cuda_version')}, "
+            f"cuda_available={d.get('cuda_available')}, "
+            f"mps_available={d.get('mps_available')}, "
+            f"gpu_name={d.get('gpu_name')!r}, "
+            f"onnx_available={d.get('onnx_available_providers')}, "
+            f"onnx_selected={d.get('onnx_selected_providers')}, "
+            f"jetpack_backend={d.get('jetpack_compute_backend')!r}, "
+            f"jetpack_gpu_name={d.get('jetpack_gpu_name')!r}, "
+            f"jetpack_gpu_is_discrete={d.get('jetpack_gpu_is_discrete')}, "
+            f"fallback_reason={d.get('fallback_reason')!r}",
+            flush=True,
+        )
+
+    def _get_job_telemetry(self, job_id: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+        getter = getattr(self.pipeline, "get_job_telemetry", None)
+        if callable(getter):
+            res = getter(job_id)
+            if isinstance(res, tuple) and len(res) == 2:
+                return res[0], res[1]
+        return None, None
 
     def _send_frame(
         self,
@@ -547,6 +612,21 @@ class PhotoStudioWorker:
             "last_undo_filenames": last_filenames,
         }
 
+    @opcode("studio.get_status", request=None, response=StudioStatusResult, binary=False)
+    def handle_get_status(self, channel_id: int, correlation_id: Optional[int]) -> None:
+        meta = {
+            "working_dir": str(self.pipeline.working_dir),
+            "accelerator": self.accelerator,
+            "onnx_providers": self.onnx_providers,
+            "device_diagnostics": self.device_diagnostics,
+        }
+        self._send_frame(
+            opcode="studio.get_status.ok",
+            payload=encode_envelope(meta),
+            channel_id=channel_id,
+            correlation_id=correlation_id,
+        )
+
     @opcode("studio.list_files", request=None, response=StudioListFilesResult, binary=False)
     def handle_list_files(self, channel_id: int, correlation_id: Optional[int]) -> None:
         records = self.pipeline.list_files()
@@ -561,6 +641,7 @@ class PhotoStudioWorker:
             **self._undo_summary_fields(),
             "accelerator": self.accelerator,
             "onnx_providers": self.onnx_providers,
+            "device_diagnostics": self.device_diagnostics,
             "tool_supported_formats": self.pipeline.get_tool_supported_formats(),
             "files": entries,
         }
@@ -817,6 +898,7 @@ class PhotoStudioWorker:
         percent: float,
         stage: str,
     ) -> None:
+        actual_device, fallback_reason = self._get_job_telemetry(job_id)
         # Unsolicited stream frame (correlation_id=None) so unary request waits for studio.process.ok
         self._send_frame(
             opcode="studio.process.progress",
@@ -828,6 +910,8 @@ class PhotoStudioWorker:
                     "total": total,
                     "percent": round(float(percent), 2),
                     "stage": stage,
+                    "actual_device": actual_device,
+                    "fallback_reason": fallback_reason,
                 }
             ),
             channel_id=channel_id,
@@ -869,6 +953,7 @@ class PhotoStudioWorker:
                 )
                 entries, thumb_bytes = pack_records_with_thumbnails(records)
                 processed_count, total_output_versions = self.pipeline.get_output_summary()
+                actual_device, fallback_reason = self._get_job_telemetry(job_id)
                 resp_meta = {
                     "job_id": job_id,
                     "processed_files": entries,
@@ -876,6 +961,8 @@ class PhotoStudioWorker:
                     "total_output_versions": total_output_versions,
                     "can_undo": self.pipeline.can_undo,
                     **self._undo_summary_fields(),
+                    "actual_device": actual_device,
+                    "fallback_reason": fallback_reason,
                 }
                 self._send_frame(
                     opcode="studio.process.ok",
@@ -928,12 +1015,15 @@ class PhotoStudioWorker:
                         channel_id, job_id, "", 0, 1, pct, stage
                     ),
                 )
+                actual_device, fallback_reason = self._get_job_telemetry(job_id)
                 resp_meta = {
                     "job_id": job_id,
                     "file": record.to_metadata_dict(0, len(record.thumbnail_bytes)),
                     "working_dir": str(self.pipeline.working_dir),
                     "can_undo": self.pipeline.can_undo,
                     **self._undo_summary_fields(),
+                    "actual_device": actual_device,
+                    "fallback_reason": fallback_reason,
                 }
                 self._send_frame(
                     opcode="studio.generate.ok",
@@ -1020,6 +1110,10 @@ class PhotoStudioWorker:
         payload = frame.payload
 
         try:
+            if opcode_name == "studio.get_status":
+                self.handle_get_status(channel_id, correlation_id)
+                return True
+
             if opcode_name == "studio.list_files":
                 self.handle_list_files(channel_id, correlation_id)
                 return True
@@ -1117,6 +1211,7 @@ def main() -> None:
             f"(working_dir={worker.pipeline.working_dir}, accelerator={worker.accelerator}, language={worker.language})",
             flush=True,
         )
+        worker.log_startup_diagnostics()
         try:
             while True:
                 frame = client.read_frame()

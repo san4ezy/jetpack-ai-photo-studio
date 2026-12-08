@@ -470,6 +470,16 @@ class StudioFileRecord:
         }
 
 
+@dataclass
+class _ExecutionTelemetry:
+    job_id: Optional[str] = None
+    actual_device: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    fallback_triggered: bool = False
+    last_pct: float = 0.0
+    emit_progress: Optional[Callable[[str, float], None]] = None
+
+
 def resolve_working_dir(working_dir: Optional[str | Path] = None) -> Path:
     """Resolves the isolated per-app storage directory (JETPACK_APP_HOME by default)."""
     if working_dir is not None:
@@ -587,6 +597,27 @@ def _build_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+ONNX_PROVIDER_PRIORITY: Tuple[str, ...] = (
+    "CUDAExecutionProvider",
+    "DmlExecutionProvider",
+    "CoreMLExecutionProvider",
+    "CPUExecutionProvider",
+)
+_LAST_LOGGED_ONNX_PROVIDERS: Optional[Tuple[Tuple[str, ...], Tuple[str, ...]]] = None
+
+
+def _parse_optional_bool_env(name: str) -> Optional[bool]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
 def get_torch_device() -> str:
     """Selects best available PyTorch accelerator: cuda -> mps -> cpu."""
     try:
@@ -602,23 +633,148 @@ def get_torch_device() -> str:
     return "cpu"
 
 
-def get_onnx_providers() -> List[str]:
-    """Selects ONNX Runtime execution providers in GPU-first priority order."""
-    preferred = [
-        "CUDAExecutionProvider",
-        "CoreMLExecutionProvider",
-        "CPUExecutionProvider",
-    ]
+def get_onnx_provider_diagnostics(log: bool = False) -> Tuple[List[str], List[str], Optional[str]]:
+    """Inspects available ONNX Runtime providers and selects GPU-first priority order."""
+    global _LAST_LOGGED_ONNX_PROVIDERS
     try:
         import onnxruntime as ort  # type: ignore
 
-        available = set(ort.get_available_providers())
-        selected = [p for p in preferred if p in available]
-        if selected:
-            return selected
-    except Exception:
-        pass
-    return ["CPUExecutionProvider"]
+        available = [str(p) for p in ort.get_available_providers()]
+        avail_set = set(available)
+        selected = [p for p in ONNX_PROVIDER_PRIORITY if p in avail_set]
+        if not selected:
+            selected = ["CPUExecutionProvider"]
+        sig = (tuple(available), tuple(selected))
+        if log or _LAST_LOGGED_ONNX_PROVIDERS != sig:
+            _LAST_LOGGED_ONNX_PROVIDERS = sig
+            print(
+                f"[PhotoStudio] ONNX Runtime providers available={available}, selected={selected}",
+                flush=True,
+            )
+        return selected, available, None
+    except Exception as exc:
+        if log:
+            print(
+                f"[PhotoStudio] ONNX Runtime provider probe failed ({exc}); using CPUExecutionProvider.",
+                flush=True,
+            )
+        return ["CPUExecutionProvider"], [], str(exc)
+
+
+def get_onnx_providers() -> List[str]:
+    """Selects ONNX Runtime execution providers in GPU-first priority order."""
+    selected, _, _ = get_onnx_provider_diagnostics()
+    return selected
+
+
+def collect_device_diagnostics(
+    *,
+    platform_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Collects PyTorch/CUDA/MPS, ONNX Runtime, and JetPack GPU diagnostic metadata."""
+    plat = (platform_override or sys.platform).lower()
+    jp_backend_raw = os.environ.get("JETPACK_COMPUTE_BACKEND")
+    jp_backend = jp_backend_raw.strip().lower() if jp_backend_raw and jp_backend_raw.strip() else None
+    jp_gpu_name_raw = os.environ.get("JETPACK_GPU_NAME")
+    jp_gpu_name = jp_gpu_name_raw.strip() if jp_gpu_name_raw and jp_gpu_name_raw.strip() else None
+    jp_gpu_discrete = _parse_optional_bool_env("JETPACK_GPU_IS_DISCRETE")
+
+    torch_version: Optional[str] = None
+    torch_cuda_version: Optional[str] = None
+    cuda_available = False
+    mps_available = False
+    gpu_name: Optional[str] = None
+    torch_error: Optional[str] = None
+    cuda_error: Optional[str] = None
+
+    try:
+        import torch  # type: ignore
+
+        raw_ver = getattr(torch, "__version__", None)
+        torch_version = str(raw_ver) if raw_ver else None
+        ver_obj = getattr(torch, "version", None)
+        raw_cuda = getattr(ver_obj, "cuda", None) if ver_obj is not None else None
+        torch_cuda_version = str(raw_cuda) if raw_cuda else None
+
+        try:
+            cuda_available = bool(torch.cuda.is_available())
+            if cuda_available:
+                try:
+                    gpu_name = str(torch.cuda.get_device_name(0))
+                except Exception:
+                    gpu_name = jp_gpu_name
+        except Exception as exc:
+            cuda_available = False
+            cuda_error = str(exc)
+
+        if not cuda_available and torch_cuda_version:
+            try:
+                cnt = torch.cuda.device_count()
+                if cnt == 0 and cuda_error is None:
+                    cuda_error = "no CUDA-capable GPU detected by driver"
+            except Exception as exc:
+                if cuda_error is None:
+                    cuda_error = str(exc)
+
+        try:
+            mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+            mps_available = bool(mps_backend is not None and mps_backend.is_available())
+        except Exception:
+            mps_available = False
+    except Exception as exc:
+        torch_error = str(exc)
+
+    if cuda_available:
+        accelerator = "cuda"
+        if not gpu_name:
+            gpu_name = jp_gpu_name
+    elif mps_available:
+        accelerator = "mps"
+        if not gpu_name:
+            gpu_name = jp_gpu_name or "Apple Silicon GPU (MPS)"
+    else:
+        accelerator = "cpu"
+        if not gpu_name:
+            gpu_name = jp_gpu_name
+
+    onnx_selected, onnx_available, _onnx_error = get_onnx_provider_diagnostics(log=True)
+
+    fallback_reason: Optional[str] = None
+    if accelerator == "cpu":
+        gpu_expected = (
+            jp_backend in ("cuda", "metal", "mps", "rocm")
+            or jp_gpu_discrete is True
+            or (plat != "darwin" and jp_backend != "cpu")
+        )
+        if torch_error:
+            fallback_reason = f"PyTorch unavailable: {torch_error}"
+        elif torch_cuda_version is None:
+            if gpu_expected:
+                if plat == "darwin":
+                    fallback_reason = "Apple Silicon MPS backend unavailable; running on CPU"
+                else:
+                    fallback_reason = "torch compiled without CUDA (CPU-only PyTorch wheel installed)"
+        else:
+            detail = f"; {cuda_error}" if cuda_error else ""
+            fallback_reason = (
+                f"CUDA driver/runtime unavailable or version mismatch "
+                f"(torch CUDA {torch_cuda_version}, cuda_available=False{detail})"
+            )
+
+    return {
+        "accelerator": accelerator,
+        "torch_version": torch_version,
+        "torch_cuda_version": torch_cuda_version,
+        "cuda_available": cuda_available,
+        "mps_available": mps_available,
+        "gpu_name": gpu_name,
+        "onnx_available_providers": onnx_available,
+        "onnx_selected_providers": onnx_selected,
+        "jetpack_compute_backend": jp_backend,
+        "jetpack_gpu_name": jp_gpu_name,
+        "jetpack_gpu_is_discrete": jp_gpu_discrete,
+        "fallback_reason": fallback_reason,
+    }
 
 
 def parse_hex_color(raw: str, lang: str = "en") -> Tuple[int, int, int]:
@@ -765,6 +921,129 @@ class StudioPipeline:
                 self._tool_format_overrides[k.strip().lower()] = tuple(
                     normalize_format_name(v) for v in vals
                 )
+        self._telemetry_lock = threading.Lock()
+        self._job_telemetry: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        self._last_telemetry: Tuple[Optional[str], Optional[str]] = (None, None)
+        self._tls = threading.local()
+        self._device_diagnostics: Optional[Dict[str, Any]] = None
+
+    def get_device_diagnostics(self, refresh: bool = False) -> Dict[str, Any]:
+        """Returns cached or freshly probed PyTorch/ONNX/JetPack device diagnostics."""
+        if refresh or self._device_diagnostics is None:
+            self._device_diagnostics = collect_device_diagnostics()
+        return dict(self._device_diagnostics)
+
+    def _startup_cpu_reason(self) -> Optional[str]:
+        diag = self.get_device_diagnostics(refresh=False)
+        if diag.get("accelerator") != "cpu":
+            diag = self.get_device_diagnostics(refresh=True)
+        reason = diag.get("fallback_reason")
+        return str(reason) if reason else None
+
+    def _startup_onnx_cpu_reason(self) -> Optional[str]:
+        diag = self.get_device_diagnostics(refresh=False)
+        selected = diag.get("onnx_selected_providers") or []
+        if selected and selected[0] != "CPUExecutionProvider":
+            diag = self.get_device_diagnostics(refresh=True)
+            selected = diag.get("onnx_selected_providers") or []
+        if selected and selected[0] != "CPUExecutionProvider":
+            return None
+        plat = sys.platform.lower()
+        jp_backend = str(diag.get("jetpack_compute_backend") or "").strip().lower()
+        jp_discrete = diag.get("jetpack_gpu_is_discrete")
+        if plat != "darwin" or jp_backend == "cuda" or jp_discrete is True:
+            avail = diag.get("onnx_available_providers") or []
+            return f"ONNX Runtime GPU provider unavailable (available: {avail or ['CPUExecutionProvider']})"
+        return None
+
+    @staticmethod
+    def _classify_gpu_fallback_reason(source_device: str, exc: Exception, stage: str) -> str:
+        detail = str(exc).strip() or type(exc).__name__
+        lowered = detail.lower()
+        exc_name = type(exc).__name__.lower()
+        if "out of memory" in lowered or "oom" in exc_name or "outofmemory" in exc_name:
+            return f"VRAM out-of-memory fallback from {source_device} ({stage}): {detail}"
+        if "nan" in lowered or "blank" in lowered or "invalid" in lowered:
+            return f"Invalid GPU frame on {source_device} ({stage}); fell back to CPU: {detail}"
+        if "cuda" in lowered or "cudnn" in lowered or "driver" in lowered or "dll" in lowered:
+            return f"CUDA/driver error on {source_device} ({stage}); fell back to CPU: {detail}"
+        return f"GPU error on {source_device} ({stage}); fell back to CPU: {detail}"
+
+    def _begin_job_telemetry(self, job_id: Optional[str]) -> Tuple[_ExecutionTelemetry, Any]:
+        tel = _ExecutionTelemetry(job_id=job_id.strip() if job_id and job_id.strip() else None)
+        prev = getattr(self._tls, "telemetry", None)
+        self._tls.telemetry = tel
+        if tel.job_id:
+            with self._telemetry_lock:
+                self._job_telemetry[tel.job_id] = (None, None)
+        return tel, prev
+
+    def _end_job_telemetry(self, tel: _ExecutionTelemetry, prev: Any) -> None:
+        self._tls.telemetry = prev
+        with self._telemetry_lock:
+            self._last_telemetry = (tel.actual_device, tel.fallback_reason)
+            if tel.job_id:
+                self._job_telemetry[tel.job_id] = (tel.actual_device, tel.fallback_reason)
+
+    def get_job_telemetry(self, job_id: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+        if job_id and job_id.strip():
+            with self._telemetry_lock:
+                if job_id.strip() in self._job_telemetry:
+                    return self._job_telemetry[job_id.strip()]
+        with self._telemetry_lock:
+            return self._last_telemetry
+
+    def _wrap_monotonic_progress(
+        self, emit_fn: Callable[[str, float], None]
+    ) -> Callable[[str, float], None]:
+        tel: Optional[_ExecutionTelemetry] = getattr(self._tls, "telemetry", None)
+        local_last_pct = 0.0
+        if tel is not None:
+            tel.last_pct = 0.0
+
+        def _wrapped(stage: str, pct: float) -> None:
+            nonlocal local_last_pct
+            val = float(pct)
+            if val < local_last_pct:
+                val = local_last_pct
+            else:
+                local_last_pct = val
+            if tel is not None:
+                tel.last_pct = local_last_pct
+            emit_fn(stage, val)
+
+        if tel is not None:
+            tel.emit_progress = _wrapped
+        return _wrapped
+
+    def _record_execution_device(
+        self,
+        device: str,
+        fallback_reason: Optional[str] = None,
+        *,
+        is_fallback: bool = False,
+    ) -> None:
+        tel: Optional[_ExecutionTelemetry] = getattr(self._tls, "telemetry", None)
+        if tel is None:
+            return
+        if is_fallback:
+            tel.actual_device = device
+            tel.fallback_reason = fallback_reason
+            tel.fallback_triggered = True
+        elif not tel.fallback_triggered:
+            tel.actual_device = device
+            if fallback_reason is not None and not tel.fallback_reason:
+                tel.fallback_reason = fallback_reason
+        else:
+            return
+
+        with self._telemetry_lock:
+            self._last_telemetry = (tel.actual_device, tel.fallback_reason)
+            if tel.job_id:
+                self._job_telemetry[tel.job_id] = (tel.actual_device, tel.fallback_reason)
+
+        if is_fallback and tel.emit_progress is not None:
+            tel.emit_progress("gpu_fallback", tel.last_pct)
 
     def _msg(self, key: str, **params: Any) -> str:
         return localize_message(self.language, key, **params)
@@ -829,8 +1108,11 @@ class StudioPipeline:
     def unregister_job(self, job_id: Optional[str]) -> None:
         if not job_id:
             return
+        jid = job_id.strip()
         with self._job_lock:
-            self._active_jobs.pop(job_id.strip(), None)
+            self._active_jobs.pop(jid, None)
+        with self._telemetry_lock:
+            self._job_telemetry.pop(jid, None)
 
     def _check_cancelled(self, cancel_event: Optional[threading.Event]) -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -1913,6 +2195,10 @@ class StudioPipeline:
             self._check_cancelled(cancel_event)
             cached = self._spandrel_models.get(cache_key)
             if cached is not None:
+                if not force_cpu:
+                    self._record_execution_device(
+                        device, self._startup_cpu_reason() if device == "cpu" else None
+                    )
                 return cached, device
 
             model_path = self._download_model_if_needed(
@@ -1927,15 +2213,20 @@ class StudioPipeline:
                 model.eval()
                 self._check_cancelled(cancel_event)
                 self._spandrel_models[cache_key] = model
+                if not force_cpu:
+                    self._record_execution_device(
+                        device, self._startup_cpu_reason() if device == "cpu" else None
+                    )
                 return model, device
             except JobCancelledError:
                 raise
             except Exception as exc:
                 if device != "cpu":
-                    print(
-                        f"[PhotoStudio] Spandrel load on {device} failed ({exc}); falling back to cpu.",
-                        flush=True,
+                    reason = self._classify_gpu_fallback_reason(
+                        device, exc, f"spandrel_load:{model_key}"
                     )
+                    print(f"[PhotoStudio] {reason}", flush=True)
+                    self._record_execution_device("cpu", reason, is_fallback=True)
                     self._check_cancelled(cancel_event)
                     cpu_key = f"{model_key}:cpu"
                     cached_cpu = self._spandrel_models.get(cpu_key)
@@ -1957,8 +2248,12 @@ class StudioPipeline:
     ) -> Image.Image:
         self._check_cancelled(cancel_event)
         if self._spandrel_runner is not None:
+            dev = get_torch_device()
             res = self._spandrel_runner(image, model_key, emit_progress)
             self._check_cancelled(cancel_event)
+            self._record_execution_device(
+                dev, self._startup_cpu_reason() if dev == "cpu" else None
+            )
             return res
 
         import numpy as np  # type: ignore
@@ -2038,10 +2333,11 @@ class StudioPipeline:
             raise
         except Exception as exc:
             if device != "cpu" and not force_cpu:
-                print(
-                    f"[PhotoStudio] Spandrel inference on {device} failed ({exc}); retrying on cpu.",
-                    flush=True,
+                reason = self._classify_gpu_fallback_reason(
+                    device, exc, f"spandrel_infer:{model_key}"
                 )
+                print(f"[PhotoStudio] {reason}", flush=True)
+                self._record_execution_device("cpu", reason, is_fallback=True)
                 return self._run_spandrel_tiled(
                     image, model_key, emit_progress, force_cpu=True, cancel_event=cancel_event
                 )
@@ -2068,6 +2364,12 @@ class StudioPipeline:
         with self._model_lock:
             self._check_cancelled(cancel_event)
             if self._rembg_session is not None and not force_cpu:
+                primary = self._rembg_providers[0] if self._rembg_providers else "CPUExecutionProvider"
+                actual_dev = "cpu" if primary == "CPUExecutionProvider" else primary
+                self._record_execution_device(
+                    actual_dev,
+                    self._startup_onnx_cpu_reason() if actual_dev == "cpu" else None,
+                )
                 return self._rembg_session
             if self._rembg_session is not None and force_cpu and self._rembg_providers == ["CPUExecutionProvider"]:
                 return self._rembg_session
@@ -2075,6 +2377,8 @@ class StudioPipeline:
             import rembg  # type: ignore
 
             providers = ["CPUExecutionProvider"] if force_cpu else get_onnx_providers()
+            primary = providers[0] if providers else "CPUExecutionProvider"
+            actual_dev = "cpu" if primary == "CPUExecutionProvider" else primary
             emit_progress("loading_model", 35.0)
             try:
                 self._check_cancelled(cancel_event)
@@ -2084,6 +2388,11 @@ class StudioPipeline:
                     raise JobCancelledError(self._msg("job_cancelled"))
                 self._rembg_session = session
                 self._rembg_providers = list(providers)
+                if not force_cpu:
+                    self._record_execution_device(
+                        actual_dev,
+                        self._startup_onnx_cpu_reason() if actual_dev == "cpu" else None,
+                    )
             except JobCancelledError:
                 self._cleanup_model_cache_partials()
                 raise
@@ -2092,10 +2401,11 @@ class StudioPipeline:
                     self._cleanup_model_cache_partials()
                     raise JobCancelledError(self._msg("job_cancelled")) from exc
                 if providers != ["CPUExecutionProvider"]:
-                    print(
-                        f"[PhotoStudio] ONNX providers {providers} failed ({exc}); falling back to CPUExecutionProvider.",
-                        flush=True,
+                    reason = self._classify_gpu_fallback_reason(
+                        primary, exc, "rembg_session"
                     )
+                    print(f"[PhotoStudio] {reason}", flush=True)
+                    self._record_execution_device("cpu", reason, is_fallback=True)
                     self._check_cancelled(cancel_event)
                     self._rembg_session = rembg.new_session(
                         "isnet-general-use", providers=["CPUExecutionProvider"]
@@ -2115,8 +2425,15 @@ class StudioPipeline:
     ) -> Image.Image:
         self._check_cancelled(cancel_event)
         if self._rembg_runner is not None:
+            providers = get_onnx_providers()
+            primary = providers[0] if providers else "CPUExecutionProvider"
+            actual_dev = "cpu" if primary == "CPUExecutionProvider" else primary
             res = self._rembg_runner(image, only_mask, emit_progress)
             self._check_cancelled(cancel_event)
+            self._record_execution_device(
+                actual_dev,
+                self._startup_onnx_cpu_reason() if actual_dev == "cpu" else None,
+            )
             return res
 
         import rembg  # type: ignore
@@ -2131,10 +2448,10 @@ class StudioPipeline:
             raise
         except Exception as exc:
             if self._rembg_providers != ["CPUExecutionProvider"]:
-                print(
-                    f"[PhotoStudio] ONNX inference on {self._rembg_providers} failed ({exc}); retrying on CPUExecutionProvider.",
-                    flush=True,
-                )
+                primary = self._rembg_providers[0] if self._rembg_providers else "onnx_gpu"
+                reason = self._classify_gpu_fallback_reason(primary, exc, "rembg_infer")
+                print(f"[PhotoStudio] {reason}", flush=True)
+                self._record_execution_device("cpu", reason, is_fallback=True)
                 session = self._get_rembg_session(
                     emit_progress, force_cpu=True, cancel_event=cancel_event
                 )
@@ -2208,6 +2525,10 @@ class StudioPipeline:
             self._check_cancelled(cancel_event)
             cached = self._inpaint_models.get(cache_key)
             if cached is not None:
+                if not force_cpu:
+                    self._record_execution_device(
+                        device, self._startup_cpu_reason() if device == "cpu" else None
+                    )
                 return cached, device
 
             model_path = self._download_inpaint_model_if_needed(
@@ -2222,15 +2543,18 @@ class StudioPipeline:
                 model.eval()
                 self._check_cancelled(cancel_event)
                 self._inpaint_models[cache_key] = model
+                if not force_cpu:
+                    self._record_execution_device(
+                        device, self._startup_cpu_reason() if device == "cpu" else None
+                    )
                 return model, device
             except JobCancelledError:
                 raise
             except Exception as exc:
                 if device != "cpu":
-                    print(
-                        f"[PhotoStudio] LaMa load on {device} failed ({exc}); falling back to cpu.",
-                        flush=True,
-                    )
+                    reason = self._classify_gpu_fallback_reason(device, exc, "lama_load")
+                    print(f"[PhotoStudio] {reason}", flush=True)
+                    self._record_execution_device("cpu", reason, is_fallback=True)
                     self._check_cancelled(cancel_event)
                     cpu_key = "lama:cpu"
                     cached_cpu = self._inpaint_models.get(cpu_key)
@@ -2410,8 +2734,12 @@ class StudioPipeline:
         orig_rgb = image.convert("RGB")
 
         if self._inpaint_runner is not None:
+            dev = get_torch_device()
             runner_res = self._inpaint_runner(image, strict_mask, emit_progress)
             self._check_cancelled(cancel_event)
+            self._record_execution_device(
+                dev, self._startup_cpu_reason() if dev == "cpu" else None
+            )
             if not isinstance(runner_res, Image.Image):
                 runner_res = Image.open(io.BytesIO(runner_res))
             pred_rgb = runner_res.convert("RGB")
@@ -2449,6 +2777,7 @@ class StudioPipeline:
             # Slightly dilate input mask inside inference ROI so edge halos are cleanly covered
             infer_mask_dilated = infer_mask.filter(ImageFilter.MaxFilter(3))
 
+            device = "cpu" if force_cpu else get_torch_device()
             try:
                 import torch  # type: ignore
                 import torch.nn.functional as F  # type: ignore
@@ -2488,6 +2817,12 @@ class StudioPipeline:
                 raise
             except Exception as exc:
                 if not force_cpu:
+                    if device != "cpu":
+                        reason = self._classify_gpu_fallback_reason(
+                            device, exc, "lama_infer"
+                        )
+                        print(f"[PhotoStudio] {reason}", flush=True)
+                        self._record_execution_device("cpu", reason, is_fallback=True)
                     try:
                         return self._run_inpaint(
                             image,
@@ -2500,10 +2835,9 @@ class StudioPipeline:
                         raise
                     except Exception as cpu_exc:
                         exc = cpu_exc
-                print(
-                    f"[PhotoStudio] LaMa inference unavailable ({exc}); falling back to local harmonic inpaint.",
-                    flush=True,
-                )
+                reason = f"LaMa inference unavailable ({exc}); fell back to local harmonic inpaint."
+                print(f"[PhotoStudio] {reason}", flush=True)
+                self._record_execution_device("cpu", reason, is_fallback=True)
                 emit_progress("processing", 65.0)
                 pred_roi = self._cv_harmonic_inpaint(roi_rgb, roi_mask)
 
@@ -2683,6 +3017,10 @@ class StudioPipeline:
             self._check_cancelled(cancel_event)
             cached = self._diffusers_pipelines.get(cache_key)
             if cached is not None:
+                if not force_cpu:
+                    self._record_execution_device(
+                        device, self._startup_cpu_reason() if device == "cpu" else None
+                    )
                 return cached, spec, device
 
             if self._diffusers_pipelines:
@@ -2761,6 +3099,10 @@ class StudioPipeline:
             try:
                 pipe = _load_for(device, torch_dtype)
                 self._diffusers_pipelines[cache_key] = pipe
+                if not force_cpu:
+                    self._record_execution_device(
+                        device, self._startup_cpu_reason() if device == "cpu" else None
+                    )
                 return pipe, spec, device
             except JobCancelledError:
                 self._cleanup_model_cache_partials()
@@ -2770,10 +3112,11 @@ class StudioPipeline:
                     self._cleanup_model_cache_partials()
                     raise JobCancelledError(self._msg("job_cancelled")) from exc
                 if device != "cpu":
-                    print(
-                        f"[PhotoStudio] Diffusers load on {device} failed ({exc}); falling back to cpu.",
-                        flush=True,
+                    reason = self._classify_gpu_fallback_reason(
+                        device, exc, f"diffusers_load:{model_id}"
                     )
+                    print(f"[PhotoStudio] {reason}", flush=True)
+                    self._record_execution_device("cpu", reason, is_fallback=True)
                     self._check_cancelled(cancel_event)
                     cpu_key = f"{task_kind}:{model_id}:cpu"
                     pipe = _load_for("cpu", torch.float32)
@@ -2832,10 +3175,11 @@ class StudioPipeline:
             raise
         except Exception as exc:
             if device != "cpu" and not force_cpu:
-                print(
-                    f"[PhotoStudio] Diffusers T2I on {device} failed ({exc}); retrying on cpu.",
-                    flush=True,
+                reason = self._classify_gpu_fallback_reason(
+                    device, exc, f"diffusers_t2i:{model_id}"
                 )
+                print(f"[PhotoStudio] {reason}", flush=True)
+                self._record_execution_device("cpu", reason, is_fallback=True)
                 return self._run_diffusers_t2i(
                     prompt,
                     model_id,
@@ -2900,10 +3244,11 @@ class StudioPipeline:
             raise
         except Exception as exc:
             if device != "cpu" and not force_cpu:
-                print(
-                    f"[PhotoStudio] Diffusers inpaint on {device} failed ({exc}); retrying on cpu.",
-                    flush=True,
+                reason = self._classify_gpu_fallback_reason(
+                    device, exc, f"diffusers_inpaint:{model_id}"
                 )
+                print(f"[PhotoStudio] {reason}", flush=True)
+                self._record_execution_device("cpu", reason, is_fallback=True)
                 return self._run_diffusers_inpaint(
                     image_rgb,
                     mask_l,
@@ -2950,7 +3295,7 @@ class StudioPipeline:
         cancel_event: Optional[threading.Event] = None,
     ) -> StudioFileRecord:
         """Generates a new root-level original image from a text prompt using a local AI model."""
-        emit = on_progress or (lambda _stage, _pct: None)
+        raw_emit = on_progress or (lambda _stage, _pct: None)
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
             raise PipelineError(self._msg("prompt_required"))
@@ -2977,6 +3322,9 @@ class StudioPipeline:
         if cancel_event is None:
             own_job_id, cancel_event = self.register_job(job_id)
 
+        tel, prev_tel = self._begin_job_telemetry(job_id or own_job_id)
+        emit = self._wrap_monotonic_progress(raw_emit)
+
         try:
             self._check_cancelled(cancel_event)
             emit("preparing", 5.0)
@@ -2985,8 +3333,12 @@ class StudioPipeline:
             with self._gpu_semaphore:
                 self._check_cancelled(cancel_event)
                 if self._generate_runner is not None:
+                    dev = get_torch_device()
                     raw_out = self._generate_runner(clean_prompt, clean_model, target_w, target_h, emit)
                     self._check_cancelled(cancel_event)
+                    self._record_execution_device(
+                        dev, self._startup_cpu_reason() if dev == "cpu" else None
+                    )
                     if not isinstance(raw_out, Image.Image):
                         raw_out = Image.open(io.BytesIO(raw_out))
                     generated = raw_out.convert("RGB")
@@ -3045,6 +3397,7 @@ class StudioPipeline:
             self._cleanup_working_temp_files()
             raise
         finally:
+            self._end_job_telemetry(tel, prev_tel)
             if own_job_id is not None:
                 self.unregister_job(own_job_id)
 
@@ -3089,10 +3442,14 @@ class StudioPipeline:
         with self._gpu_semaphore:
             self._check_cancelled(cancel_event)
             if self._generative_inpaint_runner is not None:
+                dev = get_torch_device()
                 runner_res = self._generative_inpaint_runner(
                     image, strict_mask, clean_prompt, clean_model, emit_progress
                 )
                 self._check_cancelled(cancel_event)
+                self._record_execution_device(
+                    dev, self._startup_cpu_reason() if dev == "cpu" else None
+                )
                 if not isinstance(runner_res, Image.Image):
                     runner_res = Image.open(io.BytesIO(runner_res))
                 pred_rgb = runner_res.convert("RGB")
@@ -3254,6 +3611,7 @@ class StudioPipeline:
         with self._gpu_semaphore:
             self._check_cancelled(cancel_event)
             if self._generative_inpaint_runner is not None:
+                dev = get_torch_device()
                 runner_input = expanded_rgb
                 if orig_alpha is not None:
                     runner_rgba = expanded_rgb.convert("RGBA")
@@ -3265,6 +3623,9 @@ class StudioPipeline:
                     runner_input, strict_mask, user_prompt, clean_model, emit_progress
                 )
                 self._check_cancelled(cancel_event)
+                self._record_execution_device(
+                    dev, self._startup_cpu_reason() if dev == "cpu" else None
+                )
                 if not isinstance(runner_res, Image.Image):
                     runner_res = Image.open(io.BytesIO(runner_res))
                 pred_rgb = runner_res.convert("RGB")
@@ -3410,6 +3771,11 @@ class StudioPipeline:
                 enhanced = self._run_spandrel_tiled(
                     image, "upscale_x2", emit_progress, cancel_event=cancel_event
                 )
+                tel: Optional[_ExecutionTelemetry] = getattr(self._tls, "telemetry", None)
+                if tel is not None and not tel.fallback_triggered and tel.actual_device == "cpu" and not tel.fallback_reason:
+                    self._record_execution_device(
+                        "cpu", f"enhance_1x unavailable; fell back to upscale_x2 on CPU ({exc})", is_fallback=True
+                    )
             self._check_cancelled(cancel_event)
             if enhanced.size != orig_size:
                 enhanced = enhanced.resize(orig_size, Image.Resampling.LANCZOS)
@@ -4187,7 +4553,7 @@ class StudioPipeline:
         self._check_cancelled(cancel_event)
         opts = dict(params or {})
         tool_name = (tool or "").strip().lower()
-        emit = on_progress or (lambda _stage, _pct: None)
+        raw_emit = on_progress or (lambda _stage, _pct: None)
         mask_buf = bytes(mask_bytes) if mask_bytes is not None and len(mask_bytes) > 0 else None
 
         if tool_name not in ALL_STUDIO_TOOLS:
@@ -4225,73 +4591,87 @@ class StudioPipeline:
                 )
             )
 
-        self._check_cancelled(cancel_event)
-        emit("loading_image", 5.0)
+        own_tel: Optional[Tuple[_ExecutionTelemetry, Any]] = None
+        if getattr(self._tls, "telemetry", None) is None:
+            own_tel = self._begin_job_telemetry(None)
 
-        with Image.open(source_path) as raw_im:
-            image = ImageOps.exif_transpose(raw_im)
-            image.load()
-            image = _normalize_input_image(image)
+        try:
+            emit = self._wrap_monotonic_progress(raw_emit)
+            self._check_cancelled(cancel_event)
+            emit("loading_image", 5.0)
 
-        self._check_cancelled(cancel_event)
-        force_alpha_if_auto = False
-        if tool_name == "upscale":
-            result_img = self._tool_upscale(image, opts, emit, cancel_event=cancel_event)
-        elif tool_name == "enhance":
-            result_img = self._tool_enhance(image, opts, emit, cancel_event=cancel_event)
-        elif tool_name == "remove_bg":
-            result_img, force_alpha_if_auto = self._tool_remove_bg(
-                image, opts, emit, cancel_event=cancel_event
-            )
-        elif tool_name == "blur_bg":
-            result_img = self._tool_blur_bg(image, opts, emit, cancel_event=cancel_event)
-        elif tool_name == "crop":
-            result_img = self._tool_crop(image, opts, emit)
-        elif tool_name == "resize":
-            result_img = self._tool_resize(image, opts, emit)
-        elif tool_name == "magic_eraser":
-            result_img = self._tool_magic_eraser(
-                image, mask_buf, opts, emit, cancel_event=cancel_event
-            )
-        elif tool_name == "watermark_remover":
-            result_img = self._tool_watermark_remover(
-                image, mask_buf, opts, emit, cancel_event=cancel_event
-            )
-        elif tool_name == "color_correction":
-            result_img = self._tool_color_correction(image, opts, emit)
-        elif tool_name == "presets":
-            result_img = self._tool_presets(image, opts, emit)
-        elif tool_name == "ai_edit":
-            result_img = self._tool_ai_edit(
-                image, mask_buf, opts, emit, cancel_event=cancel_event
-            )
-        elif tool_name == "image_extend":
-            result_img = self._tool_image_extend(
-                image, opts, emit, cancel_event=cancel_event
-            )
-        else:
-            emit("converting", 50.0)
-            result_img = image.copy()
+            with Image.open(source_path) as raw_im:
+                image = ImageOps.exif_transpose(raw_im)
+                image.load()
+                image = _normalize_input_image(image)
 
-        self._check_cancelled(cancel_event)
-        emit("saving", 95.0)
-        target, new_version_id = self._save_output_image(
-            orig_path,
-            source_path,
-            result_img,
-            output_format,
-            force_alpha_if_auto=force_alpha_if_auto,
-            cancel_event=cancel_event,
-        )
-        undo_item = UndoItem(
-            filename=orig_path.name,
-            created_version_id=new_version_id,
-            created_path=target,
-            previous_active_version_id=prev_active_id,
-        )
-        record = self._build_file_record(orig_path)
-        emit("complete", 100.0)
-        return record, undo_item
+            self._check_cancelled(cancel_event)
+            force_alpha_if_auto = False
+            if tool_name == "upscale":
+                result_img = self._tool_upscale(image, opts, emit, cancel_event=cancel_event)
+            elif tool_name == "enhance":
+                result_img = self._tool_enhance(image, opts, emit, cancel_event=cancel_event)
+            elif tool_name == "remove_bg":
+                result_img, force_alpha_if_auto = self._tool_remove_bg(
+                    image, opts, emit, cancel_event=cancel_event
+                )
+            elif tool_name == "blur_bg":
+                result_img = self._tool_blur_bg(image, opts, emit, cancel_event=cancel_event)
+            elif tool_name == "crop":
+                self._record_execution_device("cpu", None)
+                result_img = self._tool_crop(image, opts, emit)
+            elif tool_name == "resize":
+                self._record_execution_device("cpu", None)
+                result_img = self._tool_resize(image, opts, emit)
+            elif tool_name == "magic_eraser":
+                result_img = self._tool_magic_eraser(
+                    image, mask_buf, opts, emit, cancel_event=cancel_event
+                )
+            elif tool_name == "watermark_remover":
+                result_img = self._tool_watermark_remover(
+                    image, mask_buf, opts, emit, cancel_event=cancel_event
+                )
+            elif tool_name == "color_correction":
+                self._record_execution_device("cpu", None)
+                result_img = self._tool_color_correction(image, opts, emit)
+            elif tool_name == "presets":
+                self._record_execution_device("cpu", None)
+                result_img = self._tool_presets(image, opts, emit)
+            elif tool_name == "ai_edit":
+                result_img = self._tool_ai_edit(
+                    image, mask_buf, opts, emit, cancel_event=cancel_event
+                )
+            elif tool_name == "image_extend":
+                result_img = self._tool_image_extend(
+                    image, opts, emit, cancel_event=cancel_event
+                )
+            else:
+                self._record_execution_device("cpu", None)
+                emit("converting", 50.0)
+                result_img = image.copy()
+
+            self._check_cancelled(cancel_event)
+            emit("saving", 95.0)
+            target, new_version_id = self._save_output_image(
+                orig_path,
+                source_path,
+                result_img,
+                output_format,
+                force_alpha_if_auto=force_alpha_if_auto,
+                cancel_event=cancel_event,
+            )
+            undo_item = UndoItem(
+                filename=orig_path.name,
+                created_version_id=new_version_id,
+                created_path=target,
+                previous_active_version_id=prev_active_id,
+            )
+            record = self._build_file_record(orig_path)
+            emit("complete", 100.0)
+            return record, undo_item
+        finally:
+            if own_tel is not None:
+                self._end_job_telemetry(own_tel[0], own_tel[1])
 
     def process_file(
         self,
@@ -4342,10 +4722,14 @@ class StudioPipeline:
         if cancel_event is None:
             own_job_id, cancel_event = self.register_job(job_id)
 
+        effective_job_id = (job_id or own_job_id or "").strip() or None
+        tel, prev_tel = self._begin_job_telemetry(effective_job_id)
+
         try:
             self._check_cancelled(cancel_event)
 
             if tool_name in ("resize", "crop", "convert", "color_correction", "presets") and total > 1:
+                self._record_execution_device("cpu", None)
                 lock = threading.Lock()
                 completed = 0
                 max_overall = 0.0
@@ -4457,5 +4841,6 @@ class StudioPipeline:
                         self._undo_stack.append(UndoAction(tool=tool_name, items=tuple(undo_items)))
             return results
         finally:
+            self._end_job_telemetry(tel, prev_tel)
             if own_job_id is not None:
                 self.unregister_job(own_job_id)

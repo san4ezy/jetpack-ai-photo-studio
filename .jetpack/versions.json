@@ -54,5 +54,18 @@
       "windows/amd64": 28533760
     },
     "install_size_approximate": true
+  },
+  {
+    "version": "0.4.3",
+    "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.3",
+    "manifest_sha256": "sha256:6b8e2270948239d737de2e2e16bcf0ec2a70fb09cfaed70ebd782a1050ed4fa3",
+    "published_at": "2026-12-08T08:32:10Z",
+    "install_size_bytes": 28422606,
+    "platform_install_sizes": {
+      "darwin/arm64": 28422606,
+      "linux/amd64": 28422606,
+      "windows/amd64": 28422606
+    },
+    "install_size_approximate": true
   }
 ]

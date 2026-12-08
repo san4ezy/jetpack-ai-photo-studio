@@ -457,6 +457,7 @@ function bootstrapStudioApp(): void {
   const progressSub = document.getElementById('progress-sub')!;
   const btnProgressCancel = document.getElementById('btn-progress-cancel') as HTMLButtonElement;
   const statusLine = document.getElementById('status-line')!;
+  const deviceStatusBadge = document.getElementById('device-status-badge')!;
   const btnRestoreAll = document.getElementById('btn-restore-all') as HTMLButtonElement;
   const btnDownloadAll = document.getElementById('btn-download-all') as HTMLButtonElement;
 
@@ -3693,6 +3694,45 @@ function bootstrapStudioApp(): void {
             total: controller.files.length,
           })
         : t('status.emptyWorkspace');
+    }
+
+    if (!controller.isWorkerRunning) {
+      deviceStatusBadge.hidden = true;
+      deviceStatusBadge.className = 'device-status-badge';
+      deviceStatusBadge.textContent = '';
+      deviceStatusBadge.removeAttribute('title');
+    } else if (controller.lastTaskFallbackReason) {
+      const reason = controller.lastTaskFallbackReason;
+      deviceStatusBadge.hidden = false;
+      deviceStatusBadge.className = 'device-status-badge is-warning';
+      deviceStatusBadge.textContent = t('status.acceleratorCpuWarning', { reason });
+      deviceStatusBadge.title = t('status.acceleratorCpuTooltip', { reason });
+    } else if (
+      controller.deviceDiagnostics?.accelerator === 'cpu' &&
+      controller.deviceDiagnostics.fallback_reason
+    ) {
+      const reason = controller.deviceDiagnostics.fallback_reason;
+      deviceStatusBadge.hidden = false;
+      deviceStatusBadge.className = 'device-status-badge is-warning';
+      deviceStatusBadge.textContent = t('status.acceleratorCpuWarning', { reason });
+      deviceStatusBadge.title = t('status.acceleratorCpuTooltip', { reason });
+    } else if (controller.accelerator === 'cuda' || controller.accelerator === 'mps') {
+      const device =
+        controller.deviceDiagnostics?.gpu_name || controller.accelerator.toUpperCase();
+      const providers =
+        (controller.deviceDiagnostics?.onnx_selected_providers?.length
+          ? controller.deviceDiagnostics.onnx_selected_providers
+          : controller.onnxProviders
+        ).join(', ') || 'CPUExecutionProvider';
+      deviceStatusBadge.hidden = false;
+      deviceStatusBadge.className = 'device-status-badge is-gpu';
+      deviceStatusBadge.textContent = t('status.acceleratorGpuReady', { device });
+      deviceStatusBadge.title = t('status.acceleratorGpuTooltip', { device, providers });
+    } else {
+      deviceStatusBadge.hidden = true;
+      deviceStatusBadge.className = 'device-status-badge';
+      deviceStatusBadge.textContent = '';
+      deviceStatusBadge.removeAttribute('title');
     }
 
     renderToolOptions();
