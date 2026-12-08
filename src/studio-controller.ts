@@ -20,6 +20,7 @@ import type {
   JetPackOpcodeMap,
   StudioCancelResult,
   StudioDeleteVersionResult,
+  StudioDeviceDiagnostics,
   StudioDownloadZipResult,
   StudioFileEntry,
   StudioGenerateResult,
@@ -33,6 +34,7 @@ import type {
   StudioProcessResult,
   StudioRestoreResult,
   StudioSelectVersionResult,
+  StudioStatusResult,
   StudioUndoResult,
   StudioUploadResult,
 } from './jetpack-env.js';
@@ -900,6 +902,8 @@ export type StudioControllerMessageKey =
   | 'toast.converted'
   | 'toast.processed'
   | 'toast.jobCancelled'
+  | 'toast.cpuStartupWarning'
+  | 'toast.gpuFallbackTask'
   | 'toast.restoredSingle'
   | 'toast.restoredAll'
   | 'toast.versionDeleted'
@@ -935,6 +939,8 @@ const DEFAULT_STUDIO_MESSAGES: Record<StudioControllerMessageKey, string> = {
   'toast.converted': 'Converted {count} image(s) to {format}.',
   'toast.processed': 'Processed {count} image(s) with {tool}.',
   'toast.jobCancelled': 'Processing cancelled.',
+  'toast.cpuStartupWarning': 'Running on CPU instead of GPU: {reason}',
+  'toast.gpuFallbackTask': 'Task fell back to CPU: {reason}',
   'toast.restoredSingle': "Restored '{filename}' to original.",
   'toast.restoredAll': 'Restored {count} image(s) to original.',
   'toast.versionDeleted': "Deleted version {version} of '{filename}'.",
@@ -1034,6 +1040,9 @@ export class StudioController {
   public workingDir: string = '';
   public accelerator: string = 'cpu';
   public onnxProviders: string[] = ['CPUExecutionProvider'];
+  public deviceDiagnostics: StudioDeviceDiagnostics | null = null;
+  public lastTaskActualDevice: string | null = null;
+  public lastTaskFallbackReason: string | null = null;
   public toolSupportedFormats: Record<string, string[]> = {};
   public activeFilename: string | null = null;
   public selectionMode: 'none' | 'selecting' = 'none';
@@ -1105,6 +1114,7 @@ export class StudioController {
   public maskShape: MaskBrushShape = 'circle';
 
   private cancelRequested: boolean = false;
+  private lastStartupWarningKey: string | null = null;
   private lastAppliedToolSnapshot = new Map<StudioTool, string>();
   private fileMasks = new Map<string, StudioFileMaskState>();
   private activePreview: StudioPreviewUrls | null = null;
@@ -1130,6 +1140,19 @@ export class StudioController {
     params?: Record<string, string | number | boolean>
   ): string {
     return this.translator(key, params);
+  }
+
+  private applyDeviceDiagnostics(diag?: StudioDeviceDiagnostics | null): void {
+    this.deviceDiagnostics = diag ?? null;
+    if (diag && diag.accelerator === 'cpu' && diag.fallback_reason) {
+      const warnKey = `${diag.accelerator}|${diag.fallback_reason}`;
+      if (this.lastStartupWarningKey !== warnKey) {
+        this.lastStartupWarningKey = warnKey;
+        this.toast(this.tr('toast.cpuStartupWarning', { reason: diag.fallback_reason }), true);
+      }
+    } else {
+      this.lastStartupWarningKey = null;
+    }
   }
 
   public setProjectOpening(opening: boolean): void {
@@ -1159,6 +1182,12 @@ export class StudioController {
         try {
           const { meta } = decodeEnvelope<StudioProcessProgress>(payload);
           this.progress = meta;
+          if (meta.actual_device !== undefined) {
+            this.lastTaskActualDevice = meta.actual_device ?? null;
+          }
+          if (meta.fallback_reason !== undefined) {
+            this.lastTaskFallbackReason = meta.fallback_reason ?? null;
+          }
           this.notify();
         } catch {
           // Ignore malformed progress frames
@@ -1176,6 +1205,10 @@ export class StudioController {
       this.lastUndoFilenames = [];
       this.totalOutputVersions = 0;
       this.toolSupportedFormats = {};
+      this.deviceDiagnostics = null;
+      this.lastTaskActualDevice = null;
+      this.lastTaskFallbackReason = null;
+      this.lastStartupWarningKey = null;
       this.progress = null;
     }
     this.notify();
@@ -1191,9 +1224,25 @@ export class StudioController {
       this.activeJobId = null;
       this.isUploading = false;
       this.isLoadingFiles = false;
+      this.deviceDiagnostics = null;
+      this.lastTaskActualDevice = null;
+      this.lastTaskFallbackReason = null;
+      this.lastStartupWarningKey = null;
       this.progress = null;
     }
     this.notify();
+  }
+
+  public async fetchStatus(): Promise<StudioStatusResult | null> {
+    if (!this.client || !this.client.isConnected()) return null;
+    const reply = await this.client.request('studio.get_status', null);
+    const { meta } = decodeEnvelope<StudioStatusResult>(reply.payload);
+    this.workingDir = meta.working_dir;
+    this.accelerator = meta.accelerator;
+    this.onnxProviders = meta.onnx_providers;
+    this.applyDeviceDiagnostics(meta.device_diagnostics);
+    this.notify();
+    return meta;
   }
 
   public dispose(): void {
@@ -3287,6 +3336,7 @@ export class StudioController {
       this.workingDir = meta.working_dir;
       this.accelerator = meta.accelerator;
       this.onnxProviders = meta.onnx_providers;
+      this.applyDeviceDiagnostics(meta.device_diagnostics);
       this.toolSupportedFormats = meta.tool_supported_formats ?? {};
       this.applyFileListEntries(
         meta.files,
@@ -3510,6 +3560,8 @@ export class StudioController {
     this.cancelRequested = false;
     this.isCancelling = false;
     this.isProcessing = true;
+    this.lastTaskActualDevice = null;
+    this.lastTaskFallbackReason = null;
     this.progress = {
       job_id: jobId,
       filename: 'gen',
@@ -3540,6 +3592,12 @@ export class StudioController {
         return null;
       }
       const { meta } = decodeEnvelope<StudioGenerateResult>(reply.payload);
+      if (meta.actual_device !== undefined) {
+        this.lastTaskActualDevice = meta.actual_device ?? null;
+      }
+      if (meta.fallback_reason !== undefined) {
+        this.lastTaskFallbackReason = meta.fallback_reason ?? null;
+      }
       this.syncUndoMeta(meta);
       if (this.selectionMode === 'selecting') {
         this.selectionMode = 'none';
@@ -3559,6 +3617,9 @@ export class StudioController {
         this.getToolParamSnapshot('generate_image')
       );
       this.toast(this.tr('toast.generated', { filename: meta.file.filename }));
+      if (meta.fallback_reason) {
+        this.toast(this.tr('toast.gpuFallbackTask', { reason: meta.fallback_reason }), true);
+      }
       return meta.file;
     } catch (err) {
       if (this.isCancellationError(err)) {
@@ -3658,6 +3719,8 @@ export class StudioController {
     this.cancelRequested = false;
     this.isCancelling = false;
     this.isProcessing = true;
+    this.lastTaskActualDevice = null;
+    this.lastTaskFallbackReason = null;
     this.progress = {
       job_id: jobId,
       filename: filenames[0],
@@ -3674,6 +3737,8 @@ export class StudioController {
       let latestLastUndoTool: string | null | undefined;
       let latestLastUndoFilenames: string[] | undefined;
       let latestTotalVersions: number | undefined;
+      let latestActualDevice: string | null | undefined;
+      let latestFallbackReason: string | null | undefined;
 
       if (runPerFileWithMasks) {
         for (let i = 0; i < filenames.length; i += 1) {
@@ -3717,6 +3782,12 @@ export class StudioController {
           if (typeof meta.total_output_versions === 'number') {
             latestTotalVersions = meta.total_output_versions;
           }
+          if (meta.actual_device !== undefined && meta.actual_device !== null) {
+            latestActualDevice = meta.actual_device;
+          }
+          if (meta.fallback_reason) {
+            latestFallbackReason = meta.fallback_reason;
+          }
         }
       } else {
         const singleMask = filenames.length === 1 ? maskPayloads[0] : undefined;
@@ -3745,6 +3816,12 @@ export class StudioController {
         if (typeof meta.total_output_versions === 'number') {
           latestTotalVersions = meta.total_output_versions;
         }
+        if (meta.actual_device !== undefined) {
+          latestActualDevice = meta.actual_device;
+        }
+        if (meta.fallback_reason !== undefined) {
+          latestFallbackReason = meta.fallback_reason;
+        }
       }
 
       if (this.cancelRequested) {
@@ -3761,6 +3838,12 @@ export class StudioController {
       for (const f of processedFiles) {
         this.invalidatePreview(f.filename);
         this.clearVersionThumbCache(f.filename);
+      }
+      if (latestActualDevice !== undefined) {
+        this.lastTaskActualDevice = latestActualDevice ?? null;
+      }
+      if (latestFallbackReason !== undefined) {
+        this.lastTaskFallbackReason = latestFallbackReason ?? null;
       }
       this.syncUndoMeta({
         can_undo: latestCanUndo,
@@ -3804,6 +3887,12 @@ export class StudioController {
               tool: toolToRun,
             })
       );
+      if (this.lastTaskFallbackReason) {
+        this.toast(
+          this.tr('toast.gpuFallbackTask', { reason: this.lastTaskFallbackReason }),
+          true
+        );
+      }
     } catch (err) {
       if (this.isCancellationError(err)) {
         try {

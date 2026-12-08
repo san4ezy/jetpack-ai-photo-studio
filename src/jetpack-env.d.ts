@@ -25,6 +25,21 @@ export interface StudioDeleteVersionResult {
   last_undo_filenames?: string[];
 }
 
+export interface StudioDeviceDiagnostics {
+  accelerator: string;
+  torch_version?: string | null;
+  torch_cuda_version?: string | null;
+  cuda_available?: boolean;
+  mps_available?: boolean;
+  gpu_name?: string | null;
+  onnx_available_providers?: string[];
+  onnx_selected_providers?: string[];
+  jetpack_compute_backend?: string | null;
+  jetpack_gpu_name?: string | null;
+  jetpack_gpu_is_discrete?: boolean | null;
+  fallback_reason?: string | null;
+}
+
 export interface StudioDownloadZipResult {
   filename: string;
   file_count: number;
@@ -78,6 +93,8 @@ export interface StudioGenerateResult {
   can_undo: boolean;
   last_undo_tool?: string | null;
   last_undo_filenames?: string[];
+  actual_device?: string | null;
+  fallback_reason?: string | null;
 }
 
 export interface StudioGetImageMeta {
@@ -118,6 +135,7 @@ export interface StudioListFilesResult {
   last_undo_filenames?: string[];
   accelerator: string;
   onnx_providers: string[];
+  device_diagnostics: StudioDeviceDiagnostics;
   tool_supported_formats: Record<string, string[]>;
   files: StudioFileEntry[];
 }
@@ -178,6 +196,8 @@ export interface StudioProcessProgress {
   total: number;
   percent: number;
   stage: string;
+  actual_device?: string | null;
+  fallback_reason?: string | null;
 }
 
 export interface StudioProcessResult {
@@ -188,6 +208,8 @@ export interface StudioProcessResult {
   can_undo: boolean;
   last_undo_tool?: string | null;
   last_undo_filenames?: string[];
+  actual_device?: string | null;
+  fallback_reason?: string | null;
 }
 
 export interface StudioRestoreMeta {
@@ -216,6 +238,13 @@ export interface StudioSelectVersionResult {
   can_undo: boolean;
   last_undo_tool?: string | null;
   last_undo_filenames?: string[];
+}
+
+export interface StudioStatusResult {
+  working_dir: string;
+  accelerator: string;
+  onnx_providers: string[];
+  device_diagnostics: StudioDeviceDiagnostics;
 }
 
 export interface StudioUndoMeta {
@@ -303,6 +332,12 @@ export interface JetPackOpcodeMap {
   "studio.get_image": {
     meta: StudioGetImageMeta;
     response: StudioGetImageResult;
+    binary: false;
+    stream: false;
+  };
+  "studio.get_status": {
+    meta: Record<string, unknown> | null;
+    response: StudioStatusResult;
     binary: false;
     stream: false;
   };

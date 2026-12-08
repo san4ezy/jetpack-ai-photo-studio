@@ -4,8 +4,8 @@
   "description": "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline.",
   "category": "Utilities",
   "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9z\"/></svg>",
-  "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.2",
-  "manifest_sha256": "sha256:666a390cda2ea6e161e1205cb97bb60935af8cb9f1c6f2b1f24c8ff2829e2436",
+  "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.3",
+  "manifest_sha256": "sha256:6b8e2270948239d737de2e2e16bcf0ec2a70fb09cfaed70ebd782a1050ed4fa3",
   "min_vram_mb": 0,
   "supported_platforms": [
     "darwin/arm64",
@@ -22,15 +22,15 @@
   ],
   "launch_url": "https://jetpack-ai-photo-studio.vercel.app",
   "poster_url": "https://jetpack-ai-photo-studio.vercel.app/poster.webp",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "min_ram_gb": 4.0,
   "requires_volumes": false,
   "coming_soon": false,
-  "install_size_bytes": 28533760,
+  "install_size_bytes": 28422606,
   "platform_install_sizes": {
-    "darwin/arm64": 28533760,
-    "linux/amd64": 28533760,
-    "windows/amd64": 28533760
+    "darwin/arm64": 28422606,
+    "linux/amd64": 28422606,
+    "windows/amd64": 28422606
   },
   "install_size_approximate": true,
   "models": [
@@ -161,6 +161,19 @@
         "darwin/arm64": 28533760,
         "linux/amd64": 28533760,
         "windows/amd64": 28533760
+      },
+      "install_size_approximate": true
+    },
+    {
+      "version": "0.4.3",
+      "oci_reference": "ghcr.io/san4ezy/ai-photo-studio:0.4.3",
+      "manifest_sha256": "sha256:6b8e2270948239d737de2e2e16bcf0ec2a70fb09cfaed70ebd782a1050ed4fa3",
+      "published_at": "2026-12-08T08:32:10Z",
+      "install_size_bytes": 28422606,
+      "platform_install_sizes": {
+        "darwin/arm64": 28422606,
+        "linux/amd64": 28422606,
+        "windows/amd64": 28422606
       },
       "install_size_approximate": true
     }

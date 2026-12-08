@@ -11,7 +11,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest.mock import patch
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +31,10 @@ from pipeline import (  # noqa: E402
     JobCancelledError,
     PipelineError,
     StudioPipeline,
+    collect_device_diagnostics,
     configure_model_cache,
+    get_onnx_provider_diagnostics,
+    get_onnx_providers,
 )
 from worker import PhotoStudioWorker, decode_request_payload  # noqa: E402
 from jetpack_sdk.framing import pack_msgpack  # noqa: E402
@@ -2241,6 +2246,458 @@ class TestUi012Improvements(unittest.TestCase):
                 self.assertEqual(out_im.getpixel((24, 18)), (120, 40, 200, 255))
         finally:
             gen_pipe.close()
+
+
+class TestDeviceDiagnosticsAndFallbackTelemetry(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.work_dir = Path(self.tmp_dir.name) / "ws_diag"
+        self.cache_dir = Path(self.tmp_dir.name) / "cache_diag"
+        self.pipeline = StudioPipeline(
+            working_dir=self.work_dir,
+            model_cache_dir=self.cache_dir,
+        )
+
+    def tearDown(self) -> None:
+        self.pipeline.close()
+        self.tmp_dir.cleanup()
+
+    @staticmethod
+    def _make_fake_ort(providers: list[str]) -> types.ModuleType:
+        mod = types.ModuleType("onnxruntime")
+        mod.get_available_providers = lambda: list(providers)  # type: ignore[attr-defined]
+        return mod
+
+    @staticmethod
+    def _make_fake_torch(
+        *,
+        version: str = "2.15.0",
+        cuda_ver: Optional[str] = None,
+        cuda_avail: bool = False,
+        device_count: int = 0,
+        gpu_name: str = "NVIDIA GeForce RTX 3070 Laptop GPU",
+        mps_avail: bool = False,
+    ) -> types.ModuleType:
+        mod = types.ModuleType("torch")
+        mod.__version__ = version  # type: ignore[attr-defined]
+        mod.version = types.SimpleNamespace(cuda=cuda_ver)  # type: ignore[attr-defined]
+        mod.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+            is_available=lambda: cuda_avail,
+            device_count=lambda: device_count,
+            get_device_name=lambda _idx=0: gpu_name,
+        )
+        mod.backends = types.SimpleNamespace(  # type: ignore[attr-defined]
+            mps=types.SimpleNamespace(is_available=lambda: mps_avail)
+        )
+        return mod
+
+    def test_onnx_providers_priority_and_diagnostics(self) -> None:
+        ort_all = self._make_fake_ort(
+            [
+                "CPUExecutionProvider",
+                "CoreMLExecutionProvider",
+                "DmlExecutionProvider",
+                "CUDAExecutionProvider",
+            ]
+        )
+        with patch.dict(sys.modules, {"onnxruntime": ort_all}):
+            selected = get_onnx_providers()
+            self.assertEqual(
+                selected,
+                [
+                    "CUDAExecutionProvider",
+                    "DmlExecutionProvider",
+                    "CoreMLExecutionProvider",
+                    "CPUExecutionProvider",
+                ],
+            )
+            sel2, avail2, err2 = get_onnx_provider_diagnostics(log=True)
+            self.assertEqual(sel2, selected)
+            self.assertEqual(
+                avail2,
+                [
+                    "CPUExecutionProvider",
+                    "CoreMLExecutionProvider",
+                    "DmlExecutionProvider",
+                    "CUDAExecutionProvider",
+                ],
+            )
+            self.assertIsNone(err2)
+
+        ort_dml = self._make_fake_ort(["CPUExecutionProvider", "DmlExecutionProvider"])
+        with patch.dict(sys.modules, {"onnxruntime": ort_dml}):
+            self.assertEqual(
+                get_onnx_providers(),
+                ["DmlExecutionProvider", "CPUExecutionProvider"],
+            )
+
+        ort_empty = self._make_fake_ort([])
+        with patch.dict(sys.modules, {"onnxruntime": ort_empty}):
+            self.assertEqual(get_onnx_providers(), ["CPUExecutionProvider"])
+
+        with patch.dict(sys.modules, {"onnxruntime": None}):
+            sel_err, avail_err, err_msg = get_onnx_provider_diagnostics()
+            self.assertEqual(sel_err, ["CPUExecutionProvider"])
+            self.assertEqual(avail_err, [])
+            self.assertIsNotNone(err_msg)
+
+    def test_collect_device_diagnostics_variants(self) -> None:
+        ort_cpu = self._make_fake_ort(["CPUExecutionProvider"])
+
+        # 1. Windows + discrete RTX 3070 + PyPI CPU-only torch wheel
+        torch_cpu = self._make_fake_torch(version="2.15.0", cuda_ver=None, cuda_avail=False)
+        env_win_cpu = {
+            "JETPACK_COMPUTE_BACKEND": "cuda",
+            "JETPACK_GPU_NAME": "NVIDIA GeForce RTX 3070 Laptop GPU",
+            "JETPACK_GPU_IS_DISCRETE": "true",
+        }
+        with patch.dict(os.environ, env_win_cpu, clear=False):
+            with patch.dict(sys.modules, {"torch": torch_cpu, "onnxruntime": ort_cpu}):
+                diag = collect_device_diagnostics(platform_override="win32")
+                self.assertEqual(diag["accelerator"], "cpu")
+                self.assertEqual(diag["torch_version"], "2.15.0")
+                self.assertIsNone(diag["torch_cuda_version"])
+                self.assertFalse(diag["cuda_available"])
+                self.assertEqual(diag["gpu_name"], "NVIDIA GeForce RTX 3070 Laptop GPU")
+                self.assertEqual(diag["jetpack_compute_backend"], "cuda")
+                self.assertTrue(diag["jetpack_gpu_is_discrete"])
+                self.assertIn("torch compiled without CUDA", diag["fallback_reason"] or "")
+
+        # 2. CUDA wheel installed, but driver mismatch / cuda_available=False
+        torch_mismatch = self._make_fake_torch(
+            version="2.15.0+cu132",
+            cuda_ver="13.2",
+            cuda_avail=False,
+            device_count=0,
+        )
+        with patch.dict(os.environ, env_win_cpu, clear=False):
+            with patch.dict(sys.modules, {"torch": torch_mismatch, "onnxruntime": ort_cpu}):
+                diag = collect_device_diagnostics(platform_override="win32")
+                self.assertEqual(diag["accelerator"], "cpu")
+                self.assertEqual(diag["torch_cuda_version"], "13.2")
+                self.assertIn("CUDA driver/runtime unavailable", diag["fallback_reason"] or "")
+
+        # 3. Active CUDA GPU on Windows with DirectML ONNX provider
+        torch_cuda = self._make_fake_torch(
+            version="2.15.0+cu132",
+            cuda_ver="13.2",
+            cuda_avail=True,
+            device_count=1,
+            gpu_name="NVIDIA GeForce RTX 3070 Laptop GPU",
+        )
+        ort_dml = self._make_fake_ort(["DmlExecutionProvider", "CPUExecutionProvider"])
+        with patch.dict(os.environ, env_win_cpu, clear=False):
+            with patch.dict(sys.modules, {"torch": torch_cuda, "onnxruntime": ort_dml}):
+                diag = collect_device_diagnostics(platform_override="win32")
+                self.assertEqual(diag["accelerator"], "cuda")
+                self.assertTrue(diag["cuda_available"])
+                self.assertEqual(diag["gpu_name"], "NVIDIA GeForce RTX 3070 Laptop GPU")
+                self.assertEqual(
+                    diag["onnx_selected_providers"],
+                    ["DmlExecutionProvider", "CPUExecutionProvider"],
+                )
+                self.assertIsNone(diag["fallback_reason"])
+
+        # 4. macOS with MPS unavailable reports MPS message rather than CUDA message
+        env_mac = {
+            "JETPACK_COMPUTE_BACKEND": "metal",
+            "JETPACK_GPU_NAME": "Apple M1 Pro",
+            "JETPACK_GPU_IS_DISCRETE": "false",
+        }
+        with patch.dict(os.environ, env_mac, clear=False):
+            with patch.dict(sys.modules, {"torch": torch_cpu, "onnxruntime": ort_cpu}):
+                diag = collect_device_diagnostics(platform_override="darwin")
+                self.assertEqual(diag["accelerator"], "cpu")
+                self.assertIn("MPS backend unavailable", diag["fallback_reason"] or "")
+
+    def test_worker_startup_diagnostics_get_status_and_list_files(self) -> None:
+        mock_diag = {
+            "accelerator": "cpu",
+            "torch_version": "2.15.0",
+            "torch_cuda_version": None,
+            "cuda_available": False,
+            "mps_available": False,
+            "gpu_name": "NVIDIA GeForce RTX 3070 Laptop GPU",
+            "onnx_available_providers": ["DmlExecutionProvider", "CPUExecutionProvider"],
+            "onnx_selected_providers": ["DmlExecutionProvider", "CPUExecutionProvider"],
+            "jetpack_compute_backend": "cuda",
+            "jetpack_gpu_name": "NVIDIA GeForce RTX 3070 Laptop GPU",
+            "jetpack_gpu_is_discrete": True,
+            "fallback_reason": "torch compiled without CUDA (CPU-only PyTorch wheel installed)",
+        }
+        with patch("pipeline.collect_device_diagnostics", return_value=mock_diag):
+            self.pipeline._device_diagnostics = None
+            client = _FakeClient()
+            worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+            self.assertEqual(worker.device_diagnostics["accelerator"], "cpu")
+            import contextlib
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                worker.log_startup_diagnostics()
+            log_text = buf.getvalue()
+            self.assertIn("Device diagnostics:", log_text)
+            self.assertIn("torch compiled without CUDA", log_text)
+
+            worker.dispatch(_FakeFrame("studio.get_status", b"", correlation_id=701))
+            self.assertEqual(client.sent[-1].opcode, "studio.get_status.ok")
+            status_meta, _ = _decode_envelope(client.sent[-1].payload)
+            self.assertEqual(status_meta["accelerator"], "cpu")
+            self.assertEqual(
+                status_meta["onnx_providers"],
+                ["DmlExecutionProvider", "CPUExecutionProvider"],
+            )
+            self.assertEqual(
+                status_meta["device_diagnostics"]["fallback_reason"],
+                "torch compiled without CUDA (CPU-only PyTorch wheel installed)",
+            )
+
+            worker.dispatch(_FakeFrame("studio.list_files", b"", correlation_id=702))
+            self.assertEqual(client.sent[-1].opcode, "studio.list_files.ok")
+            list_meta, _ = _decode_envelope(client.sent[-1].payload)
+            self.assertEqual(
+                list_meta["device_diagnostics"]["gpu_name"],
+                "NVIDIA GeForce RTX 3070 Laptop GPU",
+            )
+
+    def test_spandrel_oom_fallback_telemetry_and_monotonic_progress(self) -> None:
+        self.pipeline.save_uploaded_file("sample.png", _make_png_bytes(16, 16))
+        fake_weights = self.cache_dir / "spandrel" / "upscale_x2.pth"
+        fake_weights.parent.mkdir(parents=True, exist_ok=True)
+        fake_weights.write_bytes(b"weights")
+
+        import torch as real_torch
+
+        class _FakeSpandrelModel:
+            scale = 2
+
+            def eval(self) -> None:
+                pass
+
+            def __call__(self, tensor_in: Any) -> Any:
+                b, c, h, w = tensor_in.shape
+                return real_torch.full((b, c, h * 2, w * 2), 0.5, dtype=real_torch.float32)
+
+        class _FakeModelLoader:
+            def __init__(self, device: str = "cpu") -> None:
+                self.device = device
+
+            def load_from_file(self, _path: str) -> _FakeSpandrelModel:
+                if self.device != "cpu":
+                    raise RuntimeError("CUDA out of memory while allocating upscaler weights")
+                return _FakeSpandrelModel()
+
+        fake_spandrel = types.ModuleType("spandrel")
+        fake_spandrel.ModelLoader = _FakeModelLoader  # type: ignore[attr-defined]
+
+        # Ensure torch tensor .to("cuda") is handled gracefully if reached
+        orig_to = real_torch.Tensor.to
+
+        def _safe_to(tensor_self: Any, device: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(device) == "cuda" and not real_torch.cuda.is_available():
+                return tensor_self
+            return orig_to(tensor_self, device, *args, **kwargs)
+
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+
+        with patch.dict(sys.modules, {"spandrel": fake_spandrel}):
+            with patch("pipeline.get_torch_device", return_value="cuda"):
+                with patch("pipeline.StudioPipeline._download_model_if_needed", return_value=fake_weights):
+                    with patch.object(real_torch.Tensor, "to", _safe_to):
+                        payload = pack_msgpack(
+                            {
+                                "filenames": ["sample.png"],
+                                "tool": "upscale",
+                                "params": {"scale": 2},
+                                "output_format": "png",
+                                "job_id": "job-spandrel-oom",
+                            }
+                        )
+                        worker.handle_process(1, 710, payload, async_exec=False)
+
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+        ok_meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(ok_meta["actual_device"], "cpu")
+        self.assertIn("VRAM out-of-memory fallback", ok_meta["fallback_reason"] or "")
+
+        progress_frames = [
+            _decode_envelope(f.payload)[0]
+            for f in client.sent
+            if f.opcode == "studio.process.progress"
+        ]
+        self.assertTrue(len(progress_frames) >= 2)
+        pcts = [float(p["percent"]) for p in progress_frames]
+        self.assertEqual(pcts, sorted(pcts), "Progress must remain monotonic across GPU fallback")
+        self.assertEqual(progress_frames[-1]["actual_device"], "cpu")
+        self.assertIn("VRAM out-of-memory fallback", progress_frames[-1]["fallback_reason"] or "")
+
+    def test_rembg_gpu_fallback_telemetry_and_non_ai_tool_telemetry(self) -> None:
+        self.pipeline.save_uploaded_file("subject.png", _make_png_bytes(24, 24))
+
+        # 1. Non-AI tool (resize) reports cpu with no fallback_reason
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+        resize_payload = pack_msgpack(
+            {
+                "filenames": ["subject.png"],
+                "tool": "resize",
+                "params": {"width": 16, "height": 16, "keep_aspect": False},
+                "output_format": "png",
+                "job_id": "job-resize-cpu",
+            }
+        )
+        worker.handle_process(1, 720, resize_payload, async_exec=False)
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+        resize_meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(resize_meta["actual_device"], "cpu")
+        self.assertIsNone(resize_meta["fallback_reason"])
+
+        # 2. rembg session GPU failure falls back cleanly to CPUExecutionProvider with fallback_reason
+        self.pipeline.select_version("subject.png", "original")
+        fake_ort = self._make_fake_ort(["DmlExecutionProvider", "CPUExecutionProvider"])
+        fake_rembg = types.ModuleType("rembg")
+
+        def _fake_new_session(_name: str, providers: Optional[list[str]] = None) -> str:
+            if providers and providers[0] != "CPUExecutionProvider":
+                raise RuntimeError("DirectML device removed during session initialization")
+            return "cpu-session"
+
+        def _fake_remove(img: Image.Image, session: Any = None, only_mask: bool = False) -> Image.Image:
+            if only_mask:
+                return Image.new("L", img.size, 255)
+            return img.convert("RGBA")
+
+        fake_rembg.new_session = _fake_new_session  # type: ignore[attr-defined]
+        fake_rembg.remove = _fake_remove  # type: ignore[attr-defined]
+
+        client2 = _FakeClient()
+        worker2 = PhotoStudioWorker(client2, pipeline=self.pipeline)
+        with patch.dict(sys.modules, {"onnxruntime": fake_ort, "rembg": fake_rembg}):
+            rembg_payload = pack_msgpack(
+                {
+                    "filenames": ["subject.png"],
+                    "tool": "remove_bg",
+                    "params": {"bg_mode": "transparent"},
+                    "output_format": "png",
+                    "job_id": "job-rembg-dml-fail",
+                }
+            )
+            worker2.handle_process(1, 721, rembg_payload, async_exec=False)
+
+        self.assertEqual(client2.sent[-1].opcode, "studio.process.ok")
+        rembg_meta, _ = _decode_envelope(client2.sent[-1].payload)
+        self.assertEqual(rembg_meta["actual_device"], "cpu")
+        self.assertIn("DmlExecutionProvider", rembg_meta["fallback_reason"] or "")
+
+    def test_diffusers_t2i_and_inpaint_gpu_fallback_telemetry(self) -> None:
+        import torch as real_torch
+
+        class _FakeDiffusersOut:
+            def __init__(self, img: Image.Image) -> None:
+                self.images = [img]
+
+        class _FakeT2IPipe:
+            def __init__(self, device: str = "cpu") -> None:
+                self.device = device
+
+            def to(self, dev: str) -> "_FakeT2IPipe":
+                self.device = dev
+                return self
+
+            def enable_attention_slicing(self) -> None:
+                pass
+
+            def __call__(self, **_kwargs: Any) -> _FakeDiffusersOut:
+                if self.device != "cpu":
+                    raise RuntimeError("CUDA out of memory during UNet forward")
+                return _FakeDiffusersOut(Image.new("RGB", (64, 64), (40, 120, 200)))
+
+        class _FakeAutoT2ICls:
+            @classmethod
+            def from_pretrained(cls, *_args: Any, **_kwargs: Any) -> _FakeT2IPipe:
+                return _FakeT2IPipe("cpu")
+
+        class _FakeInpaintPipe:
+            def __init__(self, device: str = "cpu") -> None:
+                self.device = device
+
+            def to(self, dev: str) -> "_FakeInpaintPipe":
+                if dev != "cpu":
+                    raise RuntimeError("CUDA driver mismatch while moving weights to GPU")
+                self.device = dev
+                return self
+
+            def enable_attention_slicing(self) -> None:
+                pass
+
+            def __call__(self, **_kwargs: Any) -> _FakeDiffusersOut:
+                return _FakeDiffusersOut(Image.new("RGB", (64, 64), (10, 200, 90)))
+
+        class _FakeInpaintCls:
+            @classmethod
+            def from_pretrained(cls, *_args: Any, **_kwargs: Any) -> _FakeInpaintPipe:
+                return _FakeInpaintPipe("cpu")
+
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoPipelineForText2Image = _FakeAutoT2ICls  # type: ignore[attr-defined]
+        fake_diffusers.StableDiffusionPipeline = _FakeAutoT2ICls  # type: ignore[attr-defined]
+        fake_diffusers.StableDiffusionInpaintPipeline = _FakeInpaintCls  # type: ignore[attr-defined]
+        fake_diffusers.DPMSolverMultistepScheduler = types.SimpleNamespace(  # type: ignore[attr-defined]
+            from_config=lambda cfg: cfg
+        )
+
+        client = _FakeClient()
+        worker = PhotoStudioWorker(client, pipeline=self.pipeline)
+
+        with patch.dict(sys.modules, {"diffusers": fake_diffusers}):
+            with patch("pipeline.get_torch_device", return_value="cuda"):
+                with patch.object(real_torch.cuda, "is_available", return_value=False):
+                    gen_payload = pack_msgpack(
+                        {
+                            "prompt": "mountains at sunrise",
+                            "model_id": "sd_turbo",
+                            "width": 64,
+                            "height": 64,
+                            "output_format": "png",
+                            "job_id": "job-gen-oom",
+                        }
+                    )
+                    worker.handle_generate(1, 730, gen_payload, async_exec=False)
+
+                    self.assertEqual(client.sent[-1].opcode, "studio.generate.ok")
+                    gen_meta, _ = _decode_envelope(client.sent[-1].payload)
+                    self.assertEqual(gen_meta["actual_device"], "cpu")
+                    self.assertIn("VRAM out-of-memory fallback", gen_meta["fallback_reason"] or "")
+
+                    # Now test ai_edit GPU->CPU load fallback
+                    gen_fname = gen_meta["file"]["filename"]
+                    mask = Image.new("L", (64, 64), 0)
+                    for y in range(10, 30):
+                        for x in range(10, 30):
+                            mask.putpixel((x, y), 255)
+                    mask_buf = io.BytesIO()
+                    mask.save(mask_buf, format="PNG")
+                    edit_payload = (
+                        pack_msgpack(
+                            {
+                                "filenames": [gen_fname],
+                                "tool": "ai_edit",
+                                "params": {"prompt": "add clouds", "model_id": "sd_15_inpaint"},
+                                "output_format": "png",
+                                "job_id": "job-inpaint-driver-fail",
+                                "has_mask": True,
+                                "mask_mime": "image/png",
+                            }
+                        )
+                        + mask_buf.getvalue()
+                    )
+                    worker.handle_process(1, 731, edit_payload, async_exec=False)
+
+        self.assertEqual(client.sent[-1].opcode, "studio.process.ok")
+        edit_meta, _ = _decode_envelope(client.sent[-1].payload)
+        self.assertEqual(edit_meta["actual_device"], "cpu")
+        self.assertIn("CUDA/driver error", edit_meta["fallback_reason"] or "")
 
 
 if __name__ == "__main__":

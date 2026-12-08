@@ -1,7 +1,7 @@
 [package]
 id = "dev.codingbro.ai-photo-studio"
 name = "JetPack: AI Photo Studio"
-version = "0.4.2"
+version = "0.4.3"
 description = "Autonomous local AI Photo Studio: Real-ESRGAN upscale, detail enhance, background removal, portrait blur, resize, and non-destructive batch pipeline."
 authors = ["Oleksandr Yudkin aka san4ezy"]
 license = "MIT"
@@ -23,10 +23,12 @@ requirements = [
   "pillow-heif>=0.18",
   "numpy",
   "spandrel",
-  "torch",
-  "torchvision",
-  "rembg[cpu]",
-  "onnxruntime",
+  "torch>=2.12",
+  "torchvision>=0.25",
+  "rembg>=2.0",
+  "onnxruntime-directml>=1.17; sys_platform == 'win32'",
+  "onnxruntime-gpu>=1.17; sys_platform == 'linux'",
+  "onnxruntime>=1.17; sys_platform == 'darwin'",
   "scipy",
   "scikit-image",
   "diffusers",
@@ -100,7 +102,7 @@ source = "https://huggingface.co/Lykon/dreamshaper-8-inpainting"
 trigger = "on_feature"
 
 [python_env.backend_indexes]
-cuda = "https://download.pytorch.org/whl/cu124"
+cuda = "https://download.pytorch.org/whl/cu132"
 cpu = "https://download.pytorch.org/whl/cpu"
 
 [permissions]
